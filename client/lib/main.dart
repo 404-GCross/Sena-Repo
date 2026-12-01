@@ -28,6 +28,8 @@ import "services/tray_service.dart";
 import "services/logger_service.dart";
 import "services/notification_service.dart";
 import "services/download_service.dart";
+import "services/secure_store.dart";
+import "widgets/feedback_dialog.dart";
 import "services/tls_policy.dart";
 import "utils/theme_utils.dart";
 
@@ -289,9 +291,26 @@ class _DesktopTouchScrollBehavior extends MaterialScrollBehavior {
 }
 
 class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
+  final _navigator = GlobalKey<NavigatorState>();
+  bool _storageWarningShown = false;
+
+  void _storageChanged() {
+    if (_storageWarningShown || !SecureStore.unavailable.value) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final context = _navigator.currentState?.overlay?.context;
+      if (!mounted || context == null || _storageWarningShown) return;
+      _storageWarningShown = true;
+      showFeedbackDialog(context, '系统安全存储不可用，无法保证保存登录状态。重启后可能需要重新登录。', title: '凭据存储不可用');
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
   @override
   void initState() {
     super.initState();
+    SecureStore.unavailable.addListener(_storageChanged);
+    _storageChanged();
+    unawaited(SecureStore.migrateLegacy());
     if (Platform.isWindows || Platform.isLinux) {
       windowManager.addListener(this);
       _initTray();
@@ -334,6 +353,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
       ],
       child: Consumer<ThemeProvider>(
         builder: (context, theme, _) => MaterialApp(
+          navigatorKey: _navigator,
           title: "Sena Repo",
           debugShowCheckedModeBanner: false,
           scrollBehavior: const _DesktopTouchScrollBehavior(),
@@ -441,6 +461,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
 
   @override
   void dispose() {
+    SecureStore.unavailable.removeListener(_storageChanged);
     windowManager.removeListener(this);
     super.dispose();
   }

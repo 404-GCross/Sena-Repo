@@ -1,87 +1,95 @@
-import "package:flutter_secure_storage/flutter_secure_storage.dart";
-import "package:shared_preferences/shared_preferences.dart";
+import 'dart:convert';
 
-import "../models/log_models.dart";
-import "logger_service.dart";
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'logger_service.dart';
 
 class SecureStore {
   static const _storage = FlutterSecureStorage();
+  static final _volatile = <String, String?>{};
+  static final unavailable = ValueNotifier(false);
+  static Future<void> _pending = Future.value();
 
-  static Future<String?> getString(String key) async {
+  static Future<T> _serial<T>(Future<T> Function() action) {
+    final result = _pending.then((_) => action());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  static String _marker(String key) =>
+      'secure_store_invalid_${sha256.convert(utf8.encode(key))}';
+
+  static void _warn() {
+    if (!unavailable.value) LoggerService().warn('系统安全存储不可用，凭据仅在本次运行有效');
+    unavailable.value = true;
+  }
+
+  static Future<void> _write(
+    SharedPreferences prefs,
+    String key,
+    String? value,
+  ) async {
+    final marker = _marker(key);
+    // A failed overwrite or logout must not resurrect an older keychain value on restart.
+    if (!await prefs.setBool(marker, true)) throw StateError('无法更新凭据状态');
+    _volatile[key] = value;
+    if (prefs.containsKey(key) && !await prefs.remove(key))
+      throw StateError('无法清除旧凭据');
     try {
-      final value = await _storage.read(key: key);
-      if (value != null && value.isNotEmpty) return value;
-    } catch (e, stackTrace) {
-      LoggerService().record(
-        LogLevel.warning,
-        "secure_store.read_failed",
-        "安全存储读取失败，尝试旧存储",
-        module: "storage",
-        error: e,
-        stackTrace: stackTrace,
-        fields: {"key": _safeKey(key)},
-      );
+      if (value == null) {
+        await _storage.delete(key: key);
+      } else {
+        await _storage.write(key: key, value: value);
+      }
+      if (await prefs.remove(marker)) _volatile.remove(key);
+    } catch (_) {
+      _warn();
     }
+  }
 
+  static Future<String?> getString(String key) => _serial(() async {
+    if (_volatile.containsKey(key)) return _volatile[key];
     final prefs = await SharedPreferences.getInstance();
-    final legacyValue = prefs.getString(key);
-    if (legacyValue != null && legacyValue.isNotEmpty) {
-      try {
-        await _storage.write(key: key, value: legacyValue);
-        await prefs.remove(key);
-      } catch (e, stackTrace) {
-        LoggerService().record(
-          LogLevel.warning,
-          "secure_store.migrate_failed",
-          "旧凭据迁移到安全存储失败，仍使用旧存储",
-          module: "storage",
-          error: e,
-          stackTrace: stackTrace,
-          fields: {"key": _safeKey(key)},
-        );
+    if (prefs.getBool(_marker(key)) == true) {
+      if (prefs.containsKey(key)) await prefs.remove(key);
+      return null;
+    }
+    String? secure;
+    try {
+      secure = await _storage.read(key: key);
+    } catch (_) {
+      _warn();
+    }
+    final legacy = prefs.getString(key);
+    if (legacy == null) return secure;
+    if (secure != null && secure.isNotEmpty) {
+      await prefs.remove(key);
+      return secure;
+    }
+    await _write(prefs, key, legacy);
+    return legacy;
+  });
+
+  static Future<void> migrateLegacy() async {
+    final prefs = await SharedPreferences.getInstance();
+    for (final key in prefs.getKeys()) {
+      if (const {'auth_token', 'auth_session', 'user_profiles'}.contains(key) ||
+          RegExp(
+            r'^(?:nextmoe|hikarinagi)_(?:access_token|refresh_token|expires_at)::',
+          ).hasMatch(key)) {
+        await getString(key);
       }
     }
-    return legacyValue;
   }
 
-  static Future<void> setString(String key, String value) async {
-    try {
-      await _storage.write(key: key, value: value);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(key);
-    } catch (e, stackTrace) {
-      LoggerService().record(
-        LogLevel.warning,
-        "secure_store.write_failed",
-        "安全存储写入失败，已降级为本地偏好存储",
-        module: "storage",
-        error: e,
-        stackTrace: stackTrace,
-        fields: {"key": _safeKey(key)},
-      );
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(key, value);
-    }
-  }
+  static Future<void> setString(String key, String value) => _serial(
+    () async => _write(await SharedPreferences.getInstance(), key, value),
+  );
 
-  static Future<void> delete(String key) async {
-    try {
-      await _storage.delete(key: key);
-    } catch (e, stackTrace) {
-      LoggerService().record(
-        LogLevel.warning,
-        "secure_store.delete_failed",
-        "安全存储删除失败",
-        module: "storage",
-        error: e,
-        stackTrace: stackTrace,
-        fields: {"key": _safeKey(key)},
-      );
-    }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(key);
-  }
-
-  /// Key names are constant strings today, but never log a value.
-  static String _safeKey(String key) => key.replaceAll(RegExp(r"[^a-z0-9_]"), "_");
+  static Future<void> delete(String key) => _serial(
+    () async => _write(await SharedPreferences.getInstance(), key, null),
+  );
 }

@@ -14,32 +14,37 @@ void main() {
   });
   tearDown(ApiClient.clearTokens);
 
-  DownloadTask task(
-          {String? origin = "https://a.test",
-          String? token = "task-token-a",
-          int? userId = 1}) =>
-      DownloadTask(
-          gameId: 1,
-          versionId: 2,
-          fileName: "game.zip",
-          downloadUrl: "https://cdn.test/game.zip",
-          serverBaseUrl: origin,
-          authToken: token,
-          authUserId: userId,
-          gameName: "test game",
-          companyName: "test");
+  DownloadTask task({
+    String? origin = "https://a.test",
+    String? token = "task-token-a",
+    int? userId = 1,
+  }) => DownloadTask(
+    gameId: 1,
+    versionId: 2,
+    fileName: "game.zip",
+    downloadUrl: "https://cdn.test/game.zip",
+    serverBaseUrl: origin,
+    authToken: token,
+    authUserId: userId,
+    gameName: "test game",
+    companyName: "test",
+  );
 
   test("download task sends its token only to its owning server", () async {
     await ApiClient.persistSessionInfo(
-        accessToken: "active-b", serverBaseUrl: "https://b.test", userId: 2);
+      accessToken: "active-b",
+      serverBaseUrl: "https://b.test",
+      userId: 2,
+    );
     final download = task();
-    expect(download.headersForUrl("https://a.test/api/download/1/2/link"),
-        {"Authorization": "Bearer task-token-a"});
+    expect(download.headersForUrl("https://a.test/api/download/1/2/link"), {
+      "Authorization": "Bearer task-token-a",
+    });
     for (final url in [
       "https://b.test/game.zip",
       "https://cdn.test/game.zip",
       "http://a.test/file",
-      "https://a.test:8443/file"
+      "https://a.test:8443/file",
     ]) {
       expect(download.headersForUrl(url), isEmpty);
     }
@@ -48,50 +53,135 @@ void main() {
   test("reauthorization reuses only the same server and account", () async {
     final download = task();
     await ApiClient.persistSessionInfo(
-        accessToken: "other-account-a",
-        serverBaseUrl: "https://a.test",
-        userId: 2);
-    expect(download.headersForUrl("https://a.test/file")["Authorization"],
-        "Bearer task-token-a");
+      accessToken: "other-account-a",
+      serverBaseUrl: "https://a.test",
+      userId: 2,
+    );
+    expect(
+      download.headersForUrl("https://a.test/file")["Authorization"],
+      "Bearer task-token-a",
+    );
     await ApiClient.persistSessionInfo(
-        accessToken: "renewed-a", serverBaseUrl: "https://a.test", userId: 1);
-    expect(download.headersForUrl("https://a.test/file")["Authorization"],
-        "Bearer renewed-a");
+      accessToken: "renewed-a",
+      serverBaseUrl: "https://a.test",
+      userId: 1,
+    );
+    expect(
+      download.headersForUrl("https://a.test/file")["Authorization"],
+      "Bearer renewed-a",
+    );
   });
 
   test("unknown origin and unknown restored account fail closed", () async {
     await ApiClient.persistSessionInfo(
-        accessToken: "active-a", serverBaseUrl: "https://a.test", userId: 1);
+      accessToken: "active-a",
+      serverBaseUrl: "https://a.test",
+      userId: 1,
+    );
     expect(task(origin: null).headersForUrl("https://a.test/file"), isEmpty);
-    expect(task(token: null, userId: null).headersForUrl("https://a.test/file"),
-        isEmpty);
+    expect(
+      task(token: null, userId: null).headersForUrl("https://a.test/file"),
+      isEmpty,
+    );
   });
 
-  test("legacy localhost bug is repaired only from a matching signed Sena URL",
-      () {
-    final old = <String, dynamic>{
-      "gameId": 1,
-      "versionId": 2,
-      "serverBaseUrl": "http://localhost:11451",
-      "downloadUrl":
-          "https://a.test/api/download/signed/1/2?uid=7&signature=test-signature",
-    };
-    expect(restoredDownloadOrigin(old), "https://a.test");
-    expect(restoredDownloadUserId(old), 7);
-    old["downloadUrl"] = "https://cdn.test/game.zip";
-    expect(restoredDownloadOrigin(old), isNull);
-    expect(restoredDownloadUserId(old), isNull);
-    old["downloadUrl"] =
-        "https://a.test/api/download/signed/3/4?uid=7&signature=test";
-    expect(restoredDownloadOrigin(old), isNull);
-  });
+  test(
+    "legacy localhost bug is repaired only from a matching signed Sena URL",
+    () {
+      final old = <String, dynamic>{
+        "gameId": 1,
+        "versionId": 2,
+        "serverBaseUrl": "http://localhost:11451",
+        "downloadUrl":
+            "https://a.test/api/download/signed/1/2?uid=7&signature=test-signature",
+      };
+      expect(restoredDownloadOrigin(old), "https://a.test");
+      expect(restoredDownloadUserId(old), 7);
+      old["downloadUrl"] = "https://cdn.test/game.zip";
+      expect(restoredDownloadOrigin(old), isNull);
+      expect(restoredDownloadUserId(old), isNull);
+      old["downloadUrl"] =
+          "https://a.test/api/download/signed/3/4?uid=7&signature=test";
+      expect(restoredDownloadOrigin(old), isNull);
+    },
+  );
 
   test("new task persistence retains origin and user but not bearer token", () {
-    final data = task().toJson();
+    final download = task()..extractPassword = 'fixture-password';
+    final data = download.toJson();
     expect(data["authScopeVersion"], 1);
     expect(restoredDownloadOrigin(data), "https://a.test");
     expect(restoredDownloadUserId(data), 1);
     expect(data.containsKey("authToken"), isFalse);
+    expect(data.containsKey('downloadUrl'), isFalse);
+    expect(data.containsKey('extractPassword'), isFalse);
+    expect(task().fileKey, isNot(download.fileKey));
+    DownloadTask restored(String origin, int user) => DownloadTask(
+      taskId: data['taskId'],
+      serverBaseUrl: origin,
+      authUserId: user,
+      gameId: 1,
+      versionId: 2,
+      fileName: 'game.zip',
+      downloadUrl: '',
+      gameName: '',
+      companyName: '',
+    );
+    expect(restored('https://a.test', 1).fileKey, download.fileKey);
+    expect(restored('https://b.test', 1).fileKey, isNot(download.fileKey));
+    expect(restored('https://a.test', 2).fileKey, isNot(download.fileKey));
     expect(data.values, isNot(contains("task-token-a")));
+  });
+
+  test(
+    'resume identity survives signature renewal but not resource changes',
+    () {
+      final uri = Uri.parse('https://a.test/file?signature=old');
+      final before = downloadEntityFingerprint(uri, '"one"', 8);
+      expect(before, isNotNull);
+      expect(
+        downloadEntityFingerprint(
+          uri.replace(query: 'signature=new'),
+          '"one"',
+          8,
+        ),
+        before,
+      );
+      expect(downloadEntityFingerprint(uri, '"two"', 8), isNot(before));
+      expect(downloadEntityFingerprint(uri, '"one"', 9), isNot(before));
+      expect(
+        downloadEntityFingerprint(uri.replace(path: '/other'), '"one"', 8),
+        isNot(before),
+      );
+      for (final tag in [null, '', 'W/"weak"', 'not-quoted', '"line\nbreak"']) {
+        expect(downloadEntityFingerprint(uri, tag, 8), isNull);
+      }
+    },
+  );
+
+  test('queue migration strips secrets and never adopts unowned partials', () {
+    final legacy = {
+      'gameId': 1,
+      'versionId': 2,
+      'downloadUrl':
+          'https://a.test/api/download/signed/1/2?uid=3&signature=fixture',
+      'extractPassword': 'fixture-password',
+      'receivedBytes': 30,
+      'error': 'https://cdn.test/?signature=fixture',
+    };
+    final seen = <String>{};
+    final migrated = DownloadTask.fromSaved(legacy, seen);
+    expect(migrated.serverBaseUrl, 'https://a.test');
+    expect(migrated.authUserId, 3);
+    expect(migrated.downloadUrl, isEmpty);
+    expect(migrated.receivedBytes, 0);
+    expect(migrated.toJson().toString(), isNot(contains('fixture')));
+    final saved = migrated.toJson()..['receivedBytes'] = 20;
+    final restored = DownloadTask.fromSaved(saved, seen);
+    expect(restored.fileKey, migrated.fileKey);
+    expect(restored.receivedBytes, 20);
+    final duplicate = DownloadTask.fromSaved(saved, seen);
+    expect(duplicate.fileKey, isNot(restored.fileKey));
+    expect(duplicate.receivedBytes, 0);
   });
 }

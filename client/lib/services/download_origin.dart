@@ -1,4 +1,12 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
+
 import "server_origin.dart";
+
+String? downloadEntityFingerprint(Uri uri, String? etag, int? size) {
+  if (size == null || size <= 0 || etag == null || !RegExp(r'^"[!#-~]+"$').hasMatch(etag)) return null;
+  return sha256.convert(utf8.encode(jsonEncode([serverOrigin(uri.toString()), uri.path, etag, size]))).toString();
+}
 
 Uri? _legacySignedGame(Map<String, dynamic> saved) {
   final uri = Uri.tryParse(saved["downloadUrl"]?.toString() ?? "");

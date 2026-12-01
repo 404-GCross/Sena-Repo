@@ -7,6 +7,7 @@
 import "dart:async";
 import "dart:convert";
 import "dart:io";
+import "dart:math";
 import "dart:typed_data";
 import 'package:crypto/crypto.dart';
 
@@ -66,6 +67,47 @@ class DownloadHttpException implements Exception {
 // ────────────────────────────────────────────────────
 
 class DownloadTask {
+  final String taskId;
+  String? entityFingerprint;
+  String? _etag;
+  bool streamPrefix = false;
+  bool _resumeRequested = false;
+  static String newTaskId() {
+    final random = Random.secure();
+    return List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  factory DownloadTask.fromSaved(Map<String, dynamic> data, Set<String> seen) {
+    final id = data['taskId'];
+    final ownsPartial = id is String &&
+        RegExp(r'^[0-9a-f]{32}$').hasMatch(id) && seen.add(id);
+    final task = DownloadTask(
+      taskId: ownsPartial ? id : null,
+      gameId: data['gameId'] ?? 0,
+      versionId: data['versionId'] ?? 0,
+      fileName: data['fileName'] ?? '',
+      downloadUrl: '',
+      serverBaseUrl: restoredDownloadOrigin(data),
+      authUserId: restoredDownloadUserId(data),
+      gameName: data['gameName'] ?? '',
+      companyName: data['companyName'] ?? '',
+      sourceType: data['sourceType'] ?? 'local',
+      targetDir: data['targetDir'],
+      patchLookupKey: data['patchLookupKey'],
+      expectedBytes: data['expectedBytes'] ?? 0,
+      status: data['status'] ?? 'failed',
+      outputPath: data['outputPath'],
+    );
+    if (ownsPartial) {
+      task.receivedBytes = data['receivedBytes'] ?? 0;
+      task.totalBytes = data['totalBytes'] ?? 0;
+      task.progress = (data['progress'] ?? 0).toDouble();
+      task.entityFingerprint = data['entityFingerprint'];
+      task.streamPrefix = data['streamPrefix'] == true;
+      task.needsPassword = data['needsPassword'] == true;
+    }
+    return task;
+  }
   final int gameId;
   final int versionId;
   final String fileName;
@@ -110,6 +152,7 @@ class DownloadTask {
   DateTime _lastNotifyTime = DateTime.now();
 
   DownloadTask({
+    String? taskId,
     required this.gameId,
     required this.versionId,
     required this.fileName,
@@ -130,7 +173,11 @@ class DownloadTask {
     this.totalBytes = 0,
     this.error,
     this.outputPath,
-  }) : startedAt = DateTime.now();
+  }) : taskId = taskId ?? newTaskId(), startedAt = DateTime.now();
+
+  String get fileKey => sha256.convert(utf8.encode(jsonEncode([
+    serverOrigin(serverBaseUrl), authUserId, gameId, versionId, patchLookupKey, taskId,
+  ]))).toString();
 
   Map<String, String> headersForUrl(String url) {
     final origin = serverOrigin(serverBaseUrl);
@@ -144,8 +191,9 @@ class DownloadTask {
     "gameId": gameId,
     "versionId": versionId,
     "fileName": fileName,
-    "downloadUrl": downloadUrl,
-    "expiresAt": expiresAt,
+    "taskId": taskId,
+    "entityFingerprint": entityFingerprint,
+    "streamPrefix": streamPrefix,
     "serverBaseUrl": serverBaseUrl,
     "authScopeVersion": 1,
     "authUserId": authUserId,
@@ -157,9 +205,10 @@ class DownloadTask {
     "expectedBytes": expectedBytes,
     "status": status,
     "progress": progress,
-    "error": error,
+    "receivedBytes": receivedBytes,
+    "totalBytes": totalBytes,
+    "needsPassword": needsPassword,
     "outputPath": outputPath,
-    "extractPassword": extractPassword,
     "startedAt": startedAt.toIso8601String(),
   };
 }
@@ -172,8 +221,10 @@ class DownloadService with WidgetsBindingObserver {
   static final DownloadService _instance = DownloadService._();
   factory DownloadService() => _instance;
   DownloadService._() {
-    _restoreTasks();
+    _ready = _restoreTasks();
   }
+  late final Future<void> _ready;
+  Future<void> _writes = Future.value();
 
   bool _lifecycleInitialized = false;
 
@@ -231,44 +282,26 @@ class DownloadService with WidgetsBindingObserver {
       await ApiClient.restoreToken();
       final prefs = await SharedPreferences.getInstance();
       final data = prefs.getStringList("saved_tasks") ?? [];
+      final seen = <String>{};
       for (final json in data) {
-        final m = Map<String, dynamic>.from(
-          const JsonDecoder().convert(json) as Map,
-        );
-        final task =
-            DownloadTask(
-                gameId: m["gameId"] ?? 0,
-                versionId: m["versionId"] ?? 0,
-                fileName: m["fileName"] ?? "",
-                downloadUrl: m["downloadUrl"] ?? "",
-                expiresAt: m["expiresAt"] ?? 0,
-                serverBaseUrl: restoredDownloadOrigin(m),
-                authUserId: restoredDownloadUserId(m),
-                gameName: m["gameName"] ?? "",
-                companyName: m["companyName"] ?? "",
-                sourceType: m["sourceType"]?.toString() ?? "local",
-                targetDir: m["targetDir"]?.toString(),
-                patchLookupKey: m["patchLookupKey"]?.toString(),
-                expectedBytes: m["expectedBytes"] ?? 0,
-              )
-              ..status = m["status"] ?? "failed"
-              ..receivedBytes = m["receivedBytes"] ?? 0
-              ..totalBytes = m["totalBytes"] ?? 0
-              ..progress = (m["progress"] ?? 0).toDouble()
-              ..error = m["error"]
-              ..extractPassword = m["extractPassword"]
-              ..needsPassword = m["needsPassword"] == true
-              ..outputPath = m["outputPath"];
-        _tasks.add(task);
-        // Re-run active tasks
-        if (task.status == "downloading" ||
-            task.status == "pending" ||
-            task.status == "retrying" ||
-            task.status == "extracting") {
-          task.status = "pending";
+        try {
+          final task = DownloadTask.fromSaved(jsonDecode(json), seen);
+          if (task.authUserId == null || tokenForServer(task.serverBaseUrl, userId: task.authUserId) == null) {
+            task.status = 'paused';
+            task.error = '请先登录原服务器和账号再继续下载';
+          } else if (const {'downloading', 'pending', 'retrying', 'extracting'}.contains(task.status)) {
+            task.status = 'pending';
+          }
+          _tasks.add(task);
+        } catch (_) {
+          LoggerService().warn('跳过无法解析的旧下载记录');
         }
       }
-      if (_tasks.isNotEmpty) _emit();
+      if (data.isNotEmpty) await _writeTasks(prefs);
+      for (final key in prefs.getKeys().where((k) => RegExp(r'^resume_(?:total_)?\d+_\d+$').hasMatch(k))) {
+        await prefs.remove(key);
+      }
+      if (_tasks.isNotEmpty) _emit(save: false);
       _scheduleDownloads();
       unawaited(_cleanupStaleTempFiles());
     } catch (e, stackTrace) {
@@ -283,38 +316,21 @@ class DownloadService with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _saveTasks() async {
+  Future<void> _saveTasks() {
+    _writes = _writes.catchError((_) {}).then((_) async {
+      await _ready;
+      await _writeTasks(await SharedPreferences.getInstance());
+    });
+    return _writes;
+  }
+
+  Future<void> _writeTasks(SharedPreferences prefs) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
       final data = _tasks
           .where((t) => t.status != "done" && t.status != "cancelled")
-          .map(
-            (t) => const JsonEncoder().convert({
-              "gameId": t.gameId,
-              "versionId": t.versionId,
-              "fileName": t.fileName,
-              "downloadUrl": t.downloadUrl,
-              "expiresAt": t.expiresAt,
-              "serverBaseUrl": t.serverBaseUrl,
-              "authScopeVersion": 1,
-              "authUserId": t.authUserId,
-              "patchLookupKey": t.patchLookupKey,
-              "gameName": t.gameName,
-              "companyName": t.companyName,
-              "sourceType": t.sourceType,
-              "targetDir": t.targetDir,
-              "status": t.status,
-              "receivedBytes": t.receivedBytes,
-              "totalBytes": t.totalBytes,
-              "progress": t.progress,
-              "error": t.error,
-              "outputPath": t.outputPath,
-              "extractPassword": t.extractPassword,
-              "needsPassword": t.needsPassword,
-            }),
-          )
+          .map((t) => jsonEncode(t.toJson()))
           .toList();
-      await prefs.setStringList("saved_tasks", data);
+      if (!await prefs.setStringList("saved_tasks", data)) throw StateError('下载队列写入失败');
     } catch (e, stackTrace) {
       LoggerService().record(
         LogLevel.warning,
@@ -353,7 +369,7 @@ class DownloadService with WidgetsBindingObserver {
     inj.task.status = "cancelled";
     inj.task.error = "已取消";
     unawaited(_deleteFileQuietly(inj.tempPath));
-    _patchInjections.remove(appId);
+    // The worker retains its slot until all writers have stopped.
     _emit();
   }
 
@@ -412,7 +428,7 @@ class DownloadService with WidgetsBindingObserver {
       event,
       message,
       module: "下载",
-      taskId: "${task.gameId}-${task.versionId}",
+      taskId: task.taskId,
       fields: {"game": task.gameName, ...fields},
     ));
   }
@@ -589,8 +605,7 @@ class DownloadService with WidgetsBindingObserver {
         ? patchFilename.substring(patchFilename.lastIndexOf("."))
         : "";
     if (!RegExp(r'^\.[A-Za-z0-9]{1,8}$').hasMatch(ext)) return ('补丁扩展名无效', null);
-    final tmpPath = "${dir}${Platform.pathSeparator}.patch_$cacheKey$ext";
-    final tmp = File(tmpPath);
+    final preparedFile = File("${dir}${Platform.pathSeparator}.patch_$cacheKey$ext");
     // Track injection state for cross-instance cancellation
     final task = DownloadTask(
       gameId: appId.hashCode,
@@ -606,6 +621,8 @@ class DownloadService with WidgetsBindingObserver {
       authToken: taskToken,
       authUserId: taskUserId,
     );
+    final tmpPath = "${dir}${Platform.pathSeparator}.patch_${task.fileKey}$ext";
+    final tmp = File(tmpPath);
     final inj = _PatchInjection(task: task, tempPath: tmpPath);
     _patchInjections[appId] = inj;
     String? patchExtractDir;
@@ -637,16 +654,12 @@ class DownloadService with WidgetsBindingObserver {
           );
         });
       }
-      // Restore partial download from paused state so Range resume works
-      if (await tmp.exists()) {
-        final existingSize = await tmp.length();
-        if (existingSize > 0) task.receivedBytes = existingSize;
-      }
       String? verifiedDigest;
       try {
         final known = _preparedPatches[cacheKey];
         final wanted = expectedSha256.isEmpty ? known : expectedSha256;
-        if (wanted != null && await tmp.exists()) {
+        if (wanted != null && await preparedFile.exists()) {
+          await preparedFile.rename(tmpPath);
           final hash = (await sha256.bind(tmp.openRead()).first).toString();
           if (hash == wanted) verifiedDigest = hash;
         }
@@ -685,6 +698,7 @@ class DownloadService with WidgetsBindingObserver {
           throw const ArchiveSafetyException('补丁文件与配置时不同，请管理员重新核对规则');
         }
         if (inspectOnly != null) {
+          await tmp.rename(preparedFile.path);
           _preparedPatches[cacheKey] = digest;
           await inspectOnly(digest, files);
           return (null, null);
@@ -798,6 +812,9 @@ class DownloadService with WidgetsBindingObserver {
       await cleanupPatchTempDirs();
       return ("$e", null);
     } finally {
+      await _deleteFileQuietly(tmp.path);
+      await _deleteParallelDownloadState(tmp);
+      await _deleteAria2ControlFile(tmp);
       _patchInjections.remove(appId);
     }
   }
@@ -851,27 +868,14 @@ class DownloadService with WidgetsBindingObserver {
 
   void pauseTask(DownloadTask task) async {
     if (task.status == "downloading" || task.status == "retrying") {
-      // Save state BEFORE closing client
-      final received = task.receivedBytes;
-      final total = task.totalBytes;
       _closeTaskClients(task);
       task.status = "paused";
-      // Persist byte counts to a dedicated key for safe resume
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setInt("resume_${task.gameId}_${task.versionId}", received);
-      await prefs.setInt(
-        "resume_total_${task.gameId}_${task.versionId}",
-        total,
-      );
-      _saveTasks();
-      _runningTasks.remove(task);
       _emit();
       _scheduleDownloads();
       _logTaskEvent("download.paused", "已暂停下载", task);
     } else if (task.status == "extracting") {
       _killExtractor();
       task.status = "paused";
-      _runningTasks.remove(task);
       _emit();
       _scheduleDownloads();
       _logTaskEvent("download.paused", "已暂停解压", task);
@@ -880,13 +884,9 @@ class DownloadService with WidgetsBindingObserver {
 
   void resumeTask(DownloadTask task) async {
     if (task.status == "paused") {
-      // Restore byte counts from dedicated key if live object lost them
-      if (task.receivedBytes == 0) {
-        final prefs = await SharedPreferences.getInstance();
-        final r = prefs.getInt("resume_${task.gameId}_${task.versionId}");
-        final t = prefs.getInt("resume_total_${task.gameId}_${task.versionId}");
-        if (r != null && r > 0) task.receivedBytes = r;
-        if (t != null && t > 0) task.totalBytes = t;
+      if (_runningTasks.contains(task)) {
+        task._resumeRequested = true;
+        return;
       }
       task.status = "pending";
       _emit();
@@ -976,6 +976,7 @@ class DownloadService with WidgetsBindingObserver {
     try {
       t._cancelled = false;
       await Directory(outDir).create(recursive: true);
+
       if (await tmp.exists()) {
         final archiveBytes = await tmp.length();
         if (!await _ensureFreeSpace(
@@ -1307,6 +1308,16 @@ class DownloadService with WidgetsBindingObserver {
       t._cancelled = false;
       await Directory(outDir).create(recursive: true);
 
+      if (t.downloadUrl.isEmpty) {
+        if (t.authUserId == null || tokenForServer(t.serverBaseUrl, userId: t.authUserId) == null) {
+          t.status = 'paused';
+          t.error = '请先登录原服务器和账号再继续下载';
+          _emit();
+          return;
+        }
+        await _refreshSignedDownloadLink(t);
+        await refreshPasswordFromServer(t);
+      }
       if (t.expectedBytes > 0 &&
           !await _ensureFreeSpace(
             t,
@@ -1340,6 +1351,7 @@ class DownloadService with WidgetsBindingObserver {
           totalBytes: t.totalBytes,
         );
         await _download(t, tmp);
+        if (_stopped(t)) return;
         if (t.expectedBytes > 0 && await tmp.exists()) {
           final actual = await tmp.length();
           if (actual != t.expectedBytes) {
@@ -1479,7 +1491,7 @@ class DownloadService with WidgetsBindingObserver {
         "download.completed",
         "下载与解压完成",
         module: "download",
-        taskId: "${t.gameId}-${t.versionId}",
+        taskId: t.taskId,
         fields: {"game": t.gameName, "bytes": t.receivedBytes},
       );
       NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
@@ -1508,7 +1520,7 @@ class DownloadService with WidgetsBindingObserver {
         "download.failed",
         "下载或解压失败",
         module: "download",
-        taskId: "${t.gameId}-${t.versionId}",
+        taskId: t.taskId,
         fields: {"game": t.gameName, "status": t.status},
         error: e,
         stackTrace: StackTrace.current,
@@ -1535,6 +1547,11 @@ class DownloadService with WidgetsBindingObserver {
       _emit();
     } finally {
       _runningTasks.remove(t);
+      if (t.status == 'paused' && t._resumeRequested) {
+        t._resumeRequested = false;
+        t.status = 'pending';
+        _emit();
+      }
       _onDownloadEnded();
       _scheduleDownloads();
     }
@@ -1718,48 +1735,20 @@ class DownloadService with WidgetsBindingObserver {
     for (int attempt = 0; attempt <= _maxRetries; attempt++) {
       if (_stopped(t)) return;
 
-      if (await _hasParallelDownloadState(dest)) {
-        final state = await _readParallelDownloadState(dest);
-        if (state != null) {
-          await _fallbackParallelToStream(
-            t,
-            dest,
-            state.parts,
-            state.totalBytes,
-            "aria2-resume",
-          );
-        } else {
-          await _discardParallelDownloadState(dest);
-          t.receivedBytes = 0;
-          t.totalBytes = 0;
-        }
-      } else if (t.receivedBytes > 0) {
-        LoggerService().info("Resume: checking dest=${dest.path}");
-        if (await dest.exists()) {
-          final sz = await dest.length();
-          LoggerService().info(
-            "Resume: receivedBytes=$t.receivedBytes fileSize=$sz",
-          );
-          if (sz != t.receivedBytes) t.receivedBytes = sz;
-        } else {
-          LoggerService().warn("Resume: temp file GONE: ${dest.path}");
-          t.receivedBytes = 0;
-          t.totalBytes = 0;
-        }
-      }
-
-      // Already complete?
-      if (t.totalBytes > 0 && t.receivedBytes >= t.totalBytes) return;
-
       try {
         t.headersReceived = false;
-        final usedAria2 = await _attemptAria2(t, dest);
+        await _prepareTransfer(t, dest);
+        if (_stopped(t)) return;
+        if (t.streamPrefix && t.totalBytes > 0 && t.receivedBytes == t.totalBytes) return;
+        final usedAria2 = t.receivedBytes == 0 && await _attemptAria2(t, dest);
         if (!usedAria2) {
-          final usedParallel = await _attemptParallel(t, dest);
+          if (await File('${dest.path}.aria2').exists()) await _discardAria2Partial(t, dest);
+          final usedParallel = t._etag != null && await _attemptParallel(t, dest);
           if (!usedParallel) {
             await _attempt(t, dest);
           }
         }
+        if (!_stopped(t)) t.streamPrefix = true;
         return; // success
       } on DownloadHttpException catch (e) {
         if (_stopped(t)) return;
@@ -1803,6 +1792,57 @@ class DownloadService with WidgetsBindingObserver {
         _setStatus(t, "downloading");
       }
     }
+  }
+
+  Future<void> _prepareTransfer(DownloadTask task, File dest) async {
+    final client = http.Client();
+    _trackTaskClient(task, client);
+    Uri? resolved;
+    String? fingerprint;
+    int? length;
+    task._etag = null;
+    try {
+      final response = await _sendDownloadRequest(task, client, task.downloadUrl,
+          {'Range': 'bytes=0-0'}, onFinalUri: (uri) => resolved = uri);
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        throw DownloadHttpException(response.statusCode, '下载链接失效');
+      }
+      length = response.statusCode == 206 ? _parseContentRangeTotal(response.headers['content-range']) : response.contentLength;
+      final tag = response.headers['etag'];
+      if (response.statusCode >= 400 && response.statusCode != 416) {
+        throw DownloadHttpException(response.statusCode, '无法确认远端文件', retryAfterSeconds: _retryAfterSeconds(response.headers['retry-after']));
+      }
+      if ((response.statusCode == 200 || response.statusCode == 206) && resolved != null) {
+        fingerprint = downloadEntityFingerprint(resolved!, tag, length);
+        if (fingerprint != null) task._etag = tag;
+      }
+      await response.stream.listen((_) {}).cancel();
+    } finally {
+      client.close();
+      _untrackTaskClient(task, client);
+    }
+    final size = await dest.exists() ? await dest.length() : 0;
+    final sameEntity = fingerprint != null && task.entityFingerprint == fingerprint;
+    final control = File('${dest.path}.aria2');
+    final ariaResume = sameEntity && await control.exists() && size > 0 && size <= length!;
+    final streamResume = sameEntity && task.streamPrefix && !await control.exists() && size > 0 && size <= length!;
+    final parts = sameEntity ? await _readParallelDownloadState(dest) : null;
+    if (parts != null && parts.totalBytes == length && !ariaResume) {
+      await _fallbackParallelToStream(task, dest, parts.parts, parts.totalBytes, 'verified-resume');
+      task.streamPrefix = true;
+    } else if (!ariaResume && !streamResume) {
+      if (await dest.exists()) await dest.delete();
+      await _deleteParallelDownloadState(dest);
+      if (await control.exists()) await control.delete();
+      task.receivedBytes = 0;
+      task.streamPrefix = false;
+    } else {
+      task.streamPrefix = streamResume;
+      task.receivedBytes = streamResume ? size : 0;
+    }
+    task.totalBytes = fingerprint != null ? length! : 0;
+    task.entityFingerprint = fingerprint;
+    await _saveTasks();
   }
 
   Future<void> _throttleDownload(int bytes) async {
@@ -1885,6 +1925,7 @@ class DownloadService with WidgetsBindingObserver {
       final parts = <_ParallelDownloadPart>[];
       for (final rawPart in rawParts) {
         final part = Map<String, dynamic>.from(rawPart as Map);
+        if (part['index'] != parts.length || part['path'] != '${dest.path}.part_${parts.length}') return null;
         parts.add(
           _ParallelDownloadPart(
             index: part["index"] as int,
@@ -2251,6 +2292,7 @@ class DownloadService with WidgetsBindingObserver {
       _normalizedSourceType(t) == "openlist" ? "browser" : "sena";
 
   List<int> _aria2SplitCandidates(DownloadTask t) {
+    if (t._etag == null) return const [1];
     if (_normalizedSourceType(t) != "openlist") {
       return const [_parallelDownloadMaxParts];
     }
@@ -2359,7 +2401,18 @@ class DownloadService with WidgetsBindingObserver {
         attemptIndex: index,
         attemptCount: splitCandidates.length,
       );
-      if (result.success || result.stopped) return true;
+      if (result.stopped) return true;
+      if (result.success) {
+        if (t._etag != null) {
+          // The external process cannot expose each range response's ETag to Dart.
+          final verified = await _resolveAria2DownloadTarget(t);
+          if (verified == null || verified.totalBytes != await dest.length()) {
+            t.entityFingerprint = null;
+            throw DownloadHttpException(412, '无法核对已下载文件，重新下载');
+          }
+        }
+        return true;
+      }
       final hasLowerSplit = index < splitCandidates.length - 1;
       if (result.retryWithLowerSplit && hasLowerSplit) {
         LoggerService().warn(
@@ -2372,28 +2425,22 @@ class DownloadService with WidgetsBindingObserver {
         continue;
       }
       if (result.processStarted) {
-        await _discardOpenListAria2PartialForFallback(t, dest, splitCandidates);
+        await _discardAria2Partial(t, dest);
       }
       return false;
     }
     return false;
   }
 
-  Future<void> _discardOpenListAria2PartialForFallback(
+  Future<void> _discardAria2Partial(
     DownloadTask t,
     File dest,
-    List<int> splitCandidates,
   ) async {
-    if (_normalizedSourceType(t) != "openlist") return;
-    if (!splitCandidates.any((split) => split > 1)) return;
+    // A failed external downloader can leave a sparse file; it is not a contiguous prefix.
     LoggerService().warn(
-      "discard aria2 partial before Dart fallback: source=openlist",
+      "discard aria2 partial before Dart fallback",
     );
-    try {
-      if (await dest.exists()) await dest.delete();
-    } catch (e) {
-      LoggerService().warn("discard aria2 partial failed: $e");
-    }
+    if (await dest.exists()) await dest.delete();
     await _deleteAria2ControlFile(dest);
     t.receivedBytes = 0;
     t.progress = 0.0;
@@ -2646,11 +2693,12 @@ class DownloadService with WidgetsBindingObserver {
   }) async {
     final args = <String>[
       ...aria2HttpOnlyArguments,
-      "--continue=true",
+      if (t._etag != null) '--header=If-Match: ${t._etag}',
+      "--continue=${t._etag != null}",
       "--allow-overwrite=true",
       "--auto-file-renaming=false",
       "--file-allocation=none",
-      "--max-tries=5",
+      "--max-tries=${t._etag == null ? 1 : 5}",
       "--retry-wait=2",
       "--timeout=${_downloadIdleTimeout.inSeconds}",
       "--connect-timeout=${_downloadConnectTimeout.inSeconds}",
@@ -2690,8 +2738,8 @@ class DownloadService with WidgetsBindingObserver {
       if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
         return _downloadLogTarget(uri);
       }
-      if (arg.toLowerCase().startsWith("--header=authorization:")) {
-        return "--header=Authorization: [REDACTED]";
+      if (arg.toLowerCase().startsWith("--header=")) {
+        return "--header=[REDACTED]";
       }
       if (arg.startsWith("--user-agent=")) {
         return arg == "--user-agent=$_browserDownloadUserAgent"
@@ -2776,6 +2824,12 @@ class DownloadService with WidgetsBindingObserver {
         );
       }
 
+      if (t._etag != null && resp.headers['etag'] != t._etag ||
+          resp.statusCode == 206 && !_validStreamRange(resp.headers['content-range'], t.receivedBytes, t.totalBytes)) {
+        t.entityFingerprint = null;
+        throw DownloadHttpException(412, '远端文件已变更，重新下载');
+      }
+
       // Server doesn't support Range → reset
       if (t.receivedBytes > 0 && resp.statusCode != 206) {
         t.receivedBytes = 0;
@@ -2807,9 +2861,8 @@ class DownloadService with WidgetsBindingObserver {
         sink?.add(writeBuffer.takeBytes());
       }
 
-      sink = dest.openWrite(
-        mode: (resp.statusCode == 206) ? FileMode.append : FileMode.write,
-      );
+      sink = dest.openWrite(mode: t.receivedBytes > 0 ? FileMode.append : FileMode.write);
+      t.streamPrefix = true;
 
       var gotFirstChunk = false;
       await for (final List<int> chunk in resp.stream.timeout(
@@ -3472,6 +3525,12 @@ class DownloadService with WidgetsBindingObserver {
     return int.tryParse(match.group(1)!);
   }
 
+  bool _validStreamRange(String? value, int start, int total) {
+    final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$').firstMatch(value ?? '');
+    return match != null && total > 0 && int.tryParse(match[1]!) == start &&
+        int.tryParse(match[2]!) == total - 1 && int.tryParse(match[3]!) == total;
+  }
+
   Future<void> _downloadParallelPart(
     DownloadTask t,
     _ParallelDownloadPart part,
@@ -3620,6 +3679,7 @@ class DownloadService with WidgetsBindingObserver {
     for (var redirectCount = 0; redirectCount < 8; redirectCount++) {
       final req = http.Request(method, current)..followRedirects = false;
       req.headers.addAll(baseHeaders);
+      if (task._etag != null) req.headers['If-Match'] = task._etag!;
       req.headers.removeWhere((key, _) => key.toLowerCase() == "authorization");
       req.headers.addAll(task.headersForUrl(current.toString()));
       req.headers.putIfAbsent("User-Agent", () => _downloadUserAgent);
@@ -3662,6 +3722,13 @@ class DownloadService with WidgetsBindingObserver {
       LoggerService().info(
         "download final[$redirectCount]: $method HTTP ${resp.statusCode} ${_downloadLogTarget(current)}",
       );
+      if (task._etag != null && (resp.statusCode == 200 || resp.statusCode == 206)) {
+        final size = resp.statusCode == 206 ? _parseContentRangeTotal(resp.headers['content-range']) : resp.contentLength;
+        if (downloadEntityFingerprint(current, resp.headers['etag'], size) != task.entityFingerprint) {
+          task.entityFingerprint = null;
+          throw DownloadHttpException(412, '远端文件已变更，重新下载');
+        }
+      }
       onFinalUri?.call(current);
       return resp;
     }
@@ -3671,14 +3738,7 @@ class DownloadService with WidgetsBindingObserver {
 
   String _downloadLogTarget(Uri uri) {
     final port = uri.hasPort ? ":${uri.port}" : "";
-    final name = uri.pathSegments.isEmpty ? "" : uri.pathSegments.last;
-    final safeName = name.length > 96 ? "${name.substring(0, 96)}..." : name;
-    final queryKeys = uri.queryParametersAll.keys.toList()..sort();
-    final query = queryKeys.isEmpty
-        ? ""
-        : " queryKeys=${queryKeys.join(",")}";
-    final suffix = safeName.isEmpty ? "" : "/.../$safeName";
-    return "${uri.scheme}://${uri.host}$port$suffix$query";
+    return "${uri.scheme}://${uri.host}$port";
   }
 
   // ── extract (desktop only) ──
@@ -4014,7 +4074,7 @@ class DownloadService with WidgetsBindingObserver {
         ? t.fileName.substring(dot + 1).toLowerCase()
         : "bin";
     final safeExt = ext.replaceAll(RegExp(r"[^a-z0-9]"), "");
-    return "$supportDir/.tmp_${t.gameId}_${t.versionId}.${safeExt.isEmpty ? "bin" : safeExt}";
+    return "$supportDir/.tmp_${t.fileKey}.${safeExt.isEmpty ? "bin" : safeExt}";
   }
 
   Future<void> _cleanupStaleTempFiles() async {
@@ -4027,7 +4087,7 @@ class DownloadService with WidgetsBindingObserver {
         if (entity is! File) continue;
         final name = entity.path.split(Platform.pathSeparator).last;
         if (!name.startsWith(".tmp_")) continue;
-        if (active.contains(entity.path)) continue;
+        if (active.any((p) => entity.path == p || entity.path.startsWith('$p.'))) continue;
         try {
           final stat = await entity.stat();
           if (stat.modified.isAfter(cutoff)) continue;
