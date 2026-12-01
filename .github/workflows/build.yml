@@ -756,9 +756,25 @@ jobs:
         run: |
           DOCKERHUB_NAMESPACE=$(printf '%s' "${{ secrets.DOCKERHUB_USERNAME }}" | tr '[:upper:]' '[:lower:]')
           docker buildx build --platform linux/amd64,linux/arm64 \
+            --metadata-file "$RUNNER_TEMP/server-image.json" \
             -t ghcr.io/404-gcross/sena-repo:${DOCKER_TAG} \
             -t docker.io/${DOCKERHUB_NAMESPACE}/sena-repo:${DOCKER_TAG} \
             server/ --build-arg SENA_VERSION=${VERSION} --push
+
+      - name: Verify server images and inventory dependencies
+        run: |
+          for arch in amd64 arm64; do
+            image="sena-repo:$arch"
+            if test -s "$RUNNER_TEMP/server-image.json"; then
+              image="ghcr.io/404-gcross/sena-repo@$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/server-image.json")"
+            fi
+            bash .github/scripts/check_server_image.sh "$arch" "$image" server-image-audit
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Server_Image_Audit
+          path: server-image-audit/
 
       - name: Upload Server Image (AMD64)
         uses: actions/upload-artifact@v4

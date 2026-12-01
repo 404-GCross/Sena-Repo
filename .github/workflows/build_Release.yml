@@ -391,11 +391,24 @@ jobs:
           esac
           echo "Pushing Docker images with moving tag: $MOVE_TAG"
           docker buildx build --platform linux/amd64,linux/arm64 \
+            --metadata-file "$RUNNER_TEMP/server-image.json" \
             -t ghcr.io/404-gcross/sena-repo:${MOVE_TAG} \
             -t ghcr.io/404-gcross/sena-repo:v${VERSION} \
             -t docker.io/${DOCKERHUB_NAMESPACE}/sena-repo:${MOVE_TAG} \
             -t docker.io/${DOCKERHUB_NAMESPACE}/sena-repo:v${VERSION} \
             server/ --build-arg SENA_VERSION=${VERSION} --push
+
+      - name: Verify published server images and inventory dependencies
+        run: |
+          image="ghcr.io/404-gcross/sena-repo@$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/server-image.json")"
+          for arch in amd64 arm64; do
+            bash .github/scripts/check_server_image.sh "$arch" "$image" server-image-audit
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Server_Image_Audit
+          path: server-image-audit/
 
       - name: Upload Server Image (AMD64)
         uses: actions/upload-artifact@v4
