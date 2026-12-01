@@ -8,6 +8,8 @@ Usage:
 """
 import argparse, hashlib, json, logging, re, threading, time, unicodedata
 from difflib import SequenceMatcher
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import httpx
@@ -15,6 +17,7 @@ from services.file_source import SourceUnavailable, local_files
 from services.task_stop import checkpoint
 
 from utils.log_redaction import redact_exception
+from utils.process_lock import process_lock
 
 logger = logging.getLogger(__name__)
 
@@ -855,7 +858,22 @@ def parse_index(raw: bytes) -> dict:
     return data
 
 
-def publish_scan_index(path: Path, data: dict):
+@contextmanager
+def patch_index_lock(path: Path):
+    with process_lock(path.with_suffix(".write.lock"), blocking=False) as acquired:
+        if not acquired:
+            raise SourceUnavailable("补丁索引正在写入，请稍后重试")
+        yield
+
+
+def publish_scan_index(path: Path, data: dict, *, expected):
+    with patch_index_lock(path):
+        if load_existing(path) != expected:
+            raise SourceUnavailable("扫描期间补丁索引已变化，已保留最新记录，请重试")
+        write_index_locked(path, data)
+
+
+def write_index_locked(path: Path, data: dict):
     import tempfile
 
     def replace(dest, payload):
@@ -931,7 +949,7 @@ def main():
         app_id, file_path, patch_dir, target_dir, label, ptype = args.add
         json_path = base_dir / "patches.json"
         existing = load_existing(json_path)
-        patches = existing.get("patches", []) if existing else []
+        patches = list(existing["patches"]) if existing else []
         patches.append({
             "app_id": int(app_id),
             "file": file_path,
@@ -941,20 +959,20 @@ def main():
             "type": ptype,
             "manifest_status": "confirmed",
         })
-        publish_scan_index(json_path, {"patches": patches})
+        publish_scan_index(json_path, {"patches": patches}, expected=existing)
         print(f"已添加: {file_path}")
         return
 
     # Scan mode
     json_path = base_dir / "patches.json"
+    existing = load_existing(json_path)
     scanned = scan_patches_dir(base_dir)
 
     if not scanned:
         print(f"未在 {base_dir} 找到任何压缩包")
         return
 
-    existing = load_existing(json_path)
-    patches = merge(existing.get("patches", []) if existing else [], scanned)
+    patches = merge(deepcopy(existing["patches"]) if existing else [], scanned)
 
     # Show summary
     print(f"扫描 {base_dir}")
@@ -969,7 +987,7 @@ def main():
         if p.get("label"):
             print(f"       label={p['label']}")
 
-    publish_scan_index(json_path, {"patches": patches})
+    publish_scan_index(json_path, {"patches": patches}, expected=existing)
 
     todo = sum(1 for p in patches if p.get("manifest_status") != "confirmed")
     if todo:

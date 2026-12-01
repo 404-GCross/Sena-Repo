@@ -35,6 +35,7 @@ from services.scraper.orchestrator import (
     finish_stopped_scrape,
 )
 from services.scraper.base import rank_scraper_results
+from services.game_images import replace_game_images
 from services.oauth_tokens import OAuthReauthRequired, OAuthTokenError
 from utils.log_redaction import redact_exception
 
@@ -361,40 +362,36 @@ async def scrape_apply(
     client_kwargs = {"timeout": httpx.Timeout(30.0), "trust_env": False}
     if config.proxy:
         client_kwargs["proxy"] = config.proxy
+    images = {}
     if cover_url or hero_url:
         async with httpx.AsyncClient(**client_kwargs) as c:
             if cover_url:
                 try:
                     resp = await _safe_get(c, cover_url)
                     resp.raise_for_status()
-                    cover_path = config.covers_path / f"{game_id}_{source}.jpg"
-                    config.covers_path.mkdir(parents=True, exist_ok=True)
-                    cover_path.write_bytes(resp.content)
-                    game.cover_path = str(cover_path)
+                    images["cover_path"] = resp.content
                 except Exception as e:
                     logger.warning("Cover download failed: %s", redact_exception(e))
+                    raise HTTPException(400, "封面下载失败，原图已保留") from None
             # Download hero/landscape banner to backgrounds folder
             if hero_url:
                 try:
                     resp = await _safe_get(c, hero_url)
                     resp.raise_for_status()
-                    bg_dir = config.backgrounds_path
-                    bg_dir.mkdir(parents=True, exist_ok=True)
-                    bg_path = bg_dir / f"{game_id}_hero.jpg"
-                    bg_path.write_bytes(resp.content)
-                    game.bg_path = str(bg_path)
+                    images["bg_path"] = resp.content
                 except Exception as e:
                     logger.warning("Hero download failed: %s", redact_exception(e))
+                    raise HTTPException(400, "背景下载失败，原图已保留") from None
 
+    values = {"updated_at": datetime.utcnow()}
     if developer:
-        game.developer = developer
+        values["developer"] = developer
     if description:
-        game.description = description[:2000]
+        values["description"] = description[:2000]
     if release_date:
-        game.release_date = release_date
+        values["release_date"] = release_date
     if is_nsfw is not None:
-        game.is_nsfw = bool(is_nsfw)
-        game.nsfw_manual = True
+        values.update(is_nsfw=bool(is_nsfw), nsfw_manual=True)
     sfx = ""
     sf = {
         "vndb_kana": "vndb_id",
@@ -405,11 +402,8 @@ async def scrape_apply(
     }
     sfx = sf.get(source, "")
     if sfx and source_id:
-        setattr(game, sfx, source_id)
-
-    game.updated_at = datetime.utcnow()
-    session.add(game)
-    await session.commit()
+        values[sfx] = source_id
+    await replace_game_images(session, game, config, images, values)
     return {"message": "已应用"}
 
 
@@ -763,6 +757,16 @@ async def get_scrape_job(
 
 # --- Cover management ---
 
+async def _remote_game_image(session, game, key, url):
+    config = load_config()
+    async with httpx.AsyncClient(timeout=30, trust_env=False, proxy=config.proxy or None) as client:
+        try:
+            response = await _safe_get(client, url)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise HTTPException(400, "图片下载失败") from None
+    return await replace_game_images(session, game, config, {key: response.content})
+
 @router.post("/games/{game_id}/cover", response_model=MessageResponse)
 async def update_game_cover(
     game_id: int,
@@ -781,26 +785,8 @@ async def update_game_cover(
     ensure_game_unlocked(game)
 
     if cover_url:
-        config = load_config()
-        covers_dir = config.covers_path
-        covers_dir.mkdir(parents=True, exist_ok=True)
-        ext = ".jpg"
-        cover_path = covers_dir / f"{game_id}_manual{ext}"
-
-        client_kwargs = {"timeout": httpx.Timeout(30.0), "trust_env": False}
-        if config.proxy:
-            client_kwargs["proxy"] = config.proxy
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            try:
-                resp = await _safe_get(client, cover_url)
-                resp.raise_for_status()
-                cover_path.write_bytes(resp.content)
-                game.cover_path = str(cover_path)
-                await session.commit()
-                return {"message": "Cover updated", "cover_path": game.cover_path}
-            except Exception as e:
-                logger.warning("Cover download failed: %s", redact_exception(e))
-                raise HTTPException(status_code=400, detail="封面下载失败")
+        saved = await _remote_game_image(session, game, "cover_path", cover_url)
+        return {"message": "Cover updated", **saved}
 
     return MessageResponse(message="No cover URL provided")
 
@@ -831,22 +817,6 @@ async def upload_game_cover(
         raise HTTPException(status_code=400, detail="不支持的图片格式，仅支持 JPG/PNG/GIF/WebP")
 
     config = load_config()
-    covers_dir = config.covers_path
-    covers_dir.mkdir(parents=True, exist_ok=True)
-
-    # Delete old cover if exists (validate path is within covers dir)
-    if game.cover_path:
-        cover_path_obj = Path(game.cover_path)
-        try:
-            cover_path_obj.resolve().relative_to(config.covers_path.resolve())
-        except ValueError:
-            pass  # path outside covers dir — skip deletion
-        else:
-            if cover_path_obj.is_file():
-                try: os.remove(str(cover_path_obj))
-                except Exception: pass
-
-    cover_path = covers_dir / f"{game_id}_upload{ext}"
     try:
         content = await read_upload(file, limit=20 * 1024 * 1024, label="封面")
     except HTTPException as exc:
@@ -857,11 +827,9 @@ async def upload_game_cover(
             exc.status_code,
         )
         raise
-    cover_path.write_bytes(content)
-    game.cover_path = str(cover_path)
-    await session.commit()
-    logger.info("Game cover uploaded: actor_id=%s game_id=%s", user.id, game_id)
-    return {"message": "Cover uploaded", "cover_path": game.cover_path}
+    saved = await replace_game_images(session, game, config, {"cover_path": content})
+    logger.info("Game cover uploaded: game_id=%s", game_id)
+    return {"message": "Cover uploaded", **saved}
 
 
 @router.delete("/games/{game_id}/cover", response_model=MessageResponse)
@@ -878,19 +846,8 @@ async def delete_game_cover(
     ensure_game_unlocked(game)
 
     if game.cover_path:
-        import os
-        config = load_config()
-        cover_path = Path(game.cover_path)
-        try:
-            cover_path.resolve().relative_to(config.covers_path.resolve())
-        except ValueError:
-            pass  # path outside covers dir — skip deletion
-        else:
-            if cover_path.is_file():
-                os.remove(str(cover_path))
-        game.cover_path = None
-        await session.commit()
-        logger.info("Game cover removed: actor_id=%s game_id=%s", user.id, game_id)
+        await replace_game_images(session, game, load_config(), {"cover_path": None})
+        logger.info("Game cover removed: game_id=%s", game_id)
 
     return MessageResponse(message="Cover removed")
 
@@ -912,29 +869,8 @@ async def update_game_background(
     ensure_game_unlocked(game)
 
     if bg_url:
-        config = load_config()
-        bg_dir = config.backgrounds_path
-        bg_dir.mkdir(parents=True, exist_ok=True)
-        from urllib.parse import urlparse
-        _bg_url_path = urlparse(bg_url).path.lower()
-        _ext_map = {".webp": ".webp", ".gif": ".gif", ".png": ".png", ".jpeg": ".jpg", ".jpg": ".jpg"}
-        ext = next((v for k, v in _ext_map.items() if _bg_url_path.endswith(k)), ".jpg")
-        bg_path = bg_dir / f"{game_id}_bg{ext}"
-
-        client_kwargs = {"timeout": httpx.Timeout(30.0), "trust_env": False}
-        if config.proxy:
-            client_kwargs["proxy"] = config.proxy
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            try:
-                resp = await _safe_get(client, bg_url)
-                resp.raise_for_status()
-                bg_path.write_bytes(resp.content)
-                game.bg_path = str(bg_path)
-                await session.commit()
-                return MessageResponse(message="Background updated from URL")
-            except Exception as e:
-                logger.warning("Background download failed: %s", redact_exception(e))
-                raise HTTPException(status_code=400, detail="背景下载失败")
+        await _remote_game_image(session, game, "bg_path", bg_url)
+        return MessageResponse(message="Background updated from URL")
 
     return MessageResponse(message="No background URL provided")
 
@@ -964,22 +900,6 @@ async def upload_game_background(
         raise HTTPException(status_code=400, detail="不支持的图片格式，仅支持 JPG/PNG/GIF/WebP")
 
     config = load_config()
-    bg_dir = config.backgrounds_path
-    bg_dir.mkdir(parents=True, exist_ok=True)
-
-    # Delete old background if exists (validate path is within backgrounds dir)
-    if game.bg_path:
-        bg_path_obj = Path(game.bg_path)
-        try:
-            bg_path_obj.resolve().relative_to(config.backgrounds_path.resolve())
-        except ValueError:
-            pass  # path outside backgrounds dir — skip deletion
-        else:
-            if bg_path_obj.is_file():
-                try: os.remove(str(bg_path_obj))
-                except Exception: pass
-
-    bg_path = bg_dir / f"{game_id}_hero{ext}"
     try:
         content = await read_upload(file, limit=20 * 1024 * 1024, label="背景图")
     except HTTPException as exc:
@@ -990,13 +910,9 @@ async def upload_game_background(
             exc.status_code,
         )
         raise
-    bg_path.write_bytes(content)
-    game.bg_path = str(bg_path)
-    await session.commit()
-    logger.info(
-        "Game background uploaded: actor_id=%s game_id=%s", user.id, game_id
-    )
-    return {"message": "Background uploaded", "bg_path": game.bg_path}
+    saved = await replace_game_images(session, game, config, {"bg_path": content})
+    logger.info("Game background uploaded: game_id=%s", game_id)
+    return {"message": "Background uploaded", **saved}
 
 
 @router.delete("/games/{game_id}/background", response_model=MessageResponse)
@@ -1013,20 +929,7 @@ async def delete_game_background(
     ensure_game_unlocked(game)
 
     if game.bg_path:
-        import os
-        config = load_config()
-        bg_path = Path(game.bg_path)
-        try:
-            bg_path.resolve().relative_to(config.backgrounds_path.resolve())
-        except ValueError:
-            pass  # path outside backgrounds dir — skip deletion
-        else:
-            if bg_path.is_file():
-                os.remove(str(bg_path))
-        game.bg_path = None
-        await session.commit()
-        logger.info(
-            "Game background removed: actor_id=%s game_id=%s", user.id, game_id
-        )
+        await replace_game_images(session, game, load_config(), {"bg_path": None})
+        logger.info("Game background removed: game_id=%s", game_id)
 
     return MessageResponse(message="Background removed")

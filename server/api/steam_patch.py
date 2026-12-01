@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio, hashlib, json, logging, re, shutil, subprocess, tempfile, threading, time, zipfile
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
@@ -23,6 +24,7 @@ from services.file_source import SourceUnavailable, adapter_from_source, normali
 from utils.log_redaction import redact_exception
 from services.task_stop import TaskStopped, checkpoint, run_id, signal_stop, stop_scope
 from utils.secrets import encrypt_secret
+from scan_patches import patch_index_lock, write_index_locked
 from services.steam_names import (
     MAX_APP_ID, MAX_BATCH_IDS, MAX_BODY_BYTES,
     SteamNameResolver, SteamNamesLimited, SteamNamesUnavailable,
@@ -619,8 +621,17 @@ def _update_patch_record(
     lookup_key: str,
     values: dict,
     file_hint: str | None = None,
+    *, expected: dict | None = None,
 ) -> dict:
     json_path = index_dir / "patches.json"
+    try:
+        with patch_index_lock(json_path):
+            return _edit_patch_locked(json_path, lookup_key, values, file_hint, expected)
+    except SourceUnavailable as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+def _edit_patch_locked(json_path, lookup_key, values, file_hint, expected):
     if not json_path.is_file():
         raise HTTPException(status_code=404, detail="patches.json not found")
     try:
@@ -636,6 +647,8 @@ def _update_patch_record(
             matched = True
         if not matched:
             continue
+        if expected is not None and _normalize_patch_record(patch) != expected:
+            raise HTTPException(409, "分析期间补丁配置已变化，请刷新")
         if not patch.get("patch_id"):
             patch["patch_id"] = _make_patch_id(patch)
         for key, value in values.items():
@@ -648,8 +661,7 @@ def _update_patch_record(
         normalized = _normalize_patch_record(patch)
         patch.clear()
         patch.update(normalized)
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        write_index_locked(json_path, data)
         return patch
 
     raise HTTPException(status_code=404, detail=f"未找到补丁: {lookup_key}")
@@ -1437,6 +1449,8 @@ async def _scan_patches_locked(mode, user, session, confirm_empty_root=None):
     try:
         from scan_patches import scan_patches_dir, scan_patches_source, load_existing, merge, publish_scan_index
 
+        json_path = index_dir / "patches.json"
+        existing = load_existing(json_path)
         scanned = []
         roots = await _patch_roots(session)
         all_roots = roots
@@ -1497,17 +1511,15 @@ async def _scan_patches_locked(mode, user, session, confirm_empty_root=None):
             if not local_scanned:
                 empty_roots.append(root)
 
-        json_path = index_dir / "patches.json"
         checkpoint()
-        existing = load_existing(json_path)
-        existing_list = existing["patches"] if existing is not None else []
+        existing_list = deepcopy(existing["patches"]) if existing is not None else []
         if confirm_empty_root is not None:
             if scanned:
                 raise SourceUnavailable("目录已恢复非空，未清理；请重新合并刷新")
             kept = [
                 p for p in existing_list if owner(p) is not roots[0]
             ]
-            publish_scan_index(json_path, {"patches": kept})
+            publish_scan_index(json_path, {"patches": kept}, expected=existing)
             return {
                 "status": "completed",
                 "scanned": 0,
@@ -1541,7 +1553,7 @@ async def _scan_patches_locked(mode, user, session, confirm_empty_root=None):
         else:
             merged_patches = _normalize_patch_records(merge(existing_list, scanned))
         checkpoint()
-        publish_scan_index(json_path, {'patches': merged_patches})
+        publish_scan_index(json_path, {'patches': merged_patches}, expected=existing)
         logger.info(
             "Patch scan finished: roots=%d scanned=%d indexed=%d index=%s",
             len(roots),
@@ -1587,15 +1599,35 @@ async def _scan_patches_locked(mode, user, session, confirm_empty_root=None):
             status_code=500, detail="Patch scan failed; check server logs"
         )
 
-def _publish_patch_index(path, data):
-    temp = path.with_suffix(".scan.tmp")
+def _commit_rescrape(path, proposals):
+    from scan_patches import load_existing
     try:
-        temp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+        with patch_index_lock(path):
+            data = load_existing(path)
+            current = {_make_patch_id(p): p for p in (data or {}).get("patches", [])}
+            changed = False
+            for before, after, result in proposals:
+                if result.status != "updated":
+                    continue
+                entry = current.get(_make_patch_id(before))
+                if entry is None or entry.get("locked") or entry.get("metadata_locked") or any(
+                    entry.get(k) != before.get(k) for k in ("app_id", "game_name", "label", "file", "manifest_status", "manifest_updated_at")
+                ):
+                    result.status = "locked" if entry and (entry.get("locked") or entry.get("metadata_locked")) else "skipped"
+                    result.new_app_id = str((entry or {}).get("app_id") or "")
+                    result.game_name = str((entry or {}).get("game_name") or "")
+                    result.name_source = ""
+                    continue
+                for field in ("app_id", "game_name"):
+                    if field == "game_name" and entry.get("name_locked"):
+                        continue
+                    if after.get(field) != before.get(field):
+                        entry[field] = after[field]
+                        changed = True
+            if changed:
+                write_index_locked(path, data)
+    except SourceUnavailable as exc:
+        raise HTTPException(409, str(exc)) from None
 
 
 # Patch type keywords API
@@ -1694,6 +1726,7 @@ async def _rescrape_patch(lookup_key, preview):
         raise HTTPException(status_code=404, detail=f"未找到补丁: {lookup_key}")
 
     old_app_id = str(target.get("app_id", "") or "")
+    before = dict(target)
     filename = target.get("file", "").split("/")[-1]
     if target.get("locked"):
         logger.info("Patch rescrape skipped (locked): lookup_key=%s", lookup_key)
@@ -1774,7 +1807,7 @@ async def _rescrape_patch(lookup_key, preview):
 
     checkpoint()
     if not preview:
-        _publish_patch_index(json_path, data)
+        _commit_rescrape(json_path, [(before, target, result)])
 
     logger.info(
         "Patch rescrape: lookup_key=%s status=%s app_id=%s preview=%s",
@@ -1901,16 +1934,16 @@ async def _rescrape_all_patches():
             return result
 
     _set_patch_scan_state(total=len(patches))
+    originals = [dict(p) for p in patches]
     tasks = [rescrape_limited(p) for p in patches]
     results = await _asyncio.gather(*tasks, return_exceptions=True)
     checkpoint()
     for result in results:
         if isinstance(result, BaseException):
             raise result
+    _commit_rescrape(json_path, zip(originals, patches, results))
     updated = sum(1 for r in results if r.status == "updated")
     locked = sum(1 for r in results if r.status == "locked")
-
-    _publish_patch_index(json_path, data)
 
     logger.info(
         "Batch patch rescrape finished: updated=%d locked=%d total=%d",

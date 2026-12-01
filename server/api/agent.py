@@ -182,6 +182,7 @@ async def configure_local_patch(
             "manifest_sha256": digest,
             "manifest_updated_at": datetime.now(timezone.utc).isoformat(),
         },
+        expected=record,
     )
     return {"status": "confirmed", **values}
 

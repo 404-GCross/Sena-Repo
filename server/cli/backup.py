@@ -2106,6 +2106,9 @@ async def apply_restore(config, archive: Path, payload: dict[str, Any], *,
         )
         if not scan_idle:
             fail("扫描任务正在进行，请稍后再试", 4)
+        if wants_patch and payload["rules"]:
+            from scan_patches import patch_index_lock
+            stack.enter_context(patch_index_lock(patch_rules.patch_index_path(config)))
         journal = None
         database_committed = False
         try:

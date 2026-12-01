@@ -825,7 +825,10 @@ async def patch_scan(runtime):
         await runtime.check()
         if fallback is not None:
             await start_item(runtime, "directory", root.id, root.path)
-            latest = {api._make_patch_id(p): p for p in api._load_all_patches(index)}
+            from scan_patches import load_existing, publish_scan_index
+            path = index / "patches.json"
+            snapshot = load_existing(path)
+            latest = {api._make_patch_id(p): p for p in (snapshot or {}).get("patches", [])}
             fallback_keys = []
             for entry in fallback:
                 key = api._make_patch_id(entry)
@@ -840,9 +843,7 @@ async def patch_scan(runtime):
                         "size": entry.get("size", 0),
                     }
             if fallback_keys:
-                api._publish_patch_index(
-                    index / "patches.json", {"patches": list(latest.values())}
-                )
+                publish_scan_index(path, {"patches": list(latest.values())}, expected=snapshot)
             await record(runtime, root.id, '', 'fallback', '智能清单不可用，该目录已使用常规补丁扫描', {"fallback_completed": True})
             for key in fallback_keys:
                 await runtime.check()
@@ -1013,7 +1014,10 @@ async def patch_scan(runtime):
                 await catalog.close()
             await runtime.check()
             # Re-read before applying so a manual configuration made during analysis wins.
-            latest = {api._make_patch_id(p): p for p in api._load_all_patches(index)}
+            from scan_patches import load_existing, publish_scan_index
+            target = index / "patches.json"
+            snapshot = load_existing(target)
+            latest = {api._make_patch_id(p): api._normalize_patch_record(p) for p in (snapshot or {}).get("patches", [])}
             if latest.get(key, {}) != previous:
                 await record(
                     runtime, key, digest, "review", "分析期间补丁配置已变化，保留原配置"
@@ -1026,15 +1030,11 @@ async def patch_scan(runtime):
             merged.setdefault("target_dir", "")
             merged.setdefault("manifest_status", "pending")
             latest[key] = merged
-            target = index / "patches.json"
-            temp = target.with_suffix(".agent.tmp")
-            temp.write_text(
-                json.dumps(
-                    {"patches": list(latest.values())}, ensure_ascii=False, indent=2
-                ),
-                encoding="utf-8",
-            )
-            temp.replace(target)
+            try:
+                publish_scan_index(target, {"patches": list(latest.values())}, expected=snapshot)
+            except SourceUnavailable:
+                await record(runtime, key, digest, "review", "补丁索引已变化或正在写入，未覆盖现有记录")
+                continue
             by_id[key] = merged
             digest = fingerprint(
                 [
