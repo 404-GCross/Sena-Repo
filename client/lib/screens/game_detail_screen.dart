@@ -18,6 +18,7 @@ import "package:shared_preferences/shared_preferences.dart";
 import "../models/game.dart";
 import "../services/api_client.dart";
 import "../services/download_service.dart";
+import '../services/download_layout.dart';
 import "../services/file_open_service.dart";
 import "../services/logger_service.dart";
 import "../services/manager_install_service.dart";
@@ -52,8 +53,9 @@ class _GameDetailScreenState extends State<GameDetailScreen>
 
   // Pending download info — retried after storage permission granted
   GameDetail? _pendingGame;
-  dynamic _pendingVersion;
+  GameVersion? _pendingVersion;
   String? _pendingTargetDir;
+  String? _pendingRelative;
 
   ApiClient get _api => context.read<GameProvider>().api;
   String get _baseUrl => _api.baseUrl;
@@ -113,13 +115,15 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     final game = _pendingGame;
     final v = _pendingVersion;
     final targetDir = _pendingTargetDir;
+    final relative = _pendingRelative;
     _pendingGame = null;
     _pendingVersion = null;
     _pendingTargetDir = null;
+    _pendingRelative = null;
     if (game == null || v == null || !mounted) return;
     final granted = await DownloadService().checkStoragePermissionGranted();
     if (granted) {
-      _startDownload(game, v, targetDir: targetDir);
+      _startDownload(game, v, targetDir: targetDir, relative: relative);
     }
   }
 
@@ -1850,20 +1854,29 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     return "${(bytes / 1073741824).toStringAsFixed(1)} GB";
   }
 
+  String _installRelative(GameDetail game, GameVersion version, DownloadLayout layout) {
+    final folder = game.folderPath.replaceAll('\\', '/').replaceFirst(RegExp(r'/+$'), '');
+    return downloadRelativeTarget(layout, filename: version.filename, game: game.name,
+      company: game.companyName ?? '', libraryPath: version.libraryRelativePath,
+      insideGameFolder: folder.isNotEmpty && version.filePath.replaceAll('\\', '/').startsWith('$folder/'));
+  }
+
   Future<void> _showDownloadDialog(GameDetail game) async {
     if (game.versions.isEmpty) return;
 
     final prefs = await SharedPreferences.getInstance();
     final defaultDir = prefs.getString("local_download_dir") ?? "";
+    final layout = await DownloadLayout.load();
     var selectedVersion = game.versions.first;
     var targetDir = defaultDir;
     if (!mounted) return;
 
-    final v = await showDialog<dynamic>(
+    final v = await showDialog<GameVersion>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
           return AlertDialog(
+            scrollable: true,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(AppRadius.lg),
             ),
@@ -1946,6 +1959,9 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                       });
                     },
                   ),
+                  const SizedBox(height: 8),
+                  SelectableText('保存到：${targetDir.isEmpty ? '所选目录' : targetDir}${Platform.pathSeparator}${_installRelative(game, selectedVersion, layout).replaceAll('/', Platform.pathSeparator)}',
+                    style: AppText.bodySmall),
                 ],
               ),
             ),
@@ -1965,7 +1981,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
       ),
     );
     if (v == null || !mounted) return;
-    await _startDownload(game, v, targetDir: targetDir);
+    await _startDownload(game, v, targetDir: targetDir, relative: _installRelative(game, v, layout));
   }
 
   Future<void> _showManagerInstallDialog(GameDetail game) async {
@@ -2407,14 +2423,17 @@ class _GameDetailScreenState extends State<GameDetailScreen>
 
   Future<void> _startDownload(
     GameDetail game,
-    dynamic v, {
+    GameVersion v, {
     String? targetDir,
+    String? relative,
   }) async {
     final picked = targetDir?.trim() ?? "";
     final dlDir = picked.isNotEmpty
         ? picked
         : await LocalDirs.ensureDownloadDir(context);
     if (dlDir == null || dlDir.isEmpty || !mounted) return;
+    final installRelative = relative ?? _installRelative(game, v, await DownloadLayout.load());
+    if (!mounted) return;
 
     // On Android: check storage permission before starting download
     if (Platform.isAndroid &&
@@ -2425,6 +2444,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
         _pendingGame = game;
         _pendingVersion = v;
         _pendingTargetDir = dlDir;
+        _pendingRelative = installRelative;
         await _showStoragePermissionDialog();
         return;
       }
@@ -2474,6 +2494,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
       bgUrl: bgUrl,
       extractPassword: v.extractPassword,
       targetDir: dlDir,
+      installRelative: installRelative,
       expectedBytes: v.fileSize,
     );
     if (mounted) {

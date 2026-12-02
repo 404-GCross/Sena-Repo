@@ -555,6 +555,8 @@ async def _scrape_game_cover(game_id, sources, session, user):
                 await scraper.close()
 
     checkpoint()
+    from services.library_identity import reconcile_library
+    await reconcile_library(session, [game.root_id])
     return {
         "game_id": game_id,
         "game_name": game.name,

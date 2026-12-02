@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import selectinload
 
 import database as db
@@ -278,6 +278,7 @@ async def _export_library(session, source_keys: dict[int, str] | None = None) ->
                 "root_key": root_keys.get(game.root_id),
                 "root": root_paths.get(game.root_id),
                 "folder_path": game.folder_path,
+                "merged_into_key": game_keys.get(game.merged_into_id),
                 "entry_source": game.entry_source,
                 "cover": _basename(game.cover_path),
                 "background": _basename(game.bg_path),
@@ -932,11 +933,20 @@ def normalise_payload(data: dict[str, Any]) -> dict[str, Any]:
             if value and value not in media[kind]:
                 fail(f"备份结构不正确: 游戏 {entry.get('name')} 的图片不在媒体清单中", 3)
 
+    by_key = {game['key']: game for game in games}
+    for entry in games:
+        target_key = entry.get('merged_into_key')
+        if target_key is not None:
+            target = by_key.get(target_key) if isinstance(target_key, str) else None
+            if not target or target is entry or target.get('merged_into_key') or entry.get('is_deleted') is not True:
+                fail('备份结构不正确: 已归并条目的目标无效', 3)
     versions = _expect_list(library.get("versions") or [], "library.versions")
     for entry in versions:
         entry = _expect_dict(entry, "library.versions[]")
         if entry.get("game_key") not in game_keys:
             fail("备份结构不正确: 版本引用了缺失的游戏", 3)
+        if by_key[entry['game_key']].get('merged_into_key'):
+            fail('备份结构不正确: 版本应属于合并后的游戏', 3)
         if entry.get("source_key") and entry["source_key"] not in source_keys:
             fail("备份结构不正确: 版本引用了缺失的文件源", 3)
 
@@ -1279,6 +1289,7 @@ async def import_library(
     }
     directories = media_dirs(config)
     game_ids: dict[str, int] = {}
+    restored_games = {}
     locked_game_ids: set[int] = set()
 
     for entry in library.get("games") or []:
@@ -1375,9 +1386,21 @@ async def import_library(
         if updated_at is not None:
             game.updated_at = updated_at
         game_ids[key] = game.id
+        restored_games[key] = game
 
+    for entry in library.get('games') or []:
+        game = restored_games.get(entry['key'])
+        if game is None or game.id in locked_game_ids:
+            continue
+        if 'merged_into_key' in entry or not game.is_deleted:
+            game.merged_into_id = game_ids.get(entry.get('merged_into_key'))
+        if game.merged_into_id:
+            # Merge-mode restore can have extra local versions absent from the archive.
+            await session.execute(update(GameVersion).where(GameVersion.game_id == game.id).values(game_id=game.merged_into_id))
+
+    merged_owners = {g.id: g.merged_into_id for g in restored_games.values() if g.merged_into_id}
     versions = {
-        (version.game_id, version.file_path): version
+        version.file_path: version
         for version in (await session.execute(select(GameVersion))).scalars()
     }
     for entry in library.get("versions") or []:
@@ -1414,10 +1437,13 @@ async def import_library(
             "checksum": entry.get("checksum"),
             "checksum_updated_at": _parse_dt(entry.get("checksum_updated_at")),
         }
-        version = versions.get((game_id, file_path))
+        version = versions.get(file_path)
         if version is None:
             session.add(GameVersion(**data))
             stats["versions_new"] += 1
+        elif version.game_id != game_id and merged_owners.get(version.game_id) != game_id:
+            notes.append('版本已有其他本机归属，保留原记录')
+            continue
         else:
             for field_name, value in data.items():
                 setattr(version, field_name, value)

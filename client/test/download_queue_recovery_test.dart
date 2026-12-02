@@ -51,6 +51,7 @@ void main() {
                 gameName: 'fixture',
                 companyName: 'test',
                 targetDir: temp.path,
+                installRelative: id == 2 ? 'source/company/2.apk' : null,
               )
               ..streamPrefix = true
               ..receivedBytes = 3
@@ -78,6 +79,13 @@ void main() {
               .timeout(const Duration(seconds: 15));
           for (final task in downloads.currentTasks) {
             expect(task.status, 'done', reason: task.error);
+            final components = task.gameId == 1
+                ? ['test', '1.apk']
+                : ['source', 'company', '2.apk'];
+            expect(
+              task.outputPath,
+              [temp.path, ...components].join(Platform.pathSeparator),
+            );
             expect(
               await File(task.outputPath!).readAsString(),
               task.gameId == 1 ? 'oldend' : 'newend',

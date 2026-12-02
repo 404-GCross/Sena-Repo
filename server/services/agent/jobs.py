@@ -22,7 +22,8 @@ from models.file_source import FileSource
 from models.game import Game, GameVersion, PlatformCategory
 from models.root_directory import RootDirectory
 from services.agent.inventory import inventory, inspect_file, relative_path
-from services.agent.metadata import Catalog, select_metadata
+from services.agent.metadata import Catalog, select_metadata, _anchor_matches
+from services.library_identity import ID_FIELDS, matches_source_titles, reconcile_library
 from services.agent.covers import COVER_POLICY_VERSION
 from services.agent.nsfw import inspect_game_images
 from services.agent.providers import ModelError, tool_spec
@@ -341,6 +342,10 @@ async def discover_root(runtime, root, preflight=None):
                             continue
                         result = catalog.results[proposal.candidate]
                         identity = (result.source_name, result.source_id)
+                        if not owners and (known_identities.get(identity) or identity in identity_groups):
+                            if not matches_source_titles(selected, result):
+                                await record(runtime, parent, digest, 'review', '文件与目录名不能核实该作品版本，未自动并入已有游戏')
+                                continue
                         if not owners and known_identities.get(identity):
                             owners.add(known_identities[identity])
                         archives = [
@@ -362,6 +367,10 @@ async def discover_root(runtime, root, preflight=None):
                         )
                         if owners:
                             owner = await session.get(Game, next(iter(owners)))
+                            if not all(_anchor_matches(result, {f: getattr(owner, f) for f in ID_FIELDS})):
+                                assigned.update(f['path'] for f in selected if f['path'] in existing)
+                                await record(runtime, parent, digest, 'review', '候选作品与文件已有的作品 ID 冲突，保留归属待核实')
+                                continue
                             if owner.metadata_locked or owner.name_locked:
                                 assigned.update(f["path"] for f in selected)
                                 continue
@@ -599,6 +608,9 @@ async def scrape_game(runtime, game, client):
             )
             original_updated = game.updated_at
             await session.refresh(game)
+            if not all(_anchor_matches(result, {f: getattr(game, f) for f in ID_FIELDS})):
+                await record(runtime, game.id, digest, 'review', '候选作品与已保存的作品 ID 冲突，保留现有资料')
+                return
             if game.metadata_locked or game.updated_at != original_updated:
                 await record(
                     runtime,
@@ -1172,7 +1184,7 @@ async def _run_job(job_id):
                                 failed_roots.append(rid)
                         if failed_roots:
                             raise SourceUnavailable(f'目录 {failed_roots} 未完整扫描，已停止本轮后续阶段')
-                    query = select(Game.id, Game.name).where(Game.is_deleted.is_(False)).order_by(Game.id)
+                    query = select(Game.id, Game.name, Game.root_id).where(Game.is_deleted.is_(False)).order_by(Game.id)
                     if job.kind == "game":
                         query = query.where(
                             Game.root_id.in_(
@@ -1185,7 +1197,8 @@ async def _run_job(job_id):
                         query = query.where(Game.root_id.in_(job.request["root_ids"]))
                     if job.request.get("game_ids"):
                         query = query.where(Game.id.in_(job.request["game_ids"]))
-                    plan = dict((await session.execute(query)).all())
+                    selected = (await session.execute(query)).all()
+                    plan = {row.id: row.name for row in selected}
                     job.item_plan = {str(key): name for key, name in plan.items()}
                     job.current_item = None
                     await session.commit()
@@ -1223,6 +1236,7 @@ async def _run_job(job_id):
                                     "review",
                                     f"条目处理失败（{type(exc).__name__}），可单独重试",
                                 )
+                    await reconcile_library(session, {row.root_id for row in selected})
                 job.message = "任务完成，明确结果已自动应用，请查看待处理项"
                 budget_fallbacks = (
                     await session.execute(

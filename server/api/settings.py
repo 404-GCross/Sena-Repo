@@ -643,7 +643,7 @@ async def restore_from_ignore(
         select(Game).where(Game.folder_path == path, Game.is_deleted == True)
     )
     game = game_result.scalar_one_or_none()
-    if game:
+    if game and game.merged_into_id is None:
         game.is_deleted = False
 
     # Remove from ignore list

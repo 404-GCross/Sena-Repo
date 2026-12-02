@@ -16,6 +16,7 @@ import "../utils/theme_utils.dart";
 import "../utils/version.dart";
 import "../services/api_client.dart";
 import "../services/download_service.dart";
+import '../services/download_layout.dart';
 import "backup_screen.dart";
 import "agent_screen.dart";
 import "../services/agent_service.dart";
@@ -561,6 +562,7 @@ class _DownloadSettingsPage extends StatefulWidget {
 
 class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
   String _downloadDir = "";
+  DownloadLayout _layout = DownloadLayout.server;
   String _shortcutDir = "";
   int _maxConcurrent = 3;
   final _speedCtrl = TextEditingController();
@@ -583,10 +585,12 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
     final dir = await service.downloadDir;
     final maxConcurrent = await service.maxConcurrentDownloads;
     final speedLimit = await service.downloadSpeedLimitKbps;
+    final layout = await DownloadLayout.load();
     await ShortcutService.loadCustomDesktopDir();
     if (!mounted) return;
     setState(() {
       _downloadDir = dir;
+      _layout = layout;
       _shortcutDir = ShortcutService.customDesktopDir ?? "";
       _maxConcurrent = maxConcurrent;
       _speedCtrl.text = speedLimit > 0 ? "$speedLimit" : "";
@@ -664,6 +668,23 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                         icon: const Icon(Icons.edit, size: 16),
                         label: const Text("更改"),
                       ),
+                    ),
+                  ),
+                  ListTile(
+                    title: const Text('安装目录结构'),
+                    subtitle: Text(_layout == DownloadLayout.server ? '保留所选版本在游戏库中的相对路径' : '使用游戏资料中的会社名和作品名'),
+                    trailing: DropdownButton<DownloadLayout>(
+                      value: _layout,
+                      items: [for (final option in DownloadLayout.values) DropdownMenuItem(value: option, child: Text(option.label))],
+                      onChanged: (value) async {
+                        if (value == null) return;
+                        try {
+                          await value.save();
+                          if (mounted) setState(() => _layout = value);
+                        } catch (e) {
+                          if (context.mounted) await showFeedbackDialog(context, '$e', title: '保存下载设置失败', error: true);
+                        }
+                      },
                     ),
                   ),
                   if (Platform.isWindows) ...[

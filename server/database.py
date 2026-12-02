@@ -176,6 +176,9 @@ async def create_tables():
             if column not in agent_columns:
                 await conn.exec_driver_sql(f"ALTER TABLE agent_jobs ADD COLUMN {column} JSON")
         game_columns = {row[1] for row in await conn.exec_driver_sql("PRAGMA table_info(games)")}
+        if "merged_into_id" not in game_columns:
+            await conn.exec_driver_sql("ALTER TABLE games ADD COLUMN merged_into_id INTEGER")
+        await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_games_merged_into_id ON games(merged_into_id)")
         if "is_nsfw" not in game_columns:
             await conn.exec_driver_sql(
                 "ALTER TABLE games ADD COLUMN is_nsfw BOOLEAN NOT NULL DEFAULT 0"
@@ -479,6 +482,12 @@ async def create_tables():
         if category_count == 0:
             await _seed_platform_categories(conn)
         await _migrate_default_platform(conn)
+        if 'merged_into_id' not in game_columns:
+            from services.library_identity import reconcile_library
+            roots = (await conn.exec_driver_sql('SELECT id FROM root_directories')).scalars().all()
+            async with AsyncSession(bind=conn) as session:
+                await reconcile_library(session, roots)
+                await session.commit()
 
 
 async def get_engine():

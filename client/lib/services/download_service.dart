@@ -24,6 +24,7 @@ import "package:permission_handler/permission_handler.dart";
 import "api_client.dart" show ApiClient, tokenForServer, userIdForServer;
 import "server_origin.dart";
 import "download_origin.dart";
+import 'download_layout.dart';
 import "tls_policy.dart";
 import "archive_safety.dart";
 import "download_tool_policy.dart";
@@ -97,6 +98,7 @@ class DownloadTask {
       expectedBytes: data['expectedBytes'] ?? 0,
       status: data['status'] ?? 'failed',
       outputPath: data['outputPath'],
+      installRelative: data['installRelative'] == null ? null : safeArchiveRelativePath(data['installRelative']),
     );
     if (ownsPartial) {
       task.receivedBytes = data['receivedBytes'] ?? 0;
@@ -119,6 +121,7 @@ class DownloadTask {
   final String sourceType;
   /// Per-download output directory; falls back to the global download dir.
   final String? targetDir;
+  final String? installRelative;
   /// Set for Steam patch injections so an expired signed link can be renewed.
   final String? patchLookupKey;
   /// Token of the server that created this task; never sent to another origin.
@@ -163,6 +166,7 @@ class DownloadTask {
     required this.companyName,
     this.sourceType = "local",
     this.targetDir,
+    this.installRelative,
     this.patchLookupKey,
     this.authToken,
     this.authUserId,
@@ -201,6 +205,7 @@ class DownloadTask {
     "companyName": companyName,
     "sourceType": sourceType,
     "targetDir": targetDir,
+    'installRelative': installRelative,
     "patchLookupKey": patchLookupKey,
     "expectedBytes": expectedBytes,
     "status": status,
@@ -225,6 +230,13 @@ class DownloadService with WidgetsBindingObserver {
   }
   late final Future<void> _ready;
   Future<void> _writes = Future.value();
+  Future<void> _installWrites = Future.value();
+
+  Future<void> _publishInstall(Future<void> Function() write) {
+    final result = _installWrites.then((_) => write());
+    _installWrites = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   bool _lifecycleInitialized = false;
 
@@ -834,6 +846,7 @@ class DownloadService with WidgetsBindingObserver {
     required String companyName,
     String sourceType = "local",
     String? targetDir,
+    String? installRelative,
     String? coverUrl,
     String? bgUrl,
     String? extractPassword,
@@ -852,6 +865,7 @@ class DownloadService with WidgetsBindingObserver {
             companyName: companyName,
             sourceType: sourceType,
             targetDir: targetDir,
+            installRelative: installRelative,
           )
           ..authToken = authToken
           ..expectedBytes = expectedBytes
@@ -968,14 +982,9 @@ class DownloadService with WidgetsBindingObserver {
     final dir = await _taskDir(t);
     final supportDir = (await getApplicationSupportDirectory()).path;
     final tmp = File(_tempArchivePath(supportDir, t));
-    final outDir = _outDir(t, dir);
-    final gameDir = _safePathComponent(
-      t.gameName.isNotEmpty ? t.gameName : _safeName(t.fileName),
-      fallback: "_game",
-    );
     try {
       t._cancelled = false;
-      await Directory(outDir).create(recursive: true);
+      final (outDir, gameDir) = await _installLocation(t, dir);
 
       if (await tmp.exists()) {
         final archiveBytes = await tmp.length();
@@ -1299,14 +1308,9 @@ class DownloadService with WidgetsBindingObserver {
     // Temp file in app internal storage — external storage may delete it
     final supportDir = (await getApplicationSupportDirectory()).path;
     final tmp = File(_tempArchivePath(supportDir, t));
-    final outDir = _outDir(t, dir);
-    final gameDir = _safePathComponent(
-      t.gameName.isNotEmpty ? t.gameName : _safeName(t.fileName),
-      fallback: "_game",
-    );
     try {
       t._cancelled = false;
-      await Directory(outDir).create(recursive: true);
+      final (outDir, gameDir) = await _installLocation(t, dir);
 
       if (t.downloadUrl.isEmpty) {
         if (t.authUserId == null || tokenForServer(t.serverBaseUrl, userId: t.authUserId) == null) {
@@ -1402,20 +1406,27 @@ class DownloadService with WidgetsBindingObserver {
         // Check if APK — move to output dir, skip extraction
         if (t.fileName.toLowerCase().endsWith(".apk")) {
           t.isApk = true;
-          final apkFile = File("$outDir/${_safeName(t.fileName)}");
-          try {
-            await apkFile.parent.create(recursive: true);
-          } catch (_) {}
-          try {
-            await tmp.rename(apkFile.path);
-          } catch (e) {
+          final tree = await SafeFileTree.open(outDir);
+          final apkFile = File(await tree.checkedPath(gameDir));
+          await _publishInstall(() async {
+            if (_stopped(t)) return;
+            await tree.checkedPath(gameDir);
             try {
-              await tmp.copy(apkFile.path);
-              await tmp.delete();
-            } catch (_) {
-              throw Exception("无法保存 APK 文件: $e");
+              await tmp.rename(apkFile.path);
+            } on FileSystemException {
+              final staging = await Directory(outDir).createTemp('.sena_apk_');
+              try {
+                final copy = await tmp.copy('${staging.path}${Platform.pathSeparator}package.apk');
+                if (_stopped(t)) return;
+                await tree.checkedPath(gameDir);
+                await copy.rename(apkFile.path);
+                await _deleteFileQuietly(tmp.path);
+              } finally {
+                await staging.delete(recursive: true);
+              }
             }
-          }
+          });
+          if (_stopped(t)) return;
           t.status = "done";
           t.outputPath = apkFile.path;
           t.progress = 1.0;
@@ -3858,14 +3869,33 @@ class DownloadService with WidgetsBindingObserver {
       }
       checkCancellation();
       final source = await archiveInstallSource(extractTempDir);
-      await outputTree.checkedPath(gameDir);
-      checkCancellation();
-      await replaceDirectorySafely(
-        source,
-        finalDir,
-        isCancelled: () => task != null && _stopped(task),
-        onCommitted: () { if (task != null) task.status = "done"; },
-      );
+      await _publishInstall(() async {
+        await outputTree.checkedPath(gameDir);
+        checkCancellation();
+        if (task != null && task.installRelative != null && await Directory(finalDir).exists()) {
+          // A server-layout directory may also contain other installed versions or APKs.
+          final backup = await Directory(outputTree.root).createTemp('.sena_backup_');
+          var keepBackup = false;
+          try {
+            await copyTreeSafely(source, finalDir, backupDirectory: backup.path,
+                isCancelled: () => _stopped(task), onCommitted: () => task.status = 'done');
+          } on ArchiveRollbackException {
+            keepBackup = true;
+            rethrow;
+          } finally {
+            if (!keepBackup) {
+              try { await backup.delete(recursive: true); } catch (_) {}
+            }
+          }
+          return;
+        }
+        await replaceDirectorySafely(
+          source,
+          finalDir,
+          isCancelled: () => task != null && _stopped(task),
+          onCommitted: () { if (task != null) task.status = "done"; },
+        );
+      });
     } finally {
       // Clean up temp directory
       try {
@@ -4050,21 +4080,7 @@ class DownloadService with WidgetsBindingObserver {
 
   /// Strip path traversal sequences from a filename, keeping only the basename.
   String _safeName(String name) =>
-      _safePathComponent(name.split(RegExp(r"[/\\]")).last, fallback: "_");
-
-  String _safePathComponent(String name, {String fallback = "_"}) {
-    var value = name.trim();
-    value = value.replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F]'), "_");
-    value = value.replaceAll(RegExp(r"[. ]+$"), "");
-    if (value.isEmpty || value == "." || value == "..") return fallback;
-    if (RegExp(
-      r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$",
-      caseSensitive: false,
-    ).hasMatch(value)) {
-      value = "_$value";
-    }
-    return value;
-  }
+      downloadComponent(name.split(RegExp(r"[/\\]")).last);
 
   /// ASCII-only temp name: Android 7zz mishandles some non-ASCII paths and the
   /// old name also leaked the display name into logs.
@@ -4109,13 +4125,17 @@ class DownloadService with WidgetsBindingObserver {
     return downloadDir;
   }
 
-  String _outDir(DownloadTask t, String dir) {
-    final sub = _safePathComponent(
-      t.companyName.isNotEmpty ? t.companyName : "_unknown",
-      fallback: "_unknown",
-    );
-    // Extract directly to 会社/, letting archive folder name be the game folder
-    return "${dir}${Platform.pathSeparator}$sub";
+  Future<(String, String)> _installLocation(DownloadTask t, String dir) async {
+    final legacyLeaf = t.fileName.toLowerCase().endsWith('.apk') || t.gameName.isEmpty
+        ? _safeName(t.fileName) : downloadComponent(t.gameName, fallback: '_game');
+    final relative = t.installRelative ?? '${downloadComponent(t.companyName, fallback: '_unknown')}/$legacyLeaf';
+    final parts = safeArchiveRelativePath(relative).split('/');
+    await Directory(dir).create(recursive: true);
+    final tree = await SafeFileTree.open(dir);
+    final parent = parts.take(parts.length - 1).join('/');
+    if (parent.isNotEmpty) await tree.ensureDirectory(parent);
+    await tree.checkedPath(relative);
+    return (parent.isEmpty ? tree.root : await tree.checkedPath(parent), parts.last);
   }
 
   bool _stopped(DownloadTask t) => t._cancelled || t.status == "paused";

@@ -21,6 +21,7 @@ from utils.regex_patterns import DEFAULT_PLATFORM, match_platform_rule
 from services.file_source import adapter_from_source, canonical_source_path
 from services.scanner import SourceUnavailable, scan_root, scan_source, get_ignore_paths, normalize_game_depth
 from services.task_stop import checkpoint
+from services.library_identity import directory_owner, reconcile_library
 
 logger = logging.getLogger(__name__)
 
@@ -37,14 +38,15 @@ async def clear_scanned_games(
     ).first()
     if active:
         raise ValueError("刮削任务正在运行，请结束后再清空重扫")
-    query = select(Game.id).where(
+    query = select(Game.id, Game.merged_into_id).where(
         Game.entry_source == "library",
         Game.metadata_locked.is_(False),
         Game.name_locked.is_(False),
     )
     if root_ids is not None:
         query = query.where(Game.root_id.in_(root_ids))
-    ids = list((await session.execute(query)).scalars())
+    eligible = dict((await session.execute(query)).all())
+    ids = [key for key, owner in eligible.items() if not owner or owner in eligible]
     if ids:
         await session.execute(delete(GameTag).where(GameTag.game_id.in_(ids)))
         await session.execute(delete(GameVersion).where(GameVersion.game_id.in_(ids)))
@@ -177,6 +179,13 @@ async def import_from_root(
     )
 
     stats = {"new_games": 0, "updated_games": 0, "new_versions": 0, "total": 0}
+    await reconcile_library(session, [root.id])
+    seen_game_ids = set()
+    ignored = await get_ignore_paths(session)
+    existing_versions = await session.execute(select(GameVersion, Game).join(Game, Game.id == GameVersion.game_id)
+                                              .where(Game.root_id == root.id, Game.is_deleted.is_(False)))
+    owners_by_file = {(v.source_path or v.file_path): g for v, g in existing_versions}
+    known_paths = set(await session.scalars(select(Game.folder_path).where(Game.root_id == root.id)))
     platform_rules = await load_platform_rules(session, config)
 
     for company_folder in scan_result.companies:
@@ -191,14 +200,19 @@ async def import_from_root(
             checkpoint()
             # Upsert game
             canonical_game_path = canonical_source_path(source_type, root.source_id, game_folder.path)
-            game = await _upsert_game(
-                session,
-                name=game_folder.name,
-                company_id=company.id,
-                root_id=root.id,
-                folder_path=canonical_game_path,
-                developer=company_name,
-            )
+            game = None if canonical_game_path in known_paths else directory_owner(game_folder, owners_by_file)
+            if game is None:
+                game = await _upsert_game(
+                    session, name=game_folder.name, company_id=company.id,
+                    root_id=root.id, folder_path=canonical_game_path, developer=company_name,
+                )
+            if game.merged_into_id is not None:
+                owner = await session.get(Game, game.merged_into_id)
+                if owner is None or owner.root_id != root_id or owner.folder_path in ignored:
+                    continue
+                game = owner
+                game.is_deleted = False
+            seen_game_ids.add(game.id)
 
             version_count = 0
             for archive in game_folder.archives:
@@ -243,7 +257,7 @@ async def import_from_root(
     )
     orphans = 0
     for game in all_games.scalars().all():
-        if not preserve_unseen and game.folder_path and game.folder_path not in scanned_paths:
+        if not preserve_unseen and game.id not in seen_game_ids and game.folder_path and game.folder_path not in scanned_paths:
             if (confirm_empty and not scanned_paths) or source_type != "local" or not Path(game.folder_path).exists():
                 game.is_deleted = True
                 game.updated_at = datetime.utcnow()
@@ -341,12 +355,18 @@ async def _upsert_game(
         session.add(game)
         await session.flush()
     else:
+        if game.merged_into_id is not None:
+            return game
         # Update fields if changed, restore if previously deleted
         if not game.metadata_locked and not game.name_locked:
-            game.name = clean_name
-            game.company_id = company_id
-            if game.developer is None and developer:
-                game.developer = developer
+            # Several source folders can point at a single verified catalog record.
+            different = game.name != clean_name or game.company_id != company_id
+            grouped = different and await session.scalar(select(Game.id).where(Game.merged_into_id == game.id).limit(1))
+            if not grouped:
+                game.name = clean_name
+                game.company_id = company_id
+                if game.developer is None and developer:
+                    game.developer = developer
         game.entry_source = "library"
         game.is_deleted = False
         game.updated_at = datetime.utcnow()

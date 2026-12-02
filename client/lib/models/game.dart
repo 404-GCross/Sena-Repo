@@ -9,6 +9,7 @@ class GameVersion {
   final String sourceType;
   final int? sourceId;
   final String? sourcePath;
+  final String? libraryRelativePath;
   final String? extractPassword;
 
   GameVersion({
@@ -20,6 +21,7 @@ class GameVersion {
     this.sourceType = "local",
     this.sourceId,
     this.sourcePath,
+    this.libraryRelativePath,
     this.extractPassword,
   });
 
@@ -33,6 +35,7 @@ class GameVersion {
       sourceType: json["source_type"] ?? "local",
       sourceId: json["source_id"],
       sourcePath: json["source_path"],
+      libraryRelativePath: json['library_relative_path'] as String?,
       extractPassword: json["extract_password"],
     );
   }

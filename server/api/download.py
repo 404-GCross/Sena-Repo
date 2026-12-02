@@ -108,16 +108,18 @@ async def _get_game_and_version(
     result = await session.execute(
         select(Game)
         .options(joinedload(Game.company))
-        .where(Game.id == game_id, Game.is_deleted == False)
+        .where(Game.id == game_id)
     )
     game = result.scalar_one_or_none()
-    if game is None:
+    if game is not None and game.merged_into_id is not None:
+        game = await session.scalar(select(Game).where(Game.id == game.merged_into_id).options(joinedload(Game.company)))
+    if game is None or game.is_deleted:
         raise HTTPException(status_code=404, detail="Game not found")
 
     result = await session.execute(
         select(GameVersion).where(
             GameVersion.id == version_id,
-            GameVersion.game_id == game_id,
+            GameVersion.game_id == game.id,
         )
     )
     version = result.scalar_one_or_none()

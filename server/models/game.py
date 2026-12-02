@@ -71,6 +71,7 @@ class Game(Base):
     root_id = Column(Integer, ForeignKey("root_directories.id"), nullable=False)
     folder_path = Column(String(1024), nullable=False, unique=True)
     entry_source = Column(String(32), nullable=False, default="library")
+    merged_into_id = Column(Integer, nullable=True, index=True)
 
     # Metadata (populated by scrapers in Phase 2)
     cover_path = Column(String(1024), nullable=True)

@@ -1260,6 +1260,8 @@ async def _run_batch_scrape(
 
         await session.refresh(job)
         if job.status != JobStatus.FAILED:
+            from services.library_identity import reconcile_library
+            await reconcile_library(session, {g.root_id for g in games})
             await _update_job_progress(
                 session,
                 job,

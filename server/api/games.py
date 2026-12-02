@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import logging
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select, or_, func
+from sqlalchemy import select, or_, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -22,6 +22,7 @@ from database import get_session
 from models.user import User
 from models.game import Company, Game, GameVersion, GameTag, PlatformCategory
 from models.ignore_list import IgnoreList
+from models.root_directory import RootDirectory
 from models.tag import Tag
 from schemas.common import MessageResponse
 from schemas.game import GameDetail, GameSummary
@@ -75,6 +76,8 @@ async def _add_ignore_path_once(session: AsyncSession, game: Game) -> None:
 
 
 def ensure_game_unlocked(game: Game) -> None:
+    if game.merged_into_id is not None:
+        raise HTTPException(status_code=409, detail="条目已经归并，请刷新游戏库")
     if bool(game.metadata_locked):
         raise HTTPException(status_code=409, detail="元数据已锁定，请先解锁")
 
@@ -269,19 +272,18 @@ async def get_game(
     user: User = Depends(get_current_user),
 ):
     """Get a single game with full details including versions and tags."""
-    result = await session.execute(
-        select(Game)
-        .where(Game.id == game_id)
-        .options(
-            joinedload(Game.company),
-            selectinload(Game.versions),
-            selectinload(Game.tags).joinedload(GameTag.tag),
-        )
-    )
+    query = select(Game).options(joinedload(Game.company), selectinload(Game.versions), selectinload(Game.tags).joinedload(GameTag.tag))
+    result = await session.execute(query.where(Game.id == game_id))
     game = result.unique().scalar_one_or_none()
     if game is None:
         raise HTTPException(status_code=404, detail="Game not found")
 
+    if game.merged_into_id is not None:
+        result = await session.execute(query.where(Game.id == game.merged_into_id, Game.is_deleted.is_(False)))
+        game = result.unique().scalar_one_or_none()
+        if game is None:
+            raise HTTPException(404, "Game not found")
+    root = await session.get(RootDirectory, game.root_id) if game.root_id else None
     return GameDetail(
         id=game.id,
         name=game.name,
@@ -319,6 +321,7 @@ async def get_game(
                 "source_type": v.source_type,
                 "source_id": v.source_id,
                 "source_path": v.source_path,
+                "library_relative_path": _library_relative_path(root, v),
                 "extract_password": v.extract_password,
                 "checksum_algo": v.checksum_algo,
                 "checksum": v.checksum,
@@ -347,6 +350,23 @@ async def get_game(
             )
         ],
     )
+
+
+def _library_relative_path(root, version):
+    if not root or (root.source_type or "local") != (version.source_type or "local") or root.source_id != version.source_id:
+        return None
+    base = root.source_path if root.source_type == "openlist" else root.path
+    raw = version.source_path or version.file_path
+    if not base or not raw:
+        return None
+    path_type = PureWindowsPath if root.source_type != "openlist" and PureWindowsPath(base).drive else PurePosixPath
+    try:
+        relative = path_type(raw).relative_to(path_type(base))
+    except ValueError:
+        return None
+    if not relative.parts or ".." in relative.parts or relative.name != version.filename:
+        return None
+    return relative.as_posix()
 
 
 @router.delete("/{game_id}", response_model=MessageResponse)
@@ -396,7 +416,7 @@ async def batch_delete_games(
         return MessageResponse(message="没有要删除的游戏")
     # Single query for all games
     result = await session.execute(
-        select(Game).where(Game.id.in_(body.game_ids)))
+        select(Game).where(Game.id.in_(body.game_ids), Game.merged_into_id.is_(None)))
     games = result.scalars().all()
     paths = {g.folder_path for g in games if _should_ignore_game_path(g)}
     # Batch check ignore list
@@ -601,9 +621,12 @@ async def _create_game_from_payload(
 
     if id_field and source_id:
         existing = await session.execute(
-            select(Game).where(getattr(Game, id_field) == source_id)
+            select(Game).where(getattr(Game, id_field) == source_id, Game.merged_into_id.is_(None))
         )
-        game = existing.scalar_one_or_none()
+        candidates = existing.scalars().all()
+        if len(candidates) > 1:
+            raise HTTPException(409, "多个条目引用该作品，请先在库中核实归属")
+        game = candidates[0] if candidates else None
         if game is not None:
             ensure_game_unlocked(game)
             game.is_deleted = False
@@ -1041,9 +1064,13 @@ async def merge_games(
         v.game_id = to_id
 
     # Soft delete source game
+    await session.execute(update(Game).where(Game.merged_into_id == from_id).values(merged_into_id=to_id))
     from_g.is_deleted = True
     from_g.updated_at = datetime.utcnow()
-    await _add_ignore_path_once(session, from_g)
+    if from_g.root_id == to_g.root_id and _entry_source(from_g) == _entry_source(to_g) == 'library':
+        from_g.merged_into_id = to_g.id
+    else:
+        await _add_ignore_path_once(session, from_g)
 
     await cleanup_empty_companies(session)
     await session.commit()
