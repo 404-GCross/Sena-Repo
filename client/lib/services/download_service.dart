@@ -15,6 +15,7 @@ import "package:flutter/services.dart" show MethodChannel, rootBundle;
 import "package:flutter/widgets.dart"
     show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import "../models/log_models.dart";
+import '../models/patch_progress.dart';
 import "../services/logger_service.dart";
 import "logged_http.dart" as http;
 import "package:path_provider/path_provider.dart";
@@ -584,7 +585,6 @@ class DownloadService with WidgetsBindingObserver {
   static final _preparedPatches = <String, String>{};
 
   /// Download a patch file to temp, extract to installDir, return (error, outputDir) tuple.
-  /// [onProgress] receives (progress 0-1, receivedBytes, totalBytes, speed, stage).
   /// Patch injection can be cancelled/paused via [cancelPatchInjection]/[pausePatchInjection].
   Future<(String?, String?)> downloadPatch({
     required String appId,
@@ -599,14 +599,7 @@ class DownloadService with WidgetsBindingObserver {
     String? serverBaseUrl,
     String expectedSha256 = '',
     Future<void> Function(String digest, List<String> files)? inspectOnly,
-    void Function(
-      double progress,
-      int received,
-      int total,
-      int speed,
-      String stage,
-    )?
-    onProgress,
+    void Function(PatchProgress)? onProgress,
   }) async {
     final taskToken = tokenForServer(serverBaseUrl);
     final taskUserId = userIdForServer(serverBaseUrl);
@@ -653,39 +646,33 @@ class DownloadService with WidgetsBindingObserver {
     }
 
     try {
-      // Download via proven stream pipeline
-      StreamSubscription<List<DownloadTask>>? sub;
-      if (onProgress != null) {
-        sub = _controller.stream.listen((_) {
-          onProgress(
-            task.progress,
-            task.receivedBytes,
-            task.totalBytes,
-            task.speedBytesPerSecond,
-            task.status,
-          );
-        });
-      }
       String? verifiedDigest;
-      try {
-        final known = _preparedPatches[cacheKey];
-        final wanted = expectedSha256.isEmpty ? known : expectedSha256;
-        if (wanted != null && await preparedFile.exists()) {
-          await preparedFile.rename(tmpPath);
-          final hash = (await sha256.bind(tmp.openRead()).first).toString();
-          if (hash == wanted) verifiedDigest = hash;
+      final known = _preparedPatches[cacheKey];
+      final wanted = expectedSha256.isEmpty ? known : expectedSha256;
+      if (wanted != null && await preparedFile.exists()) {
+        await preparedFile.rename(tmpPath);
+        final hash = await _patchDigest(tmp, task, PatchStage.checkingCache, onProgress);
+        if (hash == wanted) verifiedDigest = hash;
+      }
+      if (verifiedDigest == null) {
+        if (known != null && await tmp.exists()) {
+          await tmp.delete();
+          task.receivedBytes = 0;
         }
+        _preparedPatches.remove(cacheKey);
         task.status = "downloading";
-        if (verifiedDigest == null) {
-          if (known != null && await tmp.exists()) {
-            await tmp.delete();
-            task.receivedBytes = 0;
+        onProgress?.call(const PatchProgress(PatchStage.downloading));
+        final updates = onProgress == null ? null : _controller.stream.listen((_) {
+          if (task.status == 'downloading' || task.status == 'retrying') {
+            onProgress(PatchProgress(task.status == 'retrying' ? PatchStage.retrying : PatchStage.downloading,
+                received: task.receivedBytes, total: task.totalBytes, speed: task.speedBytesPerSecond));
           }
-          _preparedPatches.remove(cacheKey);
+        });
+        try {
           await _download(task, tmp);
+        } finally {
+          await updates?.cancel();
         }
-      } finally {
-        await sub?.cancel();
       }
       if (_stopped(task)) {
         if (task.status != "paused") {
@@ -698,14 +685,18 @@ class DownloadService with WidgetsBindingObserver {
       }
       if (task.status == "failed") return (task.error ?? "下载失败", null);
 
+      final archiveStage = verifiedDigest == null ? PatchStage.readingArchive : PatchStage.readingCachedArchive;
+      onProgress?.call(PatchProgress(archiveStage));
       final exe = await _getSevenZipPath();
+      if (_stopped(task)) throw StateError('补丁任务已停止');
       final files = <String>[];
       await _inspectArchive(exe, tmp.path, injectionAppId: appId, onEntry: inspectOnly == null ? null : (path, directory) {
         if (!directory) files.add(path);
         if (files.length > 30000) throw const ArchiveSafetyException('补丁清单过大，请手动配置');
       });
       if (inspectOnly != null || expectedSha256.isNotEmpty) {
-        final digest = verifiedDigest ?? (await sha256.bind(tmp.openRead()).first).toString();
+        final digest = verifiedDigest ?? await _patchDigest(tmp, task, PatchStage.hashing, onProgress);
+        if (_stopped(task)) throw StateError('补丁任务已停止');
         if (expectedSha256.isNotEmpty && digest != expectedSha256) {
           throw const ArchiveSafetyException('补丁文件与配置时不同，请管理员重新核对规则');
         }
@@ -724,7 +715,7 @@ class DownloadService with WidgetsBindingObserver {
       }
 
       task.status = "extracting";
-      if (onProgress != null) onProgress(-1, 0, 0, 0, "extracting");
+      onProgress?.call(const PatchProgress(PatchStage.extracting));
 
       final tmpExtract = (await Directory(dir).createTemp(".patch_ext_")).path;
       patchExtractDir = tmpExtract;
@@ -734,11 +725,11 @@ class DownloadService with WidgetsBindingObserver {
       await Directory(tmpExtract).create(recursive: true);
       await _runTool(
         exe,
-        ["x", "-y", "-p-", "-o$tmpExtract", "--", tmp.path],
+        ["x", "-y", "-p-", "-bsp1", "-o$tmpExtract", "--", tmp.path],
         timeout: 1800,
         injectionAppId: appId,
         onProgress: (p) {
-          if (onProgress != null) onProgress(p, 0, 0, 0, "extracting");
+          onProgress?.call(PatchProgress(PatchStage.extracting, extractedFraction: p));
         },
       );
       if (_stopped(task)) {
@@ -783,6 +774,7 @@ class DownloadService with WidgetsBindingObserver {
         await installTree.checkedPath(targetDir);
       }
       LoggerService().info("patch merge with rollback: $sourceDir -> $destDir");
+      onProgress?.call(const PatchProgress(PatchStage.installing));
       await _copyMergeWithRollback(
         task,
         sourceDir,
@@ -829,6 +821,24 @@ class DownloadService with WidgetsBindingObserver {
       await _deleteAria2ControlFile(tmp);
       _patchInjections.remove(appId);
     }
+  }
+
+  Future<String> _patchDigest(File file, DownloadTask task, PatchStage stage,
+      void Function(PatchProgress)? onProgress) async {
+    final total = await file.length();
+    var received = 0;
+    final interval = Stopwatch()..start();
+    onProgress?.call(PatchProgress(stage, total: total));
+    final chunks = file.openRead().map((chunk) {
+      if (_stopped(task)) throw StateError('补丁任务已停止');
+      received += chunk.length;
+      if (received == total || interval.elapsedMilliseconds >= 200) {
+        onProgress?.call(PatchProgress(stage, received: received, total: total));
+        interval.reset();
+      }
+      return chunk;
+    });
+    return (await sha256.bind(chunks).first).toString();
   }
 
   // ── public API ──
@@ -2392,12 +2402,6 @@ class DownloadService with WidgetsBindingObserver {
     final totalHint = t.totalBytes > 0 ? t.totalBytes : target?.totalBytes;
     if (totalHint != null && totalHint > 0) {
       t.totalBytes = totalHint;
-      if (await dest.exists()) {
-        t.receivedBytes = await dest.length();
-      }
-      t.progress = t.receivedBytes > 0
-          ? t.receivedBytes / t.totalBytes
-          : 0.0;
     }
 
     final splitCandidates = _aria2SplitCandidates(t);
@@ -2515,26 +2519,8 @@ class DownloadService with WidgetsBindingObserver {
       target.addAll(chunk.take(remaining));
     }
 
-    Future<void> updateProgress({bool force = false}) async {
+    void updateProgress({bool force = false}) {
       final now = DateTime.now();
-      final received = await dest.exists() ? await dest.length() : 0;
-      if (received > 0 || t.totalBytes > 0) {
-        t.receivedBytes = received;
-        if (t.totalBytes > 0) {
-          t.progress = (received / t.totalBytes)
-              .clamp(0.0, 1.0)
-              .toDouble();
-        }
-      }
-
-      final elapsed = now.difference(t._lastSpeedTime).inMilliseconds;
-      if (elapsed >= 1000) {
-        t.speedBytesPerSecond =
-            ((t.receivedBytes - t._lastBytes) / elapsed * 1000).round();
-        t._lastBytes = t.receivedBytes;
-        t._lastSpeedTime = now;
-      }
-
       if (force ||
           now.difference(lastUiEmit).inMilliseconds >= uiEmitIntervalMs) {
         lastUiEmit = now;
@@ -2569,7 +2555,17 @@ class DownloadService with WidgetsBindingObserver {
       }
     }
 
-    final stdoutSub = proc.stdout.listen((d) => appendOutput(stdoutBytes, d));
+    final progressReader = Aria2ProgressReader();
+    final stdoutSub = proc.stdout.listen((d) {
+      appendOutput(stdoutBytes, d);
+      final sample = progressReader.add(d);
+      if (sample == null || _stopped(t)) return;
+      t.receivedBytes = sample.received;
+      if (t.totalBytes <= 0) t.totalBytes = sample.total;
+      t.speedBytesPerSecond = sample.speed;
+      t.progress = t.totalBytes > 0 ? (sample.received / t.totalBytes).clamp(0.0, 1.0).toDouble() : 0;
+      updateProgress();
+    });
     final stderrSub = proc.stderr.listen((d) => appendOutput(stderrBytes, d));
     var exited = false;
     var exitCode = -1;
@@ -2582,9 +2578,7 @@ class DownloadService with WidgetsBindingObserver {
       try {
         await proc.stdin.close();
       } catch (_) {}
-      t._lastBytes = t.receivedBytes;
-      t._lastSpeedTime = DateTime.now();
-      await updateProgress(force: true);
+      updateProgress(force: true);
 
       while (!exited) {
         if (_stopped(t)) {
@@ -2592,12 +2586,12 @@ class DownloadService with WidgetsBindingObserver {
           return _Aria2AttemptResult.stopped();
         }
         await Future.delayed(const Duration(milliseconds: 500));
-        await updateProgress();
+        updateProgress();
       }
 
       await stdoutSub.cancel();
       await stderrSub.cancel();
-      await updateProgress(force: true);
+      updateProgress(force: true);
       if (_stopped(t)) return _Aria2AttemptResult.stopped();
 
       if (exitCode != 0) {
@@ -2714,6 +2708,8 @@ class DownloadService with WidgetsBindingObserver {
       "--timeout=${_downloadIdleTimeout.inSeconds}",
       "--connect-timeout=${_downloadConnectTimeout.inSeconds}",
       "--summary-interval=1",
+      "--human-readable=false",
+      "--enable-color=false",
       "--console-log-level=warn",
       "--show-console-readout=true",
       "--download-result=hide",

@@ -191,7 +191,7 @@ class SafeFileTree {
     }
   }
 
-  Future<List<SafeTreeEntry>> entries({int limit = maxArchiveEntries}) async {
+  Future<List<SafeTreeEntry>> entries({int limit = maxArchiveEntries, void Function(int)? onCount}) async {
     await checkRoot();
     final result = <SafeTreeEntry>[];
     final pending = <String>[root];
@@ -212,6 +212,7 @@ class SafeFileTree {
         }
         result.add(
             SafeTreeEntry(relative, type == FileSystemEntityType.directory));
+        onCount?.call(result.length);
         if (type == FileSystemEntityType.directory) pending.add(path);
       }
     }

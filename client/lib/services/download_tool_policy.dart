@@ -28,3 +28,27 @@ const aria2HttpOnlyArguments = <String>[
   "--enable-dht6=false",
   "--bt-enable-lpd=false",
 ];
+
+class Aria2ProgressReader {
+  // With --human-readable=false, aria2 reports transferred bytes independently of sparse file length.
+  static final _sample = RegExp(
+    r'\[#[0-9a-fA-F]+ (\d+)B/(\d+)B(?:\(\d+%\))? CN:\d+[^\]\r\n]*? DL:(\d+)B(?: [^\]\r\n]*)?\]',
+  );
+  String _partial = '';
+
+  ({int received, int total, int speed})? add(List<int> bytes) {
+    final text = _partial + String.fromCharCodes(bytes);
+    final start = text.lastIndexOf('[');
+    _partial = start > text.lastIndexOf(']') && text.length - start < 512
+        ? text.substring(start)
+        : '';
+    final matches = _sample.allMatches(text);
+    if (matches.isEmpty) return null;
+    final row = matches.last;
+    final received = int.tryParse(row[1]!);
+    final total = int.tryParse(row[2]!);
+    final speed = int.tryParse(row[3]!);
+    if (received == null || total == null || speed == null) return null;
+    return (received: received, total: total, speed: speed);
+  }
+}

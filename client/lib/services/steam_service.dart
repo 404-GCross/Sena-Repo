@@ -12,6 +12,7 @@ import "api_response_utils.dart";
 import "download_service.dart";
 import 'archive_safety.dart';
 import 'agent_service.dart';
+import '../models/patch_progress.dart';
 
 class EmptyPatchRoot implements Exception {
   final int rootId;
@@ -356,13 +357,19 @@ class SteamService {
   // ── Injection (delegates to DownloadService's proven pipeline) ──
 
   static Future<Map<String, dynamic>> configureLocalPatch(AgentService agent, PatchMatch match,
-      String installPath, void Function(String) onStage) async {
+      String installPath, void Function(PatchProgress) onProgress) async {
     agent.checkSession();
     final tree = await SafeFileTree.open(installPath);
     final key = match.patchLookupKey;
     if (key == null || !key.startsWith('sp_')) throw StateError('请先建立补丁索引');
-    onStage('读取本地游戏目录');
-    final game = await tree.entries(limit: 30000);
+    onProgress(const PatchProgress(PatchStage.readingGame));
+    final interval = Stopwatch()..start();
+    final game = await tree.entries(limit: 30000, onCount: (count) {
+      if (count == 1 || interval.elapsedMilliseconds >= 250) {
+        onProgress(PatchProgress(PatchStage.readingGame, entries: count));
+        interval.reset();
+      }
+    });
     agent.checkSession();
     final payload = {
       'app_id': match.appId,
@@ -371,20 +378,21 @@ class SteamService {
     };
     final endpoint = '/patches/${Uri.encodeComponent(key)}/configure';
     if ((match.sourceType ?? 'local') == 'local') {
-      onStage('服务端正在读取本地补丁并分析目录');
+      onProgress(PatchProgress.analysis(local: true));
       return Map<String, dynamic>.from(await agent.request('POST', endpoint, payload));
     }
+    onProgress(const PatchProgress(PatchStage.requestingLink));
     final link = await patchDownloadLink(agent.api, key);
     agent.checkSession();
     Map<String,dynamic>? result;
-    onStage('下载或复用补丁并读取目录');
     final (error, _) = await DownloadService().downloadPatch(appId: match.appId, downloadUrl: link.url,
         expiresAt: link.expiresAt, serverBaseUrl: agent.origin, patchLookupKey: key,
         patchFilename: match.patchFilename ?? 'patch.zip', installDir: installPath,
+        onProgress: onProgress,
         sourceType: match.sourceType ?? 'local', inspectOnly: (digest, files) async {
           agent.checkSession();
           await tree.checkRoot();
-          onStage('服务端正在分析目录');
+          onProgress(PatchProgress.analysis(local: false));
           result = Map<String,dynamic>.from(await agent.request('POST',endpoint,{
             ...payload, 'sha256':digest,'archive_files':files,
           }));
@@ -438,7 +446,7 @@ class SteamService {
     int expiresAt = 0,
     String? serverBaseUrl,
     String expectedSha256 = '',
-    void Function(double progress, int received, int total, int speed, String stage)? onProgress,
+    void Function(PatchProgress)? onProgress,
   }) async {
     final svc = DownloadService();
     _activeInjections[appId] = svc;

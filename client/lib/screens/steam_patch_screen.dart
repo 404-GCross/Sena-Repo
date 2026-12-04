@@ -19,6 +19,8 @@ import '../services/agent_service.dart';
 import '../services/archive_safety.dart';
 import '../widgets/steam_patch_layout.dart';
 import '../widgets/patch_configuration_dialog.dart';
+import '../widgets/patch_progress_bar.dart';
+import '../models/patch_progress.dart';
 import '../widgets/patch_task_progress.dart';
 import '../widgets/agent_scan_progress.dart';
 import '../widgets/app_dialog.dart';
@@ -50,8 +52,8 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
   bool _loading = false;
   String? _status;
   bool _showNoPatch = false;
-  final Map<String, String> _injectState = {}; // appId → status
-  final Map<String,String> _configuring = {};
+  final Map<String, PatchProgress> _injectState = {};
+  final Map<String, PatchProgress> _configuring = {};
 
   // Server tab
   List<Map<String, dynamic>> _serverPatches = [];
@@ -566,12 +568,14 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
       PatchConfigurationDialog(game: m.gameName, appId: m.appId, filename: m.patchFilename ?? '', unavailableReason: availability, remote: m.sourceType == 'openlist'));
     if (!mounted || mode == null) return;
     if (mode == PatchConfigurationMode.manual) { await _showEditDialog(m, rulesOnly: true); return; }
-    setState(() => _configuring[m.appId] = '准备分析');
+    if (_configuring.containsKey(m.appId) || _injectState.containsKey(m.appId)) return;
+    setState(() => _configuring[m.appId] = const PatchProgress(PatchStage.readingGame));
     try {
-      final result = await SteamService.configureLocalPatch(agent, m, await _checkedGamePath(m), (stage) {
-        if (mounted) setState(() => _configuring[m.appId] = stage);
+      final result = await SteamService.configureLocalPatch(agent, m, await _checkedGamePath(m), (progress) {
+        if (mounted) setState(() => _configuring[m.appId] = progress);
       });
       if (!mounted) return;
+      setState(() => _configuring.remove(m.appId));
       if (result['status'] == 'confirmed') {
         await showFeedbackDialog(context, '${m.gameName}\n${result['patch_dir'] == '' ? '补丁根目录' : result['patch_dir']} → ${result['target_dir'] == '' ? '游戏根目录' : result['target_dir']}', title: '补丁规则已保存', icon: Icons.check_circle_outline);
         if (mounted) { await _loadServerPatches(); if (mounted) await _scanAndCheck(); }
@@ -583,8 +587,12 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
         if (mounted && edit == true) await _showEditDialog(m, rulesOnly: true);
       }
     } catch (e) {
-      if (mounted) await showFeedbackDialog(context, '请核对游戏目录和服务端连接后重试，或改用手动配置。', title: '智能配置未完成', error: true, details: '$e');
-    } finally { if (mounted) setState(() => _configuring.remove(m.appId)); }
+      if (mounted) {
+        final stage = _configuring[m.appId]?.stage.label;
+        setState(() => _configuring.remove(m.appId));
+        await showFeedbackDialog(context, stage == null ? '补丁配置未完成' : '未完成：$stage', title: '智能配置未完成', error: true, details: '$e');
+      }
+    }
   }
 
   Future<void> _startInjection(
@@ -595,14 +603,15 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
     if (!m.manifestReady || _configuring.containsKey(m.appId)) return;
     final steamapps = await LocalDirs.ensureSteamappsDir(context);
     if (steamapps == null || !mounted) return;
+    final existing = _injectState[m.appId];
+    if (_configuring.containsKey(m.appId) || (existing != null && existing.stage != PatchStage.paused)) return;
     final api = context.read<GameProvider>().api;
     final lookupKey = SteamService.patchLookupKey(
       appId: m.appId,
       file: m.patchFilename,
       lookupKey: m.patchLookupKey,
     );
-    setState(() =>
-        _injectState[m.appId] = "0|0|0|0"); // progress|received|total|speed
+    setState(() => _injectState[m.appId] = const PatchProgress(PatchStage.requestingLink));
     try {
       final fullPath = await _checkedGamePath(m);
       // Signed URL first: it carries no token, so aria2 can fetch the patch too.
@@ -619,23 +628,24 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
         patchFilename: m.patchFilename ?? "patch_${m.appId}.zip",
         patchDir: patchDirOverride ?? m.patchDir,
         targetDir: targetDirOverride ?? m.targetDir,
-        onProgress: (p, r, t, s, stage) {
-          if (mounted)
-            setState(() => _injectState[m.appId] = "$p|$r|$t|$s|$stage");
+        onProgress: (progress) {
+          if (mounted && _injectState[m.appId]?.stage != PatchStage.cancelling) {
+            setState(() => _injectState[m.appId] = progress);
+          }
         },
       );
       if (!mounted) return;
       if (result["error"] != null) {
         final err = result["error"] as String;
         if (err == "已暂停") {
-          setState(() => _injectState[m.appId] = "paused");
+          setState(() => _injectState[m.appId] = const PatchProgress(PatchStage.paused));
           return;
         }
         if (err == "已取消") {
           setState(() => _injectState.remove(m.appId));
           return;
         }
-        setState(() => _injectState[m.appId] = "error:${result["error"]}");
+        setState(() => _injectState[m.appId] = PatchProgress(PatchStage.failed, error: err));
         _showMsg("注入失败\n${result["error"]}", error: true);
       } else {
         setState(() => _injectState.remove(m.appId));
@@ -651,7 +661,13 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
 
   void _cancelInjection(String appId) {
     SteamService.cancelInjection(appId);
-    setState(() => _injectState.remove(appId));
+    setState(() {
+      if (_injectState[appId]?.stage == PatchStage.paused) {
+        _injectState.remove(appId);
+      } else {
+        _injectState[appId] = const PatchProgress(PatchStage.cancelling);
+      }
+    });
   }
 
   void _pauseInjection(String appId) {
@@ -693,7 +709,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                   } else if (index == 0 &&
                       _commonDir != null &&
                       !_loading &&
-                      _injectState.isEmpty) {
+                      _injectState.isEmpty && _configuring.isEmpty) {
                     unawaited(_scanAndCheck());
                   }
                 },
@@ -949,7 +965,9 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
   }
 
   Widget _gameCard(PatchMatch m) {
-    final state = _injectState[m.appId];
+    final configuring = _configuring[m.appId];
+    final state = configuring ?? _injectState[m.appId];
+    final stage = state?.stage;
     final canInject = m.manifestReady;
     return AppSurface(
       margin: const EdgeInsets.only(bottom: 8),
@@ -980,8 +998,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
               ])),
           ]);
           final actions = <Widget>[
-          if (_configuring.containsKey(m.appId)) Text(_configuring[m.appId]!)
-          else if (state == null)
+          if (state == null)
             Wrap(
                 spacing: 8,
                 runSpacing: 6,
@@ -1033,7 +1050,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                               minimumSize: Size.zero)),
                     ),
                 ])
-          else if (state == "paused")
+          else if (stage == PatchStage.paused)
             Row(mainAxisSize: MainAxisSize.min, children: [
               Text("已暂停",
                   style: AppText.bodySmall.copyWith(
@@ -1060,15 +1077,9 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap),
               ),
             ])
-          else if (!state.startsWith("error") &&
-              state != "done" &&
-              state != "paused") ...[
-            Builder(builder: (_) {
-              final parts = state.split("|");
-              final stage = parts.length > 4 ? parts[4] : "";
-              final canPause = stage != "extracting";
-              return Row(mainAxisSize: MainAxisSize.min, children: [
-                if (canPause)
+          else if (stage != PatchStage.failed)
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                if (configuring == null && (stage == PatchStage.downloading || stage == PatchStage.retrying))
                   TextButton(
                     onPressed: () => _pauseInjection(m.appId),
                     child: const Text("暂停", style: TextStyle(fontSize: 12)),
@@ -1078,29 +1089,27 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                         minimumSize: Size.zero,
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap),
                   ),
-                TextButton(
-                  onPressed: () => _cancelInjection(m.appId),
-                  child: Text("取消",
-                      style: AppText.label.copyWith(color: Colors.red)),
-                  style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 2),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-                ),
+                if (configuring == null && stage != PatchStage.requestingLink && stage != PatchStage.cancelling)
+                  TextButton(
+                    onPressed: () => _cancelInjection(m.appId),
+                    style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                    child: Text("取消", style: AppText.label.copyWith(color: Colors.red)),
+                  ),
                 const SizedBox(width: 4),
-                SizedBox(
+                const SizedBox(
                     width: 14,
                     height: 14,
                     child: CircularProgressIndicator(strokeWidth: 2)),
-              ]);
-            }),
-          ] else if (state.startsWith("error"))
+              ])
+          else
             Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(state.substring(6),
+              Flexible(child: Text(state.error ?? '注入失败',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: AppText.bodySmall.copyWith(color: Colors.red[200])),
+                  style: AppText.bodySmall.copyWith(color: Colors.red[200]))),
               IconButton(
                   icon: const Icon(Icons.close, size: 14),
                   onPressed: () => setState(() => _injectState.remove(m.appId)),
@@ -1109,7 +1118,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                   constraints: const BoxConstraints()),
             ]),
           ];
-          return box.maxWidth < 550 || state?.startsWith('error') == true
+          return box.maxWidth < 550 || stage == PatchStage.failed
               ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [identity, const SizedBox(height: 6), ...actions])
               : Row(children: [Expanded(child: identity), ...actions]);
         }),
@@ -1124,16 +1133,13 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                   manualRules: m.analysisMode == "manual",
                 ),
                 const Spacer(),
-                Text(_formatSize(m.patchSize),
+                Text(formatPatchSize(m.patchSize),
                     style: AppText.bodySmall.copyWith(
                         color: Colors.green[700], fontWeight: FontWeight.w600)),
               ])),
-        if (state != null &&
-            !state.startsWith("error") &&
-            state != "done" &&
-            state != "paused") ...[
+        if (state != null && stage != PatchStage.failed && stage != PatchStage.paused) ...[
           const SizedBox(height: 6),
-          _buildInjectProgress(m.appId, state),
+          PatchProgressBar(state, key: ValueKey(m.appId)),
         ],
       ]),
     );
@@ -1578,7 +1584,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                   const SizedBox(height: 10),
                   _patchDetailRow("Steam AppID", appId),
                   _patchDetailRow("游戏名称", steamName),
-                  _patchDetailRow("文件大小", size > 0 ? _formatSize(size) : ""),
+                  _patchDetailRow("文件大小", size > 0 ? formatPatchSize(size) : ""),
                   _patchDetailRow(
                       "注入规则",
                       (patchDir.isNotEmpty || targetDir.isNotEmpty)
@@ -1746,47 +1752,6 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
               fontWeight: FontWeight.w600,
               color: Colors.blue[400])));
 
-  Widget _buildInjectProgress(String appId, String state) {
-    final parts = state.split("|");
-    final progress = double.tryParse(parts[0]) ?? 0.0;
-    final received = int.tryParse(parts[1]) ?? 0;
-    final total = int.tryParse(parts[2]) ?? 0;
-    final speed = int.tryParse(parts[3]) ?? 0;
-    final stage = parts.length > 4 ? parts[4] : "";
-    final isExtracting =
-        stage == "extracting" || (progress >= 0.99 && total > 0);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: LinearProgressIndicator(
-            value: isExtracting ? null : (progress > 0 ? progress : null),
-            minHeight: 4,
-            backgroundColor: cardBorder(context)),
-      ),
-      const SizedBox(height: 4),
-      Row(children: [
-        Text(
-            isExtracting ? "解压中..." : "${(progress * 100).toStringAsFixed(0)}%",
-            style: AppText.bodySmall.copyWith(fontWeight: FontWeight.w600)),
-        if (!isExtracting && total > 0) ...[
-          const SizedBox(width: 8),
-          Text("${_formatSize(received)} / ${_formatSize(total)}",
-              style: AppText.bodySmall.copyWith(color: hintColor(context))),
-        ],
-        const Spacer(),
-        if (!isExtracting && speed > 0)
-          Text("${_formatSize(speed)}/s",
-              style: AppText.bodySmall.copyWith(color: hintColor(context))),
-      ]),
-    ]);
-  }
-
-  String _formatSize(int bytes) {
-    if (bytes < 1024) return "$bytes B";
-    if (bytes < 1048576) return "${(bytes / 1024).toStringAsFixed(1)} KB";
-    if (bytes < 1073741824) return "${(bytes / 1048576).toStringAsFixed(1)} MB";
-    return "${(bytes / 1073741824).toStringAsFixed(1)} GB";
-  }
 }
 
 
