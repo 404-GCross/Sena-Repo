@@ -85,111 +85,33 @@ Future<base.StreamedResponse> sendLogged(
   base.BaseRequest request, {
   required String label,
   LogVisibility visibility = LogVisibility.personal,
-}) async {
-  final started = DateTime.now();
-  final target = LoggerService().redact("${request.method} ${request.url}");
-  LoggerService().record(
-    LogLevel.info,
-    "http.request",
-    "$label $target",
-    module: "network",
-    visibility: visibility,
-  );
-  try {
-    final response = await client.send(request);
-    final durationMs = DateTime.now().difference(started).inMilliseconds;
-    final failed = response.statusCode >= 400;
-    LoggerService().record(
-      failed ? LogLevel.warning : LogLevel.info,
-      failed ? "http.response_error" : "http.response",
-      "$label status=${response.statusCode} durationMs=$durationMs",
-      module: "network",
-      visibility: visibility,
-      fields: {"status": response.statusCode, "duration_ms": durationMs},
-    );
-    return response;
-  } catch (error, stackTrace) {
-    final durationMs = DateTime.now().difference(started).inMilliseconds;
-    LoggerService().record(
-      LogLevel.error,
-      "http.error",
-      "$label failed durationMs=$durationMs",
-      module: "network",
-      visibility: visibility,
-      error: error,
-      stackTrace: stackTrace,
-    );
-    rethrow;
-  }
-}
+}) => _send(request.method, request.url, () => client.send(request), label: label, visibility: visibility);
 
 /// Logs a multipart (or any self-sending) request around [BaseRequest.send].
 Future<base.StreamedResponse> sendMultipart(
   base.BaseRequest request, {
   required String label,
   LogVisibility visibility = LogVisibility.personal,
-}) async {
-  final started = DateTime.now();
-  final target = LoggerService().redact("${request.method} ${request.url}");
-  LoggerService().record(
-    LogLevel.info,
-    "http.request",
-    "$label $target",
-    module: "network",
-    visibility: visibility,
-  );
-  try {
-    final response = await request.send();
-    final durationMs = DateTime.now().difference(started).inMilliseconds;
-    final failed = response.statusCode >= 400;
-    LoggerService().record(
-      failed ? LogLevel.warning : LogLevel.info,
-      failed ? "http.response_error" : "http.response",
-      "$label status=${response.statusCode} durationMs=$durationMs",
-      module: "network",
-      visibility: visibility,
-      fields: {"status": response.statusCode, "duration_ms": durationMs},
-    );
-    return response;
-  } catch (error, stackTrace) {
-    LoggerService().record(
-      LogLevel.error,
-      "http.error",
-      "$label failed",
-      module: "network",
-      visibility: visibility,
-      error: error,
-      stackTrace: stackTrace,
-    );
-    rethrow;
-  }
-}
+}) => _send(request.method, request.url, request.send, label: label, visibility: visibility);
 
-Future<base.Response> _send(
+Future<T> _send<T extends base.BaseResponse>(
   String method,
   Uri url,
-  Future<base.Response> Function() request,
-) async {
-  final started = DateTime.now();
-  final safeUrl = LoggerService().redact(url.toString());
+  Future<T> Function() request, {
+  String? label,
+  LogVisibility visibility = LogVisibility.personal,
+}) async {
+  final logger = LoggerService();
+  final origin = logger.effectiveContext;
+  final timer = Stopwatch()..start();
   try {
     final response = await request();
-    final durationMs = DateTime.now().difference(started).inMilliseconds;
-    final message =
-        "HTTP response: $method $safeUrl status=${response.statusCode} durationMs=$durationMs";
-    if (response.statusCode >= 400) {
-      LoggerService().warn(message);
-    } else {
-      LoggerService().info(message);
-    }
+    logger.httpResult(method, url, origin: origin, durationMs: timer.elapsedMilliseconds,
+        label: label, visibility: visibility, status: response.statusCode);
     return response;
   } catch (e, stackTrace) {
-    final durationMs = DateTime.now().difference(started).inMilliseconds;
-    LoggerService().error(
-      "HTTP error: $method $safeUrl durationMs=$durationMs",
-      e,
-      stackTrace,
-    );
+    logger.httpResult(method, url, origin: origin, durationMs: timer.elapsedMilliseconds,
+        label: label, visibility: visibility, error: e, stackTrace: stackTrace);
     rethrow;
   }
 }

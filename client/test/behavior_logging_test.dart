@@ -70,7 +70,7 @@ void main() {
             jsonEncode({
               'status': 'pending',
               'message': message,
-              'diagnostics': {'model_called': false, 'candidate_count': 2},
+                'diagnostics': {'model_called': false, 'candidate_count': 2, 'duration_ms': 7},
             }),
             200,
             headers: {'content-type': 'application/json; charset=utf-8'},
@@ -87,6 +87,7 @@ void main() {
         message,
         'model_called: false',
         'candidate_count: 2',
+        'server_duration_ms: 7',
       ]) {
         expect(logs, contains(expected));
       }
@@ -219,6 +220,115 @@ void main() {
       for (final private in ['secret', 'signature', 'response body']) {
         expect(output, isNot(contains(private)));
       }
+    },
+  );
+
+  test(
+    'release logs keep request failures, retries and writes; debug logs retain successful reads',
+    () async {
+      final url = Uri.parse(
+        'https://user:password@origin.test/api/games/private-name?sign=secret',
+      );
+      final origin = logger.effectiveContext;
+      logger.httpResult(
+        'GET',
+        url,
+        origin: origin,
+        durationMs: 20,
+        status: 200,
+      );
+      logger.httpResult(
+        'PUT',
+        url,
+        origin: origin,
+        durationMs: 30,
+        status: 200,
+      );
+      logger.httpResult(
+        'GET',
+        url,
+        origin: origin,
+        durationMs: 40,
+        status: 503,
+        retrying: true,
+      );
+      logger.httpResult(
+        'HEAD',
+        url,
+        origin: origin,
+        durationMs: 50,
+        status: 404,
+      );
+      final debug = LoggerService.inDirectory(root, debugEnabled: true);
+      debug.httpResult('GET', url, origin: origin, durationMs: 60, status: 200);
+      await debug.flush();
+      final text = await logger.exportEntries(access);
+      expect(text.split('\n'), hasLength(4));
+      expect(text, contains('[INFO] network/http.response PUT'));
+      expect(text, contains('[WARN] network/http.retry GET'));
+      expect(text, contains('[WARN] network/http.response_error HEAD'));
+      expect(text, contains('[DEBUG] network/http.response GET'));
+      for (final private in ['private-name', 'password', 'user:', 'secret']) {
+        expect(text, isNot(contains(private)));
+      }
+    },
+  );
+
+  test(
+    'rotated parts remain one day in the viewer across restarts, filtering and cleanup',
+    () async {
+      LoggerService reopen() =>
+          LoggerService.inDirectory(root, partBytes: 640)
+            ..setContext(logger.context);
+      var writer = reopen();
+      for (int i = 0; i < 8; i++) {
+        if (i == 4) writer = reopen();
+        await writer.record(
+          LogLevel.info,
+          'test',
+          '条目 $i',
+          visibility: i.isOdd
+              ? LogVisibility.management
+              : LogVisibility.personal,
+        );
+      }
+      const personal = LogViewerAccess(
+        serverKey: 'server',
+        accountScope: 'first',
+        sessionId: 'session',
+        management: false,
+      );
+      final day = (await writer.listFiles(personal)).single;
+      final dir = File(day.path).parent;
+      final parts = await dir
+          .list()
+          .where((part) => part is File)
+          .cast<File>()
+          .toList();
+      expect(parts.length, greaterThan(1));
+      expect(parts.length, lessThan(8));
+      expect(await Future.wait(parts.map((f) => f.length())), everyElement(lessThanOrEqualTo(640)));
+      expect(
+        day.size,
+        (await Future.wait(
+          parts.map((f) => f.length()),
+        )).reduce((a, b) => a + b),
+      );
+      final entries = await writer.readEntries(personal, day, limit: 2);
+      expect(entries.map((r) => r.message), ['条目 6', '条目 4']);
+      final older = await writer.readEntries(
+        personal,
+        day,
+        before: entries.last.timestamp,
+      );
+      expect(older.map((r) => r.message), ['条目 2', '条目 0']);
+      expect((await writer.exportEntries(access)).split('\n'), hasLength(8));
+      final old = DateTime.now().subtract(const Duration(days: 8));
+      for (final part in parts) {
+        await part.setLastModified(old);
+      }
+      await writer.cleanOldLogs(access: access);
+      expect(await writer.listFiles(access), isEmpty);
     },
   );
 }

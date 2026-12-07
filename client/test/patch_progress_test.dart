@@ -131,6 +131,7 @@ void main() {
       final agent = AgentService(api);
       final updates = <PatchProgress>[];
       final requests = <String>[];
+      var retryProbe = true;
       String? verifiedDigest;
       PatchMatch match(String source) => PatchMatch(
         appId: '42',
@@ -157,6 +158,29 @@ void main() {
           }
 
           await run('openlist');
+          await LoggerService().flush();
+          final failedProbes = <Map>[];
+          await for (final file in Directory(
+            '${dir.path}/logs',
+          ).list(recursive: true)) {
+            if (file is! File || !file.path.endsWith('.jsonl')) continue;
+            for (final line in await file.readAsLines()) {
+              final record = jsonDecode(line) as Map;
+              if (record['event'] == 'download.response' &&
+                  record['level'] == 'WARN') {
+                failedProbes.add(record);
+              }
+            }
+          }
+          expect(failedProbes.single['fields']['hops'], [
+            'https://cdn.test HTTP 302',
+            'https://storage.test HTTP 502',
+          ]);
+          expect(failedProbes.single['task_id'], isNotEmpty);
+          expect(
+            jsonEncode(failedProbes),
+            isNot(contains('private-signature')),
+          );
           expect(
             updates.map((p) => p.stage),
             containsAllInOrder([
@@ -244,8 +268,26 @@ void main() {
             }
             return jsonReply({'status': 'confirmed'});
           }
+          if (request.url.host == 'storage.test') {
+            return http.StreamedResponse(
+              const Stream.empty(),
+              502,
+              headers: {'retry-after': '1'},
+            );
+          }
           expect(request.url.path, '/api/fixture');
           if (request.headers['range'] != null) {
+            if (retryProbe) {
+              retryProbe = false;
+              return http.StreamedResponse(
+                const Stream.empty(),
+                302,
+                headers: {
+                  'location':
+                      'https://storage.test/private-signature?sign=private-signature',
+                },
+              );
+            }
             return http.StreamedResponse(
               Stream.value([bytes.first]),
               206,

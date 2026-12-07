@@ -32,12 +32,18 @@ String _storageReason(Object error) {
 class LoggerService {
   static final LoggerService _instance = LoggerService._();
   factory LoggerService() => _instance;
-  LoggerService._();
+  static const _defaultPartBytes = 10 * 1024 * 1024;
+  final int _partBytes;
+  final bool _debugEnabled;
+  LoggerService._() : _partBytes = _defaultPartBytes, _debugEnabled = kDebugMode;
   @visibleForTesting
-  LoggerService.inDirectory(Directory directory) : _logDir = directory.path;
+  LoggerService.inDirectory(Directory directory, {int partBytes = _defaultPartBytes, bool debugEnabled = false})
+      : assert(partBytes > 0), _partBytes = partBytes, _debugEnabled = debugEnabled, _logDir = directory.path;
 
   String? _logDir;
-  Future<void> _writeQueue = Future<void>.value();
+  String? _activeDay;
+  int _part = 0;
+  static Future<void> _writeQueue = Future<void>.value();
   LogContext? _context;
   String _deviceSession = "";
   String? _cachedDeviceSession;
@@ -102,6 +108,7 @@ class LoggerService {
     Object? error,
     StackTrace? stackTrace,
   }) {
+    if (level == LogLevel.debug && !_debugEnabled) return Future<void>.value();
     final context = origin ?? effectiveContext;
     final record = LogRecord(
       timestamp: DateTime.now(),
@@ -137,18 +144,21 @@ class LoggerService {
     Map<String, Object?> fields = const {},
   }) async {
     final origin = effectiveContext;
+    final timer = Stopwatch()..start();
     final T result;
     try {
       result = await run();
     } catch (error) {
       record(LogLevel.error, event, '$label 失败',
-          module: module, fields: fields, origin: origin, error: error, visibility: visibility);
+          module: module, fields: {...fields, 'duration_ms': timer.elapsedMilliseconds},
+          origin: origin, error: error, visibility: visibility);
       rethrow;
     }
     final ok = succeeded?.call(result) ?? true;
     final outcome = describe?.call(result) ?? (ok ? '已完成' : '未完成');
     record(ok ? LogLevel.info : LogLevel.warning, event, '$label：$outcome',
-        module: module, fields: fields, origin: origin, visibility: visibility);
+        module: module, fields: {...fields, 'duration_ms': timer.elapsedMilliseconds},
+        origin: origin, visibility: visibility);
     return result;
   }
 
@@ -161,10 +171,27 @@ class LoggerService {
       final root = await _dir;
       final dir = _scopeDir(root, context);
       await Directory(dir).create(recursive: true);
-      final file = File(
-        "$dir${Platform.pathSeparator}${_dayStamp(timestamp)}.jsonl",
-      );
-      await file.writeAsString("$line\n", mode: FileMode.append, flush: true);
+      final day = '$dir${Platform.pathSeparator}${_dayStamp(timestamp)}';
+      if (_activeDay != day) {
+        final parts = await _dayParts(File('$day.jsonl'));
+        _part = parts.isEmpty ? 0 : _partIndex(parts.first);
+        _activeDay = day;
+      }
+      final bytes = utf8.encode('$line\n');
+      while (true) {
+        final suffix = _part == 0 ? '' : '.${_part.toString().padLeft(6, '0')}';
+        final file = File('$day$suffix.jsonl');
+        final type = await FileSystemEntity.type(file.path, followLinks: false);
+        if (type != FileSystemEntityType.file && type != FileSystemEntityType.notFound) {
+          throw const FileSystemException('日志文件不可写');
+        }
+        final length = type == FileSystemEntityType.file ? await file.length() : 0;
+        if (length == 0 || length + bytes.length <= _partBytes) {
+          await file.writeAsBytes(bytes, mode: FileMode.append, flush: true);
+          break;
+        }
+        _part++;
+      }
       if (storageStatus.value != null) storageStatus.value = null;
     } catch (e) {
       final message = "日志写入失败：${_storageReason(e)}";
@@ -188,6 +215,7 @@ class LoggerService {
     StackTrace? stackTrace,
   ]) {
     final parsed = switch (level) {
+      "DEBUG" => LogLevel.debug,
       "ERROR" => LogLevel.error,
       "WARN" => LogLevel.warning,
       _ => LogLevel.info,
@@ -202,10 +230,64 @@ class LoggerService {
   }
 
   void info(String message) => log("INFO", message);
+  void debug(String message) => log('DEBUG', message);
   void warn(String message, [Object? e, StackTrace? stackTrace]) =>
       log("WARN", message, e, stackTrace);
   void error(String message, [Object? e, StackTrace? stackTrace]) =>
       log("ERROR", message, e, stackTrace);
+
+  void httpResult(String method, Uri? uri, {
+    required int durationMs,
+    required LogContext origin,
+    String? label,
+    int? status,
+    int attempt = 1,
+    bool retrying = false,
+    Object? error,
+    StackTrace? stackTrace,
+    LogVisibility visibility = LogVisibility.personal,
+  }) {
+    final LogLevel level;
+    final String event;
+    if (retrying) {
+      level = LogLevel.warning;
+      event = 'http.retry';
+    } else if (error != null) {
+      level = LogLevel.error;
+      event = 'http.error';
+    } else if (status != null && status >= 300 && status != 304) {
+      level = LogLevel.warning;
+      event = status < 400 ? 'http.redirect' : 'http.response_error';
+    } else {
+      final read = method == 'GET' || method == 'HEAD' || method == 'OPTIONS';
+      level = read ? LogLevel.debug : LogLevel.info;
+      event = 'http.response';
+    }
+    if (level == LogLevel.debug && !_debugEnabled) return;
+
+    final target = label ?? _httpTarget(uri);
+    record(level, event, '$method $target${retrying ? '，将重试' : ''}',
+        module: 'network', origin: origin, visibility: visibility,
+        fields: {'status': status, 'duration_ms': durationMs, if (retrying || attempt > 1) 'attempt': attempt},
+        error: error, stackTrace: stackTrace);
+  }
+
+  String _httpTarget(Uri? url) {
+    if (url == null || url.host.isEmpty || (url.scheme != 'http' && url.scheme != 'https')) return 'HTTP';
+    final parts = url.path.split('/').skip(1).toList();
+    const resources = {'agent', 'auth', 'backup', 'download', 'file-sources', 'files', 'games',
+      'health', 'oauth', 'platforms', 'roots', 'scrape', 'settings', 'setup', 'steam', 'tags'};
+    if (parts.length >= 2 && parts.first == 'api' && resources.contains(parts[1])) {
+      const operations = {'background', 'backup', 'batch', 'cancel', 'clear-and-refresh', 'configure',
+        'cover', 'export', 'game-names', 'ignore', 'import', 'jobs', 'link', 'manifest', 'merge', 'move',
+        'order', 'patch-roots', 'patch-type-keywords', 'patches', 'profile', 'refresh', 'refresh-all',
+        'rescrape', 'rescrape-all', 'results', 'retry', 'rules', 'scan', 'scan-patches', 'scraper',
+        'search', 'settings', 'stop', 'test', 'upload', 'users', 'versions'};
+      final route = parts.skip(2).map((part) => operations.contains(part) ? part : ':value');
+      return '${url.origin}/${['api', parts[1], ...route].join('/')}';
+    }
+    return url.origin;
+  }
 
   String redact(String value) => _sanitize(value);
 
@@ -231,6 +313,29 @@ class LoggerService {
         '$root${Platform.pathSeparator}device${Platform.pathSeparator}${access.sessionId}',
       ];
 
+  static final _dailyName = RegExp(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d{6,}))?\.jsonl$');
+
+  int _partIndex(File file) => int.tryParse(_dailyName.firstMatch(file.uri.pathSegments.last)?.group(2) ?? '') ?? 0;
+
+  Stream<File> _logFiles(String dir) async* {
+    try {
+      await for (final entity in Directory(dir).list(followLinks: false)) {
+        if (entity is File && entity.path.endsWith('.jsonl')) yield entity;
+      }
+    } on PathNotFoundException catch (e) {
+      if (e.osError?.errorCode != 2 && !(Platform.isWindows && e.osError?.errorCode == 3)) rethrow;
+    }
+  }
+
+  Future<List<File>> _dayParts(File base) async {
+    final name = base.uri.pathSegments.last;
+    final day = _dailyName.firstMatch(name)?.group(1);
+    if (day == null || name != '$day.jsonl') return [base];
+    final parts = await _logFiles(base.parent.path)
+        .where((f) => _dailyName.firstMatch(f.uri.pathSegments.last)?.group(1) == day).toList();
+    return parts..sort((a, b) => _partIndex(b).compareTo(_partIndex(a)));
+  }
+
   Future<List<LogFileInfo>> listFiles(LogViewerAccess access) async {
     if (!access.isUsable) return const [];
     try {
@@ -240,26 +345,15 @@ class LoggerService {
       final dirs = _viewerDirs(root, access);
       final files = <LogFileInfo>[];
       for (final dir in dirs) {
-        final directory = Directory(dir);
-        try {
-          await for (final entity in directory.list(followLinks: false)) {
-            if (entity is! File || !entity.path.endsWith(".jsonl")) continue;
-            final stat = await entity.stat();
-            files.add(
-              LogFileInfo(
-                path: entity.path,
-                name: entity.path.split(sep).last,
-                day: _dayFromName(entity.path.split(sep).last),
-                size: stat.size,
-              ),
-            );
-          }
-        } on PathNotFoundException catch (e) {
-          // No directory yet is normal for an account with no records.
-          if (e.osError?.errorCode != 2 &&
-              !(Platform.isWindows && e.osError?.errorCode == 3)) {
-            rethrow;
-          }
+        final sizes = <String, int>{};
+        await for (final file in _logFiles(dir)) {
+          final name = file.uri.pathSegments.last;
+          final day = _dailyName.firstMatch(name)?.group(1);
+          final group = day == null ? name : '$day.jsonl';
+          sizes[group] = (sizes[group] ?? 0) + await file.length();
+        }
+        for (final entry in sizes.entries) {
+          files.add(LogFileInfo(path: '$dir$sep${entry.key}', name: entry.key, day: _dayFromName(entry.key), size: entry.value));
         }
       }
       files.sort((a, b) => b.name.compareTo(a.name));
@@ -282,7 +376,9 @@ class LoggerService {
     LogFileInfo file, {
     int limit = 500,
     DateTime? before,
-  }) async {
+  }) => _readEntries(access, file, limit: limit, before: before);
+
+  Future<List<LogRecord>> _readEntries(LogViewerAccess access, LogFileInfo file, {int? limit, DateTime? before}) async {
     if (!access.isUsable) return const [];
     try {
       final source = File(file.path);
@@ -291,23 +387,30 @@ class LoggerService {
               FileSystemEntityType.link) {
         throw const LogReadException('文件不在当前账号的日志范围内');
       }
-      final content = await source.readAsString();
+      final parts = await _dayParts(source);
+      if (parts.isEmpty) throw const LogReadException('日志文件不存在');
       final records = <LogRecord>[];
       bool parsedAny = false;
-      for (final line in const LineSplitter().convert(content)) {
-        if (line.trim().isEmpty) continue;
-        final parsed = _parseLine(line);
-        if (parsed == null) continue;
-        parsedAny = true;
-        if (!access.canRead(parsed)) continue;
-        if (before != null && !parsed.timestamp.isBefore(before)) continue;
-        records.add(parsed);
+      bool hasContent = false;
+      for (final part in parts) {
+        final lines = part.openRead().transform(utf8.decoder).transform(const LineSplitter());
+        await for (final line in lines) {
+          if (line.trim().isEmpty) continue;
+          hasContent = true;
+          final parsed = _parseLine(line);
+          if (parsed == null) continue;
+          parsedAny = true;
+          if (!access.canRead(parsed)) continue;
+          if (before != null && !parsed.timestamp.isBefore(before)) continue;
+          records.add(parsed);
+        }
+        if (limit != null && records.length >= limit) break;
       }
-      if (!parsedAny && content.trim().isNotEmpty) {
+      if (!parsedAny && hasContent) {
         throw const LogReadException('日志文件格式无法识别');
       }
       records.sort((a, b) => b.timestamp.compareTo(a.timestamp));
-      if (records.length > limit) {
+      if (limit != null && records.length > limit) {
         return records.sublist(0, limit);
       }
       return records;
@@ -325,8 +428,8 @@ class LoggerService {
     if (!access.isUsable) return "";
     final needle = (query ?? "").trim().toLowerCase();
     final lines = <String>[];
-    for (final file in await listFiles(access)) {
-      final entries = await readEntries(access, file, limit: 100000);
+    for (final file in (await listFiles(access)).reversed) {
+      final entries = await _readEntries(access, file);
       for (final entry in entries.reversed) {
         if (needle.isNotEmpty && !entry.raw.toLowerCase().contains(needle)) {
           continue;
@@ -419,14 +522,21 @@ class LoggerService {
     );
   }
 
-  Future<void> cleanOldLogs({LogViewerAccess? access}) async {
+  Future<void> cleanOldLogs({LogViewerAccess? access}) {
+    final cleanup = _writeQueue.catchError((_) {}).then((_) => _cleanOldLogs(access));
+    _writeQueue = cleanup;
+    return cleanup;
+  }
+
+  Future<void> _cleanOldLogs(LogViewerAccess? access) async {
     try {
       final root = await _dir;
       final cutoff = DateTime.now().subtract(const Duration(days: 7));
       final candidates = access == null
           ? Directory(root).list(recursive: true, followLinks: false)
-          : Stream<File>.fromIterable(
-              (await listFiles(access)).map((f) => File(f.path)));
+          : access.isUsable
+              ? Stream.fromIterable(_viewerDirs(root, access)).asyncExpand(_logFiles)
+              : const Stream<File>.empty();
       await for (final entity in candidates) {
         if (entity is! File) continue;
         if (!entity.path.endsWith(".jsonl") && !entity.path.endsWith(".log")) {

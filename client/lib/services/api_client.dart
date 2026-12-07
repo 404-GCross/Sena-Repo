@@ -401,6 +401,8 @@ class ApiClient {
       );
     }
     final initialBase = _baseUrl;
+    final logger = LoggerService();
+    final logOrigin = logger.effectiveContext;
     final generation = _sessionGeneration;
     const maxAttempts = 2;
     final retryEnabled = allowRetry &&
@@ -409,7 +411,7 @@ class ApiClient {
             method == "PUT" ||
             method == "OPTIONS");
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
-      final started = DateTime.now();
+      final timer = Stopwatch()..start();
       try {
         if (initialBase != _baseUrl || generation != _sessionGeneration ||
             (uri != null && _baseUrl != null && serverOrigin(uri.toString()) != serverOrigin(_baseUrl))) {
@@ -419,39 +421,22 @@ class ApiClient {
         final response = (method == "GET" || method == "HEAD")
             ? await pending.timeout(_requestTimeout)
             : await pending;
-        final durationMs = DateTime.now().difference(started).inMilliseconds;
         final retrying = retryEnabled &&
             attempt < maxAttempts - 1 &&
             _isRetryableStatus(response.statusCode);
-        _logHttpResponse(
-          method,
-          uri,
-          response.statusCode,
-          durationMs,
-          attempt + 1,
-          retrying: retrying,
-          label: label,
-        );
+        logger.httpResult(method, uri, status: response.statusCode, durationMs: timer.elapsedMilliseconds,
+            origin: logOrigin, attempt: attempt + 1, retrying: retrying, label: label);
         if (!retryEnabled ||
             attempt == maxAttempts - 1 ||
             !_isRetryableStatus(response.statusCode)) {
           return response;
         }
       } catch (error, stackTrace) {
-        final durationMs = DateTime.now().difference(started).inMilliseconds;
         final retrying = retryEnabled &&
             attempt < maxAttempts - 1 &&
             _isRetryableError(error);
-        _logHttpError(
-          method,
-          uri,
-          error,
-          stackTrace,
-          durationMs,
-          attempt + 1,
-          retrying: retrying,
-          label: label,
-        );
+        logger.httpResult(method, uri, error: error, stackTrace: stackTrace, durationMs: timer.elapsedMilliseconds,
+            origin: logOrigin, attempt: attempt + 1, retrying: retrying, label: label);
         if (!retryEnabled ||
             attempt == maxAttempts - 1 ||
             !_isRetryableError(error)) {
@@ -466,45 +451,6 @@ class ApiClient {
   String _uriForLog(Uri? uri) {
     if (uri == null) return "-";
     return LoggerService().redact(uri.toString());
-  }
-
-  void _logHttpResponse(
-    String method,
-    Uri? uri,
-    int statusCode,
-    int durationMs,
-    int attempt, {
-    bool retrying = false,
-    String? label,
-  }) {
-    final target = label ?? "${method.toUpperCase()} ${_uriForLog(uri)}";
-    final message =
-        "HTTP ${retrying ? "retry" : "response"}: $target status=$statusCode attempt=$attempt durationMs=$durationMs";
-    if (retrying || statusCode >= 400) {
-      LoggerService().warn(message);
-    } else {
-      LoggerService().info(message);
-    }
-  }
-
-  void _logHttpError(
-    String method,
-    Uri? uri,
-    Object error,
-    StackTrace stackTrace,
-    int durationMs,
-    int attempt, {
-    bool retrying = false,
-    String? label,
-  }) {
-    final target = label ?? "${method.toUpperCase()} ${_uriForLog(uri)}";
-    final message =
-        "HTTP ${retrying ? "retry" : "error"}: $target attempt=$attempt durationMs=$durationMs";
-    if (retrying) {
-      LoggerService().warn(message, error, stackTrace);
-    } else {
-      LoggerService().error(message, error, stackTrace);
-    }
   }
 
   // --- Games ---
@@ -573,23 +519,23 @@ class ApiClient {
   Future<List<Map<String, dynamic>>> searchMetadataCandidates({
     required String source,
     required String query,
-  }) async {
-    final uri = Uri.parse("$baseUrl/api/scrape/search").replace(
-      queryParameters: {"q": query, "source": source},
+  }) {
+    var validList = false;
+    return LoggerService().action<List<Map<String, dynamic>>>(
+      'scrape', 'scrape.search', '通过服务端查询游戏资料', () async {
+        final uri = Uri.parse('$baseUrl/api/scrape/search').replace(queryParameters: {'q': query, 'source': source});
+        final resp = await _execute(() => _client.get(uri, headers: headers),
+            allowRetry: false, method: 'GET', uri: uri, label: 'search metadata source=$source');
+        checkResponse(resp, fallbackMessage: '搜索元数据失败');
+        final data = jsonDecode(resp.body) as Map<String, dynamic>;
+        final rows = data['results'] as List?;
+        validList = rows != null;
+        return (rows ?? const []).whereType<Map>().map((item) => Map<String, dynamic>.from(item)).toList();
+      },
+      fields: {'source': source},
+      succeeded: (_) => validList,
+      describe: (rows) => validList ? '返回 ${rows.length} 个候选' : '服务端响应缺少候选列表',
     );
-    final resp = await _execute(
-      () => _client.get(uri, headers: headers),
-      allowRetry: false,
-      method: "GET",
-      uri: uri,
-      label: "search metadata source=$source",
-    );
-    checkResponse(resp, fallbackMessage: "搜索元数据失败");
-    final data = jsonDecode(resp.body) as Map<String, dynamic>;
-    return ((data["results"] as List?) ?? const [])
-        .whereType<Map>()
-        .map((item) => Map<String, dynamic>.from(item))
-        .toList();
   }
 
   Future<Map<String, dynamic>> createGame(Map<String, dynamic> body) async {
@@ -741,7 +687,7 @@ class ApiClient {
       ),
       method: "POST",
       uri: uri,
-      label: "create platform category name=$name",
+      label: "create platform category",
     );
     checkResponse(resp, fallbackMessage: "创建分类失败");
     return PlatformCategory.fromJson(
@@ -973,7 +919,9 @@ class ApiClient {
     if (origin == null) throw AuthException("请先连接服务器");
     final generation = _advanceSession();
     final loginUri = Uri.parse("$origin/api/auth/login");
-    final started = DateTime.now();
+    final logger = LoggerService();
+    final logOrigin = logger.effectiveContext;
+    final timer = Stopwatch()..start();
     try {
       LoggerService().info("auth login started: POST ${_uriForLog(loginUri)}");
       final resp = await _client
@@ -983,14 +931,8 @@ class ApiClient {
             body: jsonEncode({"username": username, "password": password}),
           )
           .timeout(const Duration(seconds: 10));
-      _logHttpResponse(
-        "POST",
-        loginUri,
-        resp.statusCode,
-        DateTime.now().difference(started).inMilliseconds,
-        1,
-        label: "auth login",
-      );
+      logger.httpResult('POST', loginUri, status: resp.statusCode, durationMs: timer.elapsedMilliseconds,
+          origin: logOrigin, label: 'auth login');
       if (resp.statusCode == 200) {
         final data = tryDecodeJsonMap(resp.body);
         if (data == null) {
@@ -1016,19 +958,13 @@ class ApiClient {
         var role = data["role"]?.toString() ?? (isAdmin ? "admin" : "user");
         try {
           final meUri = Uri.parse("$origin/api/auth/profile/me");
-          final meStarted = DateTime.now();
+          timer.reset();
           final meResp = await _client.get(
             meUri,
             headers: {"Authorization": "Bearer $token"},
           ).timeout(const Duration(seconds: 5));
-          _logHttpResponse(
-            "GET",
-            meUri,
-            meResp.statusCode,
-            DateTime.now().difference(meStarted).inMilliseconds,
-            1,
-            label: "auth profile after login",
-          );
+          logger.httpResult('GET', meUri, status: meResp.statusCode, durationMs: timer.elapsedMilliseconds,
+              origin: logOrigin, label: 'auth profile after login');
           if (meResp.statusCode == 200) {
             final me = tryDecodeJsonMap(meResp.body);
             if (me == null || me["id"] == null) {

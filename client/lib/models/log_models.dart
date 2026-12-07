@@ -1,6 +1,6 @@
 /// Log ownership model: severity is separate from who may read a record.
 
-enum LogLevel { info, warning, error }
+enum LogLevel { debug, info, warning, error }
 
 enum LogVisibility {
   /// Diagnostics for the account that produced the record.
@@ -67,6 +67,7 @@ class LogRecord {
   });
 
   String get levelLabel => switch (level) {
+        LogLevel.debug => "DEBUG",
         LogLevel.info => "INFO",
         LogLevel.warning => "WARN",
         LogLevel.error => "ERROR",
@@ -97,8 +98,9 @@ class LogRecord {
       };
 
   String get raw {
+    final time = timestamp.toLocal().toIso8601String().replaceFirst('T', ' ');
     final buffer = StringBuffer(
-      "[$timestampLabel] [$levelLabel] $module/$event $message",
+      "[$time] [$levelLabel] $module/$event $message",
     );
     if (requestId != null && requestId!.isNotEmpty) {
       buffer.write(" request_id=$requestId");
@@ -117,6 +119,7 @@ class LogRecord {
     return LogRecord(
       timestamp: parsed.toLocal(),
       level: switch (levelText) {
+        "DEBUG" => LogLevel.debug,
         "ERROR" => LogLevel.error,
         "WARN" => LogLevel.warning,
         _ => LogLevel.info,

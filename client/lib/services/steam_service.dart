@@ -364,6 +364,7 @@ class SteamService {
     final log = logger ?? LoggerService();
     final origin = log.effectiveContext;
     final requestId = DownloadTask.newTaskId();
+    final timer = Stopwatch()..start();
     PatchStage? stage;
     void record(LogLevel level, String event, String message, [Map<String, Object?> fields = const {}]) {
       log.record(level, 'patch.configure.$event', message, module: 'steam',
@@ -388,14 +389,18 @@ class SteamService {
       final diagnostics = result['diagnostics'];
       record(confirmed ? LogLevel.info : LogLevel.warning, confirmed ? 'saved' : 'pending',
           result['message']?.toString() ?? (confirmed ? '复制规则已保存' : '未能确定唯一的复制规则。'), {
+            'duration_ms': timer.elapsedMilliseconds,
             if (diagnostics is! Map) 'diagnostics': '服务端未提供判定明细',
-            if (diagnostics is Map) for (final key in ['game_file_count', 'archive_file_count', 'candidate_count', 'model_called', 'tokens_used'])
-              if (diagnostics[key] is int || diagnostics[key] is bool) key: diagnostics[key],
+            if (diagnostics is Map) ...{
+              if (diagnostics['duration_ms'] is int) 'server_duration_ms': diagnostics['duration_ms'],
+              for (final key in ['game_file_count', 'archive_file_count', 'candidate_count', 'model_called', 'tokens_used'])
+                if (diagnostics[key] is int || diagnostics[key] is bool) key: diagnostics[key],
+            },
           });
       return result;
     } catch (error) {
       final reason = log.failureReason(error);
-      record(LogLevel.error, 'failed', '${stage?.label ?? '智能配置'}：$reason');
+      record(LogLevel.error, 'failed', '${stage?.label ?? '智能配置'}：$reason', {'duration_ms': timer.elapsedMilliseconds});
       rethrow;
     }
   }
@@ -494,10 +499,11 @@ class SteamService {
     final logger = LoggerService();
     final origin = logger.effectiveContext;
     final taskId = DownloadTask.newTaskId();
+    final timer = Stopwatch()..start();
     PatchStage? stage;
     void record(LogLevel level, String message) {
       logger.record(level, 'patch.inject', message, module: 'steam', origin: origin, taskId: taskId,
-          fields: {'app_id': appId, 'patch_id': patchLookupKey, 'stage': stage?.name});
+          fields: {'app_id': appId, 'patch_id': patchLookupKey, 'stage': stage?.name, 'duration_ms': timer.elapsedMilliseconds});
     }
     record(LogLevel.info, '开始注入补丁');
     _activeInjections[appId] = svc;

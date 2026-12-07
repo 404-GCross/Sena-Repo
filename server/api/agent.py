@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import secrets
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,15 +84,28 @@ async def configure_local_patch(
         "game_file_count": len(body.game_files),
         "model_called": False,
     }
+    started = time.monotonic_ns()
+
+    def log_result(level, status, message):
+        diagnostics["duration_ms"] = (time.monotonic_ns() - started) // 1_000_000
+        logger.log(level, "patch.configure %s: %s %s", status, message, diagnostics)
+
+    logger.info("patch.configure started: request_id=%s patch_id=%s app_id=%s",
+                diagnostics["request_id"], diagnostics["patch_id"], body.app_id)
     try:
         result = await _configure_patch(key, body, session, diagnostics)
+    except asyncio.CancelledError:
+        log_result(logging.WARNING, "cancelled", "请求已中断")
+        raise
     except HTTPException as exc:
-        logger.warning("patch.configure failed HTTP %d: %s %s", exc.status_code, redact_text(exc.detail), diagnostics)
+        level = logging.ERROR if exc.status_code >= 500 else logging.WARNING
+        log_result(level, "failed", f"HTTP {exc.status_code}: {redact_text(exc.detail)}")
         raise
     except Exception as exc:
-        logger.error("patch.configure failed: %s %s", type(exc).__name__, diagnostics)
+        log_result(logging.ERROR, "failed", type(exc).__name__)
         raise
-    logger.info("patch.configure %s: %s %s", result["status"], result["message"], diagnostics)
+    level = logging.INFO if result["status"] == "confirmed" else logging.WARNING
+    log_result(level, result["status"], result["message"])
     return {**result, "diagnostics": diagnostics}
 
 

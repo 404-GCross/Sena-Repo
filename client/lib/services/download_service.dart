@@ -724,9 +724,7 @@ class DownloadService with WidgetsBindingObserver {
 
       final tmpExtract = (await Directory(dir).createTemp(".patch_ext_")).path;
       patchExtractDir = tmpExtract;
-      LoggerService().info(
-        "patch extract: $exe x -y -p- -o$tmpExtract ${tmp.path}",
-      );
+      LoggerService().debug('patch extract: start');
       await Directory(tmpExtract).create(recursive: true);
       await _runTool(
         exe,
@@ -749,9 +747,7 @@ class DownloadService with WidgetsBindingObserver {
         await cleanupPatchTempDirs();
         return (task.status == "paused" ? "已暂停" : "已取消", null);
       }
-      LoggerService().info(
-        "patch extract done: tmp=$tmpExtract patchDir=$patchDir targetDir=$targetDir destDir=$destDir",
-      );
+      LoggerService().debug('patch extract: finished');
       final extractedTree = await SafeFileTree.open(tmpExtract);
       await extractedTree.entries();
       String sourceDir = extractedTree.root;
@@ -763,7 +759,6 @@ class DownloadService with WidgetsBindingObserver {
           await Directory(tmpExtract).delete(recursive: true);
           return ("补丁源目录非法: $patchDir", null);
         }
-        LoggerService().info("patch resolve: looking for $pd");
         if (await Directory(pd).exists()) {
           sourceDir = pd;
         } else {
@@ -778,7 +773,6 @@ class DownloadService with WidgetsBindingObserver {
       if (targetDir != null && targetDir.isNotEmpty) {
         await installTree.checkedPath(targetDir);
       }
-      LoggerService().info("patch merge with rollback: $sourceDir -> $destDir");
       onProgress?.call(const PatchProgress(PatchStage.installing));
       await _copyMergeWithRollback(
         task,
@@ -794,7 +788,6 @@ class DownloadService with WidgetsBindingObserver {
         await Directory(backupDir).delete(recursive: true);
       } catch (_) {}
       patchBackupDir = null;
-      LoggerService().info("patch merge done");
       try {
         await tmp.delete();
         _preparedPatches.remove(cacheKey);
@@ -1357,7 +1350,6 @@ class DownloadService with WidgetsBindingObserver {
       for (int retry = 0; retry <= maxExtractRetries; retry++) {
         if (t._cancelled) {
           try {
-            LoggerService().warn("DELETING temp file: $tmp");
             await tmp.delete();
           } catch (_) {}
           return;
@@ -1417,7 +1409,6 @@ class DownloadService with WidgetsBindingObserver {
         }
         if (t._cancelled) {
           try {
-            LoggerService().warn("DELETING temp file: $tmp");
             await tmp.delete();
           } catch (_) {}
           return;
@@ -1485,7 +1476,6 @@ class DownloadService with WidgetsBindingObserver {
           if (e is ArchiveRollbackException) rethrow;
           if (t._cancelled) {
             try {
-              LoggerService().warn("DELETING temp file: $tmp");
               await tmp.delete();
             } catch (_) {}
             return;
@@ -1543,7 +1533,6 @@ class DownloadService with WidgetsBindingObserver {
       if (t._cancelled) {
         NotificationService().cancel(t.gameId);
         try {
-          LoggerService().warn("DELETING temp file: $tmp");
           await tmp.delete();
         } catch (_) {}
         return;
@@ -3102,7 +3091,7 @@ class DownloadService with WidgetsBindingObserver {
       final pending = await _pendingParallelDownloadParts(parts);
       if (pending.isEmpty) break;
       final waveConcurrency = pending.length.clamp(1, concurrency).toInt();
-      LoggerService().info(
+      LoggerService().debug(
         "parallel download wave: source=${_normalizedSourceType(t)} "
         "concurrency=$waveConcurrency pending=${pending.length} "
         "received=$downloaded total=${t.totalBytes}",
@@ -3411,7 +3400,7 @@ class DownloadService with WidgetsBindingObserver {
         t.downloadUrl,
         {"Range": "bytes=0-0"},
       );
-      LoggerService().info(
+      LoggerService().debug(
         "parallel probe response: status=${resp.statusCode} "
         "contentLength=${resp.contentLength ?? 0} "
         "contentRange=${resp.headers["content-range"] ?? "-"} "
@@ -3446,7 +3435,7 @@ class DownloadService with WidgetsBindingObserver {
       );
       final contentLength = resp.contentLength ?? 0;
       final acceptRanges = resp.headers["accept-ranges"] ?? "";
-      LoggerService().info(
+      LoggerService().debug(
         "parallel head probe response: source=${_normalizedSourceType(t)} "
         "status=${resp.statusCode} contentLength=$contentLength "
         "acceptRanges=${acceptRanges.isEmpty ? "-" : acceptRanges}",
@@ -3637,65 +3626,60 @@ class DownloadService with WidgetsBindingObserver {
     void Function(Uri uri)? onFinalUri,
   }) async {
     var current = Uri.parse(url);
-
-    for (var redirectCount = 0; redirectCount < 8; redirectCount++) {
-      final req = http.Request(method, current)..followRedirects = false;
-      req.headers.addAll(baseHeaders);
-      if (task._etag != null) req.headers['If-Match'] = task._etag!;
-      req.headers.removeWhere((key, _) => key.toLowerCase() == "authorization");
-      req.headers.addAll(task.headersForUrl(current.toString()));
-      req.headers.putIfAbsent("User-Agent", () => _downloadUserAgent);
-      req.headers.putIfAbsent("Accept", () => "*/*");
-
-      LoggerService().info(
-        "download request[$redirectCount]: $method ${_downloadLogTarget(current)} "
-        "range=${req.headers["Range"] ?? "-"} "
-        "auth=${req.headers.containsKey("Authorization")}",
-      );
-      final resp = await client
-          .send(req)
-          .timeout(
-            _downloadConnectTimeout,
-            onTimeout: () => throw TimeoutException(
-              "连接下载地址超时: ${_downloadLogTarget(current)}",
-              _downloadConnectTimeout,
-            ),
-          );
-
-      if (resp.statusCode >= 300 && resp.statusCode < 400) {
-        final location = resp.headers["location"];
-        await resp.stream.drain<void>();
-        if (location == null || location.trim().isEmpty) {
-          throw Exception("下载重定向缺少 Location: HTTP ${resp.statusCode}");
-        }
-        final next = current.resolve(location.trim());
-        if (serverOrigin(next.toString()) == null ||
-            (current.scheme == "https" && next.scheme != "https")) {
-          throw DownloadHttpException(502, "拒绝不安全的下载重定向");
-        }
-        LoggerService().info(
-          "download redirect[$redirectCount]: HTTP ${resp.statusCode} "
-          "${_downloadLogTarget(current)} -> ${_downloadLogTarget(next)}",
-        );
-        current = next;
-        continue;
-      }
-
-      LoggerService().info(
-        "download final[$redirectCount]: $method HTTP ${resp.statusCode} ${_downloadLogTarget(current)}",
-      );
-      if (task._etag != null && (resp.statusCode == 200 || resp.statusCode == 206)) {
-        final size = resp.statusCode == 206 ? _parseContentRangeTotal(resp.headers['content-range']) : resp.contentLength;
-        if (downloadEntityFingerprint(current, resp.headers['etag'], size) != task.entityFingerprint) {
-          task.entityFingerprint = null;
-          throw DownloadHttpException(412, '远端文件已变更，重新下载');
-        }
-      }
-      onFinalUri?.call(current);
-      return resp;
+    final logger = LoggerService();
+    final origin = logger.effectiveContext;
+    final hops = <String>[];
+    final timer = Stopwatch()..start();
+    void logResponse(LogLevel level, String message, {Object? error}) {
+      logger.record(level, 'download.response', '$method $message', module: 'download',
+          origin: origin, taskId: task.taskId, error: error,
+          fields: {'hops': hops, 'duration_ms': timer.elapsedMilliseconds});
     }
 
-    throw Exception("下载重定向次数过多");
+    try {
+      for (var redirectCount = 0; redirectCount < 8; redirectCount++) {
+        final req = http.Request(method, current)..followRedirects = false;
+        req.headers.addAll(baseHeaders);
+        if (task._etag != null) req.headers['If-Match'] = task._etag!;
+        req.headers.removeWhere((key, _) => key.toLowerCase() == "authorization");
+        req.headers.addAll(task.headersForUrl(current.toString()));
+        req.headers.putIfAbsent("User-Agent", () => _downloadUserAgent);
+        req.headers.putIfAbsent("Accept", () => "*/*");
+
+        final resp = await client.send(req).timeout(
+          _downloadConnectTimeout,
+          onTimeout: () => throw TimeoutException('连接下载地址超时: ${_downloadLogTarget(current)}', _downloadConnectTimeout),
+        );
+        hops.add('${_downloadLogTarget(current)} HTTP ${resp.statusCode}');
+        if (resp.statusCode >= 300 && resp.statusCode < 400) {
+          final location = resp.headers['location'];
+          await resp.stream.drain<void>();
+          if (location == null || location.trim().isEmpty) {
+            throw Exception('下载重定向缺少 Location: HTTP ${resp.statusCode}');
+          }
+          final next = current.resolve(location.trim());
+          if (serverOrigin(next.toString()) == null || (current.scheme == 'https' && next.scheme != 'https')) {
+            throw DownloadHttpException(502, '拒绝不安全的下载重定向');
+          }
+          current = next;
+          continue;
+        }
+        if (task._etag != null && (resp.statusCode == 200 || resp.statusCode == 206)) {
+          final size = resp.statusCode == 206 ? _parseContentRangeTotal(resp.headers['content-range']) : resp.contentLength;
+          if (downloadEntityFingerprint(current, resp.headers['etag'], size) != task.entityFingerprint) {
+            task.entityFingerprint = null;
+            throw DownloadHttpException(412, '远端文件已变更，重新下载');
+          }
+        }
+        onFinalUri?.call(current);
+        logResponse(resp.statusCode >= 400 ? LogLevel.warning : LogLevel.debug, 'HTTP ${resp.statusCode}');
+        return resp;
+      }
+      throw Exception('下载重定向次数过多');
+    } catch (error) {
+      logResponse(LogLevel.warning, '下载请求未完成：${_downloadLogTarget(current)}', error: error);
+      rethrow;
+    }
   }
 
   String _downloadLogTarget(Uri uri) {

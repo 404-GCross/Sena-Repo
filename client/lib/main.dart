@@ -126,6 +126,7 @@ void main() {
     if (Platform.isWindows || Platform.isLinux) {
       if (!await _acquireSingleInstanceLock()) {
         LoggerService().warn("client startup blocked: another instance is active");
+        await LoggerService().flush();
         exit(0);
       }
       await windowManager.ensureInitialized();
@@ -139,6 +140,7 @@ void main() {
       final agreed = await _showDisclaimer();
       if (agreed != true) {
         LoggerService().warn("client startup cancelled: disclaimer rejected");
+        await LoggerService().flush();
         exit(0);
       }
       await prefs.setBool("disclaimer_agreed", true);
