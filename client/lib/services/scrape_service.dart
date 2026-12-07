@@ -36,24 +36,31 @@ class ScrapeService {
     String query, {
     String? proxy,
     ApiClient? api,
-  }) => LoggerService().action('scrape', 'scrape.search', '查询游戏资料', () async {
-    switch (source) {
-      case "vndb_kana":
-        return _searchVndb(query, proxy);
-      case "bangumi":
-        return _searchBangumi(query, proxy);
-      case "steam":
-        return _searchSteam(query, proxy);
-      case "nextmoe":
-        final client = api;
-        if (client == null) {
-          throw NextmoeAuthRequiredException("请先使用 NextMoe 登录");
+    LoggerService? logger,
+  }) {
+    final notes = <String>{};
+    return (logger ?? LoggerService()).action<List<Map<String, dynamic>>>(
+      'scrape', 'scrape.search', '查询游戏资料', () async {
+        switch (source) {
+          case 'vndb_kana':
+            return _searchVndb(query, notes);
+          case 'bangumi':
+            return _searchBangumi(query, notes);
+          case 'steam':
+            return _searchSteam(query, notes);
+          case 'nextmoe':
+            if (api == null) throw NextmoeAuthRequiredException('请先使用 NextMoe 登录');
+            return _searchNextmoe(query, api, notes);
+          default:
+            notes.add('不支持的资料源');
+            return [];
         }
-        return _searchNextmoe(query, client);
-      default:
-        return <Map<String, dynamic>>[];
-    }
-  }, fields: {'source': source}, describe: (rows) => '返回 ${rows.length} 个候选');
+      },
+      fields: {'source': source},
+      succeeded: (rows) => rows.isNotEmpty || notes.isEmpty,
+      describe: (rows) => [...notes, '返回 ${rows.length} 个候选'].join('；'),
+    );
+  }
 
   // ── VNDB Kana ──
 
@@ -67,7 +74,7 @@ class ScrapeService {
 
   static Future<List<Map<String, dynamic>>> _searchVndb(
     String query,
-    String? proxy,
+    Set<String> notes,
   ) async {
     final uri = Uri.parse("https://api.vndb.org/kana/vn");
     final vndbId = _normalizeVndbId(query);
@@ -83,8 +90,11 @@ class ScrapeService {
           "results": vndbId != null ? 1 : 5,
         }),
       );
-      if (resp.statusCode != 200) return [];
-      final items = jsonDecode(resp.body)["results"] as List? ?? [];
+      if (resp.statusCode != 200) {
+        notes.add('查询失败（HTTP ${resp.statusCode}）');
+        return [];
+      }
+      final items = jsonDecode(resp.body)["results"] as List;
       final results = <Map<String, dynamic>>[];
       for (final item in items) {
         final titles = item["titles"] as List? ?? [];
@@ -130,7 +140,8 @@ class ScrapeService {
         });
       }
       return _rankMetadataResults(query, results);
-    } catch (_) {
+    } catch (error) {
+      notes.add('未能取得或解析候选列表（${error.runtimeType}）');
       return [];
     }
   }
@@ -209,11 +220,11 @@ class ScrapeService {
 
   static Future<List<Map<String, dynamic>>> _searchBangumi(
     String query,
-    String? proxy,
+    Set<String> notes,
   ) async {
     final id = query.trim();
     if (RegExp(r'^\d+$').hasMatch(id)) {
-      return _bangumiSubject(id);
+      return _bangumiSubject(id, notes);
     }
 
     final uri = Uri.parse(
@@ -222,14 +233,18 @@ class ScrapeService {
     );
     try {
       final resp = await http.get(uri);
-      if (resp.statusCode != 200) return [];
+      if (resp.statusCode != 200) {
+        notes.add('查询失败（HTTP ${resp.statusCode}）');
+        return [];
+      }
       final data = jsonDecode(resp.body);
-      final list = data["list"] as List? ?? [];
+      final list = data["list"] as List;
       final results = list.map<Map<String, dynamic>>((item) {
         return _parseBangumiSubject(item as Map<String, dynamic>);
       }).toList();
       return _rankMetadataResults(query, results);
-    } catch (_) {
+    } catch (error) {
+      notes.add('未能取得或解析候选列表（${error.runtimeType}）');
       return [];
     }
   }
@@ -257,15 +272,18 @@ class ScrapeService {
     };
   }
 
-  static Future<List<Map<String, dynamic>>> _bangumiSubject(String id) async {
+  static Future<List<Map<String, dynamic>>> _bangumiSubject(String id, Set<String> notes) async {
     final uri = Uri.parse("https://api.bgm.tv/v0/subjects/$id");
     try {
       final resp = await http.get(uri);
-      if (resp.statusCode != 200) return [];
+      if (resp.statusCode != 200) {
+        notes.add('读取条目失败（HTTP ${resp.statusCode}）');
+        return [];
+      }
       final data = jsonDecode(resp.body);
-      if (data is! Map<String, dynamic>) return [];
-      return [_parseBangumiSubject(data)];
-    } catch (_) {
+      return [_parseBangumiSubject(data as Map<String, dynamic>)];
+    } catch (error) {
+      notes.add('未能取得或解析条目（${error.runtimeType}）');
       return [];
     }
   }
@@ -275,11 +293,11 @@ class ScrapeService {
   /// Multi-store search: Chinese store + English store + Community fallback.
   static Future<List<Map<String, dynamic>>> _searchSteam(
     String query,
-    String? proxy,
+    Set<String> notes,
   ) async {
     // Numeric → direct App ID lookup
     if (RegExp(r'^\d+$').hasMatch(query.trim())) {
-      return _steamDetails(query.trim(), query.trim());
+      return _steamDetails(query.trim(), query.trim(), notes);
     }
     // Collect candidates from all stores
     final allItems = <Map<String, dynamic>>[];
@@ -293,9 +311,17 @@ class ScrapeService {
         if (resp.statusCode == 200) {
           final items = (jsonDecode(resp.body)["items"] as List?)
               ?.cast<Map<String, dynamic>>();
-          if (items != null) allItems.addAll(items);
+          if (items == null) {
+            notes.add('$lang 商店响应缺少候选列表');
+          } else {
+            allItems.addAll(items);
+          }
+        } else {
+          notes.add('$lang 商店查询失败（HTTP ${resp.statusCode}）');
         }
-      } catch (_) {}
+      } catch (error) {
+        notes.add('$lang 商店查询异常（${error.runtimeType}）');
+      }
     }
     // Community search as fallback
     if (allItems.isEmpty) {
@@ -311,20 +337,33 @@ class ScrapeService {
             for (final a in apps) {
               if (a is Map) allItems.add({"id": a["appid"], "name": a["name"]});
             }
+            if (allItems.isNotEmpty) notes.add('采用社区备用查询结果');
+          } else {
+            notes.add('社区备用查询响应不是候选列表');
           }
+        } else {
+          notes.add('社区备用查询失败（HTTP ${resp.statusCode}）');
         }
-      } catch (_) {}
+      } catch (error) {
+        notes.add('社区备用查询异常（${error.runtimeType}）');
+      }
     }
     if (allItems.isEmpty) return [];
 
     // Pick best match by name similarity
     final best = _pickBestSteam(allItems, query);
-    if (best == null) return [];
+    if (best == null) {
+      notes.add('找到 ${allItems.length} 条商店记录，名称匹配度不足');
+      return [];
+    }
 
     final appid = (best["appid"] ?? best["id"])?.toString();
-    if (appid == null || appid.isEmpty) return [];
+    if (appid == null || appid.isEmpty) {
+      notes.add('匹配的商店记录缺少 AppID');
+      return [];
+    }
 
-    return _steamDetails(appid, query);
+    return _steamDetails(appid, query, notes);
   }
 
   /// Name similarity matching with sequel-number mismatch protection.
@@ -355,6 +394,7 @@ class ScrapeService {
   static Future<List<Map<String, dynamic>>> _steamDetails(
     String appid,
     String searchTitle,
+    Set<String> notes,
   ) async {
     Map<String, dynamic> details = {};
     for (final lang in ["schinese", "english"]) {
@@ -370,10 +410,17 @@ class ScrapeService {
             details = d.cast<String, dynamic>();
             break;
           }
+        } else {
+          notes.add('$lang 详情请求失败（HTTP ${resp.statusCode}）');
         }
-      } catch (_) {}
+      } catch (error) {
+        notes.add('$lang 详情请求异常（${error.runtimeType}）');
+      }
     }
-    if (details.isEmpty) return [];
+    if (details.isEmpty) {
+      notes.add('未取得可用的游戏详情');
+      return [];
+    }
 
     final title = details["name"]?.toString() ?? searchTitle;
     final devs = (details["developers"] as List?)?.cast<String>() ?? [];
@@ -541,6 +588,7 @@ class ScrapeService {
   static Future<List<Map<String, dynamic>>> _searchNextmoe(
     String query,
     ApiClient api,
+    Set<String> notes,
   ) async {
     final keyword = query.trim();
     if (keyword.isEmpty) return const [];
@@ -562,9 +610,15 @@ class ScrapeService {
       },
     );
     final resp = await _nextmoeGet(uri, headers, api);
-    if (resp.statusCode != 200) return const [];
+    if (resp.statusCode != 200) {
+      notes.add('查询失败（HTTP ${resp.statusCode}）');
+      return const [];
+    }
     final payload = jsonDecode(resp.body);
-    if (payload is! Map) return const [];
+    if (payload is! Map || payload['items'] == null) {
+      notes.add('资料源响应缺少候选列表');
+      return const [];
+    }
     final items = (payload["items"] as List?) ?? const [];
 
     final results = <Map<String, dynamic>>[];

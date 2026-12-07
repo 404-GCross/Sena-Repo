@@ -14,6 +14,7 @@ import 'package:sena_repo/models/patch_progress.dart';
 import 'package:sena_repo/services/agent_service.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/download_tool_policy.dart';
+import 'package:sena_repo/services/logger_service.dart';
 import 'package:sena_repo/services/steam_service.dart';
 import 'package:sena_repo/widgets/patch_progress_bar.dart';
 
@@ -89,10 +90,13 @@ void main() {
     'smart patch uses real transfer updates, reuses verified cache, and skips transfer for local patches',
     () async {
       final dir = await Directory.systemTemp.createTemp('sena-smart-progress-');
-      addTearDown(() => dir.delete(recursive: true));
       final previous = PathProviderPlatform.instance;
       PathProviderPlatform.instance = _Paths(dir.path);
-      addTearDown(() => PathProviderPlatform.instance = previous);
+      addTearDown(() async {
+        await LoggerService().flush();
+        PathProviderPlatform.instance = previous;
+        await dir.delete(recursive: true);
+      });
       FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({
         'local_download_dir': '${dir.path}/downloads',

@@ -9,6 +9,7 @@ import 'package:sena_repo/models/log_models.dart';
 import 'package:sena_repo/services/agent_service.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/logger_service.dart';
+import 'package:sena_repo/services/scrape_service.dart';
 import 'package:sena_repo/services/steam_service.dart';
 import 'package:sena_repo/services/task_poll_log.dart';
 
@@ -169,6 +170,38 @@ void main() {
         ),
         isEmpty,
       );
+    },
+  );
+
+  test(
+    'an empty search, a rejected query and malformed data export different outcomes',
+    () async {
+      for (final response in [
+        http.Response('{"results":[]}', 200),
+        http.Response('private-response', 503),
+        http.Response('private-response', 200),
+      ]) {
+        final rows = await http.runWithClient(
+          () => ScrapeService.search(
+            'vndb_kana',
+            'private-search',
+            logger: logger,
+          ),
+          () => MockClient((_) async => response),
+        );
+        expect(rows, isEmpty);
+      }
+      final logs = (await logger.exportEntries(
+        access,
+        query: 'scrape.search',
+      )).split('\n');
+      expect(logs, hasLength(3));
+      expect(logs[0], contains('[INFO]'));
+      expect(logs[0], contains('返回 0 个候选'));
+      expect(logs[1], contains('[WARN]'));
+      expect(logs[1], contains('HTTP 503'));
+      expect(logs[2], contains('FormatException'));
+      expect(logs.join(), isNot(contains('private-')));
     },
   );
 
