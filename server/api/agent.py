@@ -1,11 +1,14 @@
 import asyncio
 import json
+import logging
+import re
+import secrets
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +27,9 @@ from services.agent.runtime import object_schema
 from services.agent.settings import load_settings, public_settings, save_settings
 from services.task_stop import signal_stop
 from utils.process_lock import process_lock
+from utils.log_redaction import redact_text
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/agent", tags=["agent"], dependencies=[Depends(require_admin)]
@@ -51,6 +57,7 @@ async def update_settings(
             job.cancel_requested = True
         await session.commit()
     value, _ = await load_settings(session)
+    logger.info("Agent settings saved: revision=%s enabled=%s", revision, value.enabled)
     return public_settings(value, revision)
 
 
@@ -65,8 +72,30 @@ async def configured(session, require_model=True):
 
 @router.post("/patches/{key}/configure")
 async def configure_local_patch(
-    key: str, body: PatchInventories, session: AsyncSession = Depends(get_session)
+    key: str, body: PatchInventories, session: AsyncSession = Depends(get_session),
+    x_request_id: Annotated[str | None, Header()] = None,
 ):
+    diagnostics = {
+        "request_id": x_request_id if re.fullmatch(r"[a-f0-9]{32}", x_request_id or "") else secrets.token_hex(16),
+        "app_id": body.app_id,
+        "patch_id": key if re.fullmatch(r"sp_[a-f0-9]{16}", key) else "unknown",
+        "stage": "validation",
+        "game_file_count": len(body.game_files),
+        "model_called": False,
+    }
+    try:
+        result = await _configure_patch(key, body, session, diagnostics)
+    except HTTPException as exc:
+        logger.warning("patch.configure failed HTTP %d: %s %s", exc.status_code, redact_text(exc.detail), diagnostics)
+        raise
+    except Exception as exc:
+        logger.error("patch.configure failed: %s %s", type(exc).__name__, diagnostics)
+        raise
+    logger.info("patch.configure %s: %s %s", result["status"], result["message"], diagnostics)
+    return {**result, "diagnostics": diagnostics}
+
+
+async def _configure_patch(key, body, session, diagnostics):
     from api import steam_patch as patches
 
     settings = await configured(session)
@@ -85,6 +114,7 @@ async def configure_local_patch(
     local_path = None
     local_stat = None
     digest = body.sha256
+    diagnostics["stage"] = "archive_inventory"
     if (record.get("source_type") or "local") == "local":
         local_path = await patches._local_patch_file_from_entry(
             record, patches._get_patches_dir(), session
@@ -106,13 +136,12 @@ async def configure_local_patch(
             ) from None
     elif not digest or not body.archive_files:
         raise HTTPException(422, "网盘补丁需要客户端提供完整的包内清单和指纹")
-    candidate = await asyncio.to_thread(copy_candidate, body)
-    pending = {
-        "status": "pending",
-        "message": "没有足够依据确定唯一的复制规则，请手动配置。",
-    }
+    diagnostics.update(stage="alignment", archive_file_count=len(body.archive_files))
+    alignment = await asyncio.to_thread(copy_candidate, body)
+    candidate = alignment.rule
+    diagnostics["candidate_count"] = alignment.count
     if candidate is None:
-        return pending
+        return {"status": "pending", "message": f"{alignment.message}；未调用模型，请手动配置。"}
     messages = [
         {
             "role": "system",
@@ -132,6 +161,7 @@ async def configure_local_patch(
             ),
         },
     ]
+    diagnostics.update(stage="model_review", model_called=True)
     try:
         reply, tokens = await ModelClient(settings).turn(
             messages,
@@ -150,13 +180,18 @@ async def configure_local_patch(
     except (ModelError, ValueError) as exc:
         raise HTTPException(502, str(exc)) from None
     calls = reply.get("calls") or []
-    if (
-        (settings.max_tokens and tokens > settings.max_tokens)
-        or len(calls) != 1
-        or calls[0]["name"] != "review"
-        or calls[0]["arguments"].get("approve") is not True
-    ):
-        return pending
+    diagnostics["tokens_used"] = tokens
+    if settings.max_tokens and tokens > settings.max_tokens:
+        reason = f"模型审核用量 {tokens} Token 超出上限 {settings.max_tokens}"
+    elif len(calls) != 1 or calls[0]["name"] != "review" or not isinstance(calls[0]["arguments"].get("approve"), bool):
+        reason = "模型未返回一个有效的审核结论"
+    elif not calls[0]["arguments"]["approve"]:
+        reason = "模型未批准唯一的候选复制方案"
+    else:
+        reason = None
+    if reason:
+        return {"status": "pending", "message": f"{reason}，请手动配置。"}
+    diagnostics["stage"] = "save_rule"
     if local_path is not None:
         try:
             digest = await asyncio.to_thread(file_digest, local_path)
@@ -184,7 +219,7 @@ async def configure_local_patch(
         },
         expected=record,
     )
-    return {"status": "confirmed", **values}
+    return {"status": "confirmed", "message": "复制规则已保存", **values}
 
 
 @router.get("/models")
@@ -296,6 +331,7 @@ async def create_job(body, actor_id, session):
         await session.commit()
         await session.refresh(job)
         launch(job.id)
+        logger.info("Agent job queued: job=%s kind=%s", job.id, job.kind)
         return job_out(job)
 
 
@@ -388,6 +424,7 @@ async def cancel_job(job_id: int, session: AsyncSession = Depends(get_session)):
     job = await session.get(AgentJob, job_id, populate_existing=True)
     if job is None:
         raise HTTPException(404, "任务不存在")
+    logger.info("Agent stop requested: job=%s status=%s", job.id, job.status)
     return job_out(job)
 
 
@@ -418,7 +455,9 @@ async def retry_job(
             body.retry = True
         elif not index.restart_preparation:
             raise HTTPException(409, "没有待重试的条目")
-    return await create_job(body, user.id, session)
+    new_job = await create_job(body, user.id, session)
+    logger.info("Agent job retried: original=%s new=%s unfinished_only=%s", job_id, new_job["id"], unfinished_only)
+    return new_job
 
 
 @router.post("/results/{result_id}/ignore")
@@ -430,6 +469,7 @@ async def ignore_result(result_id: int, session: AsyncSession = Depends(get_sess
         result.data = {**(result.data or {}), "ignored_status": result.status}
         result.status = "ignored"
     await session.commit()
+    logger.info("Agent result ignored: job=%s result=%s", result.job_id, result_id)
     return {"message": "已忽略，不修改游戏或补丁"}
 
 
@@ -444,11 +484,12 @@ async def ignore_results(
                 AgentResult.status.in_(REVIEW_STATUSES),
             )
         )
-    ).scalars()
+    ).scalars().all()
     for result in rows:
         result.data = {**(result.data or {}), "ignored_status": result.status}
         result.status = "ignored"
     await session.commit()
+    logger.info("Agent results ignored: requested=%d changed=%d", len(body.ids), len(rows))
     return {"message": "已批量忽略，不修改游戏或补丁"}
 
 

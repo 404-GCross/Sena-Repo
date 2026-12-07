@@ -1,6 +1,7 @@
 /// Scans local Steam library for installed games.
 /// PC-only feature (Windows / Linux).
 
+import 'dart:async';
 import "dart:convert";
 import "dart:io";
 
@@ -13,6 +14,8 @@ import "download_service.dart";
 import 'archive_safety.dart';
 import 'agent_service.dart';
 import '../models/patch_progress.dart';
+import '../models/log_models.dart';
+import 'logger_service.dart';
 
 class EmptyPatchRoot implements Exception {
   final int rootId;
@@ -357,12 +360,52 @@ class SteamService {
   // ── Injection (delegates to DownloadService's proven pipeline) ──
 
   static Future<Map<String, dynamic>> configureLocalPatch(AgentService agent, PatchMatch match,
-      String installPath, void Function(PatchProgress) onProgress) async {
+      FutureOr<String> installPath, void Function(PatchProgress) onProgress, {LoggerService? logger}) async {
+    final log = logger ?? LoggerService();
+    final origin = log.effectiveContext;
+    final requestId = DownloadTask.newTaskId();
+    PatchStage? stage;
+    void record(LogLevel level, String event, String message, [Map<String, Object?> fields = const {}]) {
+      log.record(level, 'patch.configure.$event', message, module: 'steam',
+          visibility: LogVisibility.management, requestId: requestId, fields: fields, origin: origin);
+    }
+    void progress(PatchProgress update) {
+      if (stage != update.stage) {
+        stage = update.stage;
+        record(LogLevel.info, 'stage', update.stage == PatchStage.readingArchive ? '下载完成，读取补丁清单' : update.stage.label);
+      }
+      onProgress(update);
+    }
+    record(LogLevel.info, 'start', '开始智能配置补丁', {
+      'app_id': match.appId, 'patch_id': match.patchLookupKey,
+      'file': match.patchFilename?.split(RegExp(r'[/\\]')).last.split('?').first,
+      'source': match.sourceType ?? 'local',
+    });
+    try {
+      progress(const PatchProgress(PatchStage.readingGame));
+      final result = await _analyzePatch(agent, match, await installPath, requestId, progress);
+      final confirmed = result['status'] == 'confirmed';
+      final diagnostics = result['diagnostics'];
+      record(confirmed ? LogLevel.info : LogLevel.warning, confirmed ? 'saved' : 'pending',
+          result['message']?.toString() ?? (confirmed ? '复制规则已保存' : '未能确定唯一的复制规则。'), {
+            if (diagnostics is! Map) 'diagnostics': '服务端未提供判定明细',
+            if (diagnostics is Map) for (final key in ['game_file_count', 'archive_file_count', 'candidate_count', 'model_called', 'tokens_used'])
+              if (diagnostics[key] is int || diagnostics[key] is bool) key: diagnostics[key],
+          });
+      return result;
+    } catch (error) {
+      final reason = log.failureReason(error);
+      record(LogLevel.error, 'failed', '${stage?.label ?? '智能配置'}：$reason');
+      rethrow;
+    }
+  }
+
+  static Future<Map<String, dynamic>> _analyzePatch(AgentService agent, PatchMatch match,
+      String installPath, String requestId, void Function(PatchProgress) onProgress) async {
     agent.checkSession();
     final tree = await SafeFileTree.open(installPath);
     final key = match.patchLookupKey;
     if (key == null || !key.startsWith('sp_')) throw StateError('请先建立补丁索引');
-    onProgress(const PatchProgress(PatchStage.readingGame));
     final interval = Stopwatch()..start();
     final game = await tree.entries(limit: 30000, onCount: (count) {
       if (count == 1 || interval.elapsedMilliseconds >= 250) {
@@ -376,16 +419,15 @@ class SteamService {
       'game_files': game.where((e) => !e.directory).map((e) => e.relative).toList(),
       'game_dirs': game.where((e) => e.directory).map((e) => e.relative).toList(),
     };
-    final endpoint = '/patches/${Uri.encodeComponent(key)}/configure';
     if ((match.sourceType ?? 'local') == 'local') {
       onProgress(PatchProgress.analysis(local: true));
-      return Map<String, dynamic>.from(await agent.request('POST', endpoint, payload));
+      return agent.configurePatch(key, payload, requestId);
     }
     onProgress(const PatchProgress(PatchStage.requestingLink));
     final link = await patchDownloadLink(agent.api, key);
     agent.checkSession();
     Map<String,dynamic>? result;
-    final (error, _) = await DownloadService().downloadPatch(appId: match.appId, downloadUrl: link.url,
+    final (error, _) = await DownloadService().downloadPatch(appId: match.appId, downloadUrl: link.url, taskId: requestId,
         expiresAt: link.expiresAt, serverBaseUrl: agent.origin, patchLookupKey: key,
         patchFilename: match.patchFilename ?? 'patch.zip', installDir: installPath,
         onProgress: onProgress,
@@ -393,9 +435,9 @@ class SteamService {
           agent.checkSession();
           await tree.checkRoot();
           onProgress(PatchProgress.analysis(local: false));
-          result = Map<String,dynamic>.from(await agent.request('POST',endpoint,{
+          result = await agent.configurePatch(key, {
             ...payload, 'sha256':digest,'archive_files':files,
-          }));
+          }, requestId);
         });
     if (error != null) throw Exception(error);
     return result!;
@@ -449,9 +491,19 @@ class SteamService {
     void Function(PatchProgress)? onProgress,
   }) async {
     final svc = DownloadService();
+    final logger = LoggerService();
+    final origin = logger.effectiveContext;
+    final taskId = DownloadTask.newTaskId();
+    PatchStage? stage;
+    void record(LogLevel level, String message) {
+      logger.record(level, 'patch.inject', message, module: 'steam', origin: origin, taskId: taskId,
+          fields: {'app_id': appId, 'patch_id': patchLookupKey, 'stage': stage?.name});
+    }
+    record(LogLevel.info, '开始注入补丁');
     _activeInjections[appId] = svc;
     try {
       final (error, outputDir) = await svc.downloadPatch(
+        taskId: taskId,
         appId: appId,
         downloadUrl: downloadUrl,
         patchFilename: patchFilename,
@@ -463,10 +515,21 @@ class SteamService {
         expiresAt: expiresAt,
         serverBaseUrl: serverBaseUrl,
         expectedSha256: expectedSha256,
-        onProgress: onProgress,
+        onProgress: (update) {
+          stage = update.stage;
+          onProgress?.call(update);
+        },
       );
-      if (error != null) return {"error": error};
+      if (error != null) {
+        record(error == '已暂停' || error == '已取消' ? LogLevel.info : LogLevel.error,
+            '${stage?.label ?? '准备注入'}：${logger.failureReason(error)}');
+        return {"error": error};
+      }
+      record(LogLevel.info, '补丁已写入游戏目录');
       return {"stage": "done", "output": outputDir ?? installDir};
+    } catch (error) {
+      record(LogLevel.error, '${stage?.label ?? '准备注入'}：${logger.failureReason(error)}');
+      rethrow;
     } finally {
       _activeInjections.remove(appId);
     }

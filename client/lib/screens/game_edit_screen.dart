@@ -12,6 +12,8 @@ import "../services/logged_http.dart" as http;
 import "package:path_provider/path_provider.dart";
 
 import "../models/game.dart";
+import '../models/log_models.dart';
+import '../services/logger_service.dart';
 import "../models/scraper_sources.dart";
 import "../utils/description_markdown.dart";
 import "../utils/source_icons.dart";
@@ -207,10 +209,15 @@ class _GameEditScreenState extends State<GameEditScreen> {
 
   Future<void> _save({bool popOnSave = true}) async {
     setState(() => _saving = true);
+    final logger = LoggerService();
+    final origin = logger.effectiveContext;
+    final fields = {'game_id': widget.game.id, 'tags_changed': _tagsDirty};
+    var stage = '保存游戏资料';
     _showLoadingDialog();
     try {
       final g = widget.game;
       if (_pendingCoverFilePath != null) {
+        stage = '上传封面';
         final newPath = await _uploadLocalImage(
           _pendingCoverFilePath!,
           cover: true,
@@ -220,6 +227,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
         _pendingCoverFilePath = null;
       }
       if (_pendingBgFilePath != null) {
+        stage = '上传背景';
         final newPath = await _uploadLocalImage(
           _pendingBgFilePath!,
           cover: false,
@@ -248,22 +256,29 @@ class _GameEditScreenState extends State<GameEditScreen> {
         body["tag_names"] = _tagNames;
         body["tag_source"] = _tagSource;
       }
+      stage = '保存游戏资料';
       final resp = await http.put(
         Uri.parse("$_baseUrl/api/games/${g.id}"),
         headers: {"Content-Type": "application/json", ..._authHeaders},
         body: jsonEncode(body),
       );
       if (resp.statusCode != 200) {
+        logger.record(LogLevel.warning, 'game.save', '$stage 未完成（HTTP ${resp.statusCode}）',
+            module: 'library', fields: fields, origin: origin, visibility: LogVisibility.management);
         if (mounted) Navigator.pop(context);
         if (mounted) setState(() => _saving = false);
         _showError("保存失败 (${resp.statusCode}): ${resp.body}");
         return;
       }
+      logger.record(LogLevel.info, 'game.save', '游戏资料已保存',
+          module: 'library', fields: fields, origin: origin, visibility: LogVisibility.management);
       _nsfwDirty = false;
       _nsfwPolicyDirty = false;
       if (mounted) Navigator.pop(context); // close loading dialog
       if (popOnSave && mounted) Navigator.pop(context, true);
     } catch (e) {
+      logger.record(LogLevel.error, 'game.save', '$stage 失败（${e.runtimeType}）',
+          module: 'library', fields: fields, origin: origin, visibility: LogVisibility.management);
       if (mounted) Navigator.pop(context); // close loading dialog
       _showError("$e");
     }

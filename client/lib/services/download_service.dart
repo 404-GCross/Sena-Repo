@@ -435,13 +435,16 @@ class DownloadService with WidgetsBindingObserver {
     String message,
     DownloadTask task, {
     Map<String, Object?> fields = const {},
+    LogLevel level = LogLevel.info,
+    LogContext? origin,
   }) {
     unawaited(LoggerService().record(
-      LogLevel.info,
+      level,
       event,
       message,
       module: "下载",
       taskId: task.taskId,
+      origin: origin,
       fields: {"game": task.gameName, ...fields},
     ));
   }
@@ -587,6 +590,7 @@ class DownloadService with WidgetsBindingObserver {
   /// Download a patch file to temp, extract to installDir, return (error, outputDir) tuple.
   /// Patch injection can be cancelled/paused via [cancelPatchInjection]/[pausePatchInjection].
   Future<(String?, String?)> downloadPatch({
+    String? taskId,
     required String appId,
     required String downloadUrl,
     required String patchFilename,
@@ -613,6 +617,7 @@ class DownloadService with WidgetsBindingObserver {
     final preparedFile = File("${dir}${Platform.pathSeparator}.patch_$cacheKey$ext");
     // Track injection state for cross-instance cancellation
     final task = DownloadTask(
+      taskId: taskId,
       gameId: appId.hashCode,
       versionId: appId.hashCode,
       fileName: patchFilename,
@@ -885,6 +890,7 @@ class DownloadService with WidgetsBindingObserver {
     task.headersReceived = false;
     unawaited(NotificationService().ensurePermission());
     _tasks.insert(0, task);
+    _logTaskEvent('download.queued', '已加入下载队列', task, fields: {'version_id': versionId, 'source': sourceType});
     _emit();
     _scheduleDownloads();
     return task;
@@ -989,6 +995,7 @@ class DownloadService with WidgetsBindingObserver {
   }
 
   Future<void> _runWithPassword(DownloadTask t, String password) async {
+    final origin = LoggerService().effectiveContext;
     final dir = await _taskDir(t);
     final supportDir = (await getApplicationSupportDirectory()).path;
     final tmp = File(_tempArchivePath(supportDir, t));
@@ -1017,6 +1024,7 @@ class DownloadService with WidgetsBindingObserver {
       } catch (_) {}
       t.status = "done";
       t.outputPath = "${outDir}${Platform.pathSeparator}$gameDir";
+      _logTaskEvent('download.completed', '已使用密码完成解压', t, origin: origin);
       _emit();
       NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
     } catch (e) {
@@ -1031,6 +1039,8 @@ class DownloadService with WidgetsBindingObserver {
         t.status = "failed";
         t.error = errStr;
       }
+      _logTaskEvent('download.failed', t.needsPassword ? '压缩包密码未通过' : '使用密码解压失败（${e.runtimeType}）',
+          t, level: LogLevel.error, origin: origin);
       _emit();
     }
   }
@@ -1314,6 +1324,7 @@ class DownloadService with WidgetsBindingObserver {
   // ── core run loop ──
 
   Future<void> _run(DownloadTask t) async {
+    final origin = LoggerService().effectiveContext;
     final dir = await _taskDir(t);
     // Temp file in app internal storage — external storage may delete it
     final supportDir = (await getApplicationSupportDirectory()).path;
@@ -1440,6 +1451,7 @@ class DownloadService with WidgetsBindingObserver {
           t.status = "done";
           t.outputPath = apkFile.path;
           t.progress = 1.0;
+          _logTaskEvent('download.completed', 'APK 已下载并保存', t, fields: {'bytes': t.receivedBytes}, origin: origin);
           _emit();
           NotificationService().showCompleted(
             id: t.gameId,
@@ -1487,8 +1499,9 @@ class DownloadService with WidgetsBindingObserver {
           final retryable =
               _isArchiveIntegrityError(errStr) && _looksTruncatedDownload(errStr);
           if (retryable && retry < maxExtractRetries) {
+            _logTaskEvent('download.retry', '下载文件可能不完整，将重新下载', t,
+                fields: {'retry': retry + 1}, level: LogLevel.warning, origin: origin);
             try {
-              LoggerService().warn("DELETING temp file: $tmp");
               await tmp.delete();
             } catch (_) {}
             t.receivedBytes = 0;
@@ -1514,10 +1527,12 @@ class DownloadService with WidgetsBindingObserver {
         module: "download",
         taskId: t.taskId,
         fields: {"game": t.gameName, "bytes": t.receivedBytes},
+        origin: origin,
       );
       NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
     } catch (e) {
       if (e is ArchiveRollbackException) {
+        _logTaskEvent('download.rollback_failed', '恢复原文件未完成，已保留备份', t, level: LogLevel.error, origin: origin);
         NotificationService().cancel(t.gameId);
         t.status = "failed";
         t.needsPassword = false;
@@ -1543,6 +1558,7 @@ class DownloadService with WidgetsBindingObserver {
         module: "download",
         taskId: t.taskId,
         fields: {"game": t.gameName, "status": t.status},
+        origin: origin,
         error: e,
         stackTrace: StackTrace.current,
       );
@@ -2505,8 +2521,6 @@ class DownloadService with WidgetsBindingObserver {
     final startedAt = DateTime.now();
     var lastUiEmit = DateTime.fromMillisecondsSinceEpoch(0);
     var lastStateSave = DateTime.now();
-    var lastTraceLog = DateTime.now();
-    var lastTraceBytes = t.receivedBytes;
     final uiEmitIntervalMs = Platform.isAndroid ? 500 : 250;
     final stateSaveIntervalMs = Platform.isAndroid ? 5000 : 2000;
     const notificationIntervalMs = 5000;
@@ -2540,18 +2554,6 @@ class DownloadService with WidgetsBindingObserver {
           receivedBytes: t.receivedBytes,
           totalBytes: t.totalBytes,
         );
-      }
-      final traceElapsed = now.difference(lastTraceLog).inMilliseconds;
-      if (traceElapsed >= 10000) {
-        final windowBytes = t.receivedBytes - lastTraceBytes;
-        final windowSpeed = (windowBytes * 1000 / traceElapsed).round();
-        LoggerService().info(
-          "aria2 download trace: platform=${Platform.operatingSystem} "
-          "split=$split received=${t.receivedBytes} total=${t.totalBytes} "
-          "windowSpeed=$windowSpeed",
-        );
-        lastTraceLog = now;
-        lastTraceBytes = t.receivedBytes;
       }
     }
 
@@ -2854,10 +2856,6 @@ class DownloadService with WidgetsBindingObserver {
       final speedLimitEnabled = await downloadSpeedLimitKbps > 0;
       var lastUiEmit = DateTime.fromMillisecondsSinceEpoch(0);
       var lastStateSave = DateTime.now();
-      var lastTraceLog = DateTime.now();
-      var lastTraceBytes = received;
-      var traceChunks = 0;
-      var traceSmallChunks = 0;
       final uiEmitIntervalMs = Platform.isAndroid ? 500 : 250;
       final stateSaveIntervalMs = Platform.isAndroid ? 5000 : 2000;
       const notificationIntervalMs = 5000;
@@ -2871,7 +2869,6 @@ class DownloadService with WidgetsBindingObserver {
       sink = dest.openWrite(mode: t.receivedBytes > 0 ? FileMode.append : FileMode.write);
       t.streamPrefix = true;
 
-      var gotFirstChunk = false;
       await for (final List<int> chunk in resp.stream.timeout(
         _downloadIdleTimeout,
         onTimeout: (sink) {
@@ -2880,10 +2877,6 @@ class DownloadService with WidgetsBindingObserver {
           );
         },
       )) {
-        if (!gotFirstChunk) {
-          gotFirstChunk = true;
-          LoggerService().info("download first chunk: ${chunk.length} bytes");
-        }
         if (speedLimitEnabled) {
           await _throttleDownload(chunk.length);
         }
@@ -2893,8 +2886,6 @@ class DownloadService with WidgetsBindingObserver {
         }
         received += chunk.length;
         t.receivedBytes = received;
-        traceChunks += 1;
-        if (chunk.length < 32 * 1024) traceSmallChunks += 1;
         // Calculate speed every ~1 second
         final now = DateTime.now();
         final elapsed = now.difference(t._lastSpeedTime).inMilliseconds;
@@ -2925,21 +2916,6 @@ class DownloadService with WidgetsBindingObserver {
             receivedBytes: received,
             totalBytes: t.totalBytes,
           );
-        }
-        final traceElapsed = now.difference(lastTraceLog).inMilliseconds;
-        if (traceElapsed >= 10000) {
-          final windowBytes = received - lastTraceBytes;
-          final windowSpeed = (windowBytes * 1000 / traceElapsed).round();
-          LoggerService().info(
-            "download trace: platform=${Platform.operatingSystem} "
-            "received=$received total=${t.totalBytes} "
-            "windowSpeed=$windowSpeed chunks=$traceChunks "
-            "smallChunks=$traceSmallChunks buffered=${writeBuffer.length}",
-          );
-          lastTraceLog = now;
-          lastTraceBytes = received;
-          traceChunks = 0;
-          traceSmallChunks = 0;
         }
       }
       // Tell UI we're done downloading before slow disk flush
@@ -3083,10 +3059,6 @@ class DownloadService with WidgetsBindingObserver {
     var lastTransientProgress = -1;
     var lastUiEmit = DateTime.fromMillisecondsSinceEpoch(0);
     var lastStateSave = DateTime.now();
-    var lastTraceLog = DateTime.now();
-    var lastTraceBytes = downloaded;
-    var traceChunks = 0;
-    var traceSmallChunks = 0;
     final uiEmitIntervalMs = Platform.isAndroid ? 500 : 250;
     final stateSaveIntervalMs = Platform.isAndroid ? 5000 : 2000;
     const notificationIntervalMs = 5000;
@@ -3103,8 +3075,6 @@ class DownloadService with WidgetsBindingObserver {
         t._lastSpeedTime = now;
       }
       t.progress = t.totalBytes > 0 ? downloaded / t.totalBytes : 0.0;
-      traceChunks += 1;
-      if (bytes < 32 * 1024) traceSmallChunks += 1;
 
       if (now.difference(lastUiEmit).inMilliseconds >= uiEmitIntervalMs) {
         lastUiEmit = now;
@@ -3125,21 +3095,6 @@ class DownloadService with WidgetsBindingObserver {
           receivedBytes: downloaded,
           totalBytes: t.totalBytes,
         );
-      }
-      final traceElapsed = now.difference(lastTraceLog).inMilliseconds;
-      if (traceElapsed >= 10000) {
-        final windowBytes = downloaded - lastTraceBytes;
-        final windowSpeed = (windowBytes * 1000 / traceElapsed).round();
-        LoggerService().info(
-          "parallel download trace: platform=${Platform.operatingSystem} "
-          "received=$downloaded total=${t.totalBytes} "
-          "windowSpeed=$windowSpeed chunks=$traceChunks "
-          "smallChunks=$traceSmallChunks",
-        );
-        lastTraceLog = now;
-        lastTraceBytes = downloaded;
-        traceChunks = 0;
-        traceSmallChunks = 0;
       }
     }
 

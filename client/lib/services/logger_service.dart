@@ -60,7 +60,7 @@ class LoggerService {
     return _deviceSession;
   }
 
-  LogContext get _effectiveContext =>
+  LogContext get effectiveContext =>
       _context ??
       LogContext(
           serverKey: "device", accountScope: "", sessionId: deviceSession);
@@ -95,13 +95,14 @@ class LoggerService {
     String message, {
     String module = "app",
     LogVisibility visibility = LogVisibility.personal,
+    LogContext? origin,
     Map<String, Object?> fields = const {},
     String? taskId,
     String? requestId,
     Object? error,
     StackTrace? stackTrace,
   }) {
-    final context = _effectiveContext;
+    final context = origin ?? effectiveContext;
     final record = LogRecord(
       timestamp: DateTime.now(),
       level: level,
@@ -112,15 +113,10 @@ class LoggerService {
       message: _sanitize(message),
       requestId: requestId,
       taskId: taskId,
+      error: error == null ? null : failureReason(error),
       fields: _sanitizeFields(fields),
     );
     var line = jsonEncode(record.toJson());
-    if (error != null) {
-      line = line.replaceFirst(
-        RegExp(r"\}$"),
-        ',"error":${jsonEncode(_sanitize(error.toString()))}}',
-      );
-    }
     if (stackTrace != null && level == LogLevel.error) {
       line = line.replaceFirst(
         RegExp(r"\}$"),
@@ -132,6 +128,28 @@ class LoggerService {
         );
     _writeQueue = writeTask;
     return writeTask;
+  }
+
+  Future<T> action<T>(String module, String event, String label, Future<T> Function() run, {
+    String Function(T)? describe,
+    bool Function(T)? succeeded,
+    LogVisibility visibility = LogVisibility.personal,
+    Map<String, Object?> fields = const {},
+  }) async {
+    final origin = effectiveContext;
+    final T result;
+    try {
+      result = await run();
+    } catch (error) {
+      record(LogLevel.error, event, '$label 失败',
+          module: module, fields: fields, origin: origin, error: error, visibility: visibility);
+      rethrow;
+    }
+    final ok = succeeded?.call(result) ?? true;
+    final outcome = describe?.call(result) ?? (ok ? '已完成' : '未完成');
+    record(ok ? LogLevel.info : LogLevel.warning, event, '$label：$outcome',
+        module: module, fields: fields, origin: origin, visibility: visibility);
+    return result;
   }
 
   Future<void> _writeLine(
@@ -190,6 +208,16 @@ class LoggerService {
       log("ERROR", message, e, stackTrace);
 
   String redact(String value) => _sanitize(value);
+
+  String failureReason(Object error) {
+    if (error is FileSystemException) return '${error.runtimeType}（系统错误 ${error.osError?.errorCode ?? '-'}）';
+    if (error is ProcessException) return '外部程序执行失败（退出码 ${error.errorCode}）';
+    if (error is FormatException) return '数据格式无效';
+    // Older JSONL records escaped newlines before writing errors and may include tool output.
+    final first = error.toString().split(RegExp(r'[\r\n]|\\[rn]')).first;
+    final safe = redact(first.replaceAll(RegExp(r'https?://\S+', caseSensitive: false), '[链接]'));
+    return safe.length > 320 ? '${safe.substring(0, 320)}…' : safe;
+  }
 
   // ── reading (always scoped) ──────────────────────────────────────────────
 
@@ -313,6 +341,7 @@ class LoggerService {
     try {
       final decoded = jsonDecode(line);
       if (decoded is! Map) return null;
+      if (decoded['error'] != null) decoded['error'] = failureReason(decoded['error']);
       return LogRecord.fromJson(Map<String, dynamic>.from(decoded));
     } catch (_) {
       return null;

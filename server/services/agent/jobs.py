@@ -1271,6 +1271,7 @@ async def _run_job(job_id):
         job.current_item = None
         job.finished_at = datetime.utcnow()
         await session.commit()
+        logger.info("Agent job finished: job=%s status=%s calls=%s tokens=%s", job_id, job.status, job.calls, job.tokens)
         return job.status
 
 

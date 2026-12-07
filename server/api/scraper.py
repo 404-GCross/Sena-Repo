@@ -404,6 +404,8 @@ async def scrape_apply(
     if sfx and source_id:
         values[sfx] = source_id
     await replace_game_images(session, game, config, images, values)
+    logger.info("Scrape selection applied: game=%s source=%s fields=%s images=%s",
+                game_id, source if source in sf else "other", sorted(values), sorted(images))
     return {"message": "已应用"}
 
 
@@ -460,11 +462,14 @@ async def scrape_game_cover(
             if not changed.rowcount:
                 raise TaskStopped()
             await session.commit()
+            logger.info("Manual scrape finished: game=%s job=%s sources=%s matches=%d",
+                        game_id, job_id, result["sources_checked"], len(result["results"]))
             return result
         except TaskStopped:
             await finish_stopped_scrape(session, job_id)
+            logger.info("Manual scrape cancelled: game=%s job=%s", game_id, job_id)
             return {"status": "cancelled", "job_id": job_id, "results": []}
-        except Exception:
+        except Exception as exc:
             await session.rollback()
             failed = await session.execute(
                 update(ScrapeJob)
@@ -478,6 +483,7 @@ async def scrape_game_cover(
                     await session.get(ScrapeJob, job_id, populate_existing=True)
                 ).status == JobStatus.CANCELLED:
                     return {"status": "cancelled", "job_id": job_id, "results": []}
+            logger.warning("Manual scrape failed: game=%s job=%s reason=%s", game_id, job_id, type(exc).__name__)
             raise
 
 
@@ -767,7 +773,9 @@ async def _remote_game_image(session, game, key, url):
             response.raise_for_status()
         except httpx.HTTPError:
             raise HTTPException(400, "图片下载失败") from None
-    return await replace_game_images(session, game, config, {key: response.content})
+    saved = await replace_game_images(session, game, config, {key: response.content})
+    logger.info("Remote image saved: game=%s field=%s", game.id, key)
+    return saved
 
 @router.post("/games/{game_id}/cover", response_model=MessageResponse)
 async def update_game_cover(

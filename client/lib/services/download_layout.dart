@@ -1,6 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'archive_safety.dart';
+import 'logger_service.dart';
 
 enum DownloadLayout {
   server('服务端原目录'),
@@ -15,11 +16,11 @@ enum DownloadLayout {
       ? metadata
       : server;
 
-  Future<void> save() async {
+  Future<void> save() => LoggerService().action('settings', 'download.layout', '保存下载目录规则', () async {
     if (!await (await SharedPreferences.getInstance()).setString(key, name)) {
       throw StateError('无法保存下载目录规则');
     }
-  }
+  }, fields: {'layout': label});
 }
 
 String downloadComponent(String value, {String fallback = '_'}) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -13,7 +14,11 @@ _FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 
 
 class _AccessLogRedactionFilter(logging.Filter):
-    """Strip query strings from uvicorn's access log (signed URLs carry secrets)."""
+    """Omit successful task polls and strip query strings from access logs."""
+
+    _task_status = re.compile(
+        r"/api/(?:agent/jobs(?:/[0-9]+)?|roots/scan-status|steam/scan-patches/status|scrape/jobs(?:/[0-9]+)?)"
+    )
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
@@ -22,8 +27,13 @@ class _AccessLogRedactionFilter(logging.Filter):
         path = args[2]
         if not isinstance(path, str):
             return True
-        if "?" in path:
-            record.args = (*args[:2], path.split("?", 1)[0], *args[3:])
+        path = path.partition("?")[0]
+        if (
+            record.name == "uvicorn.access" and len(args) == 5 and args[1] == "GET"
+            and args[4] == 200 and self._task_status.fullmatch(path)
+        ):
+            return False
+        record.args = (*args[:2], path, *args[3:])
         return True
 
 

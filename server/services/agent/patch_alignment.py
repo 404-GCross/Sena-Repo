@@ -1,6 +1,7 @@
 """Validate client inventories and derive copy-only candidates for one patch."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 import hashlib
 from pathlib import PurePosixPath
 from typing import Annotated
@@ -43,30 +44,24 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def copy_candidate(data: PatchInventories):
+@dataclass(frozen=True)
+class Alignment:
+    message: str
+    count: int = 0
+    rule: dict | None = None
+
+
+def copy_candidate(data: PatchInventories) -> Alignment:
     files = set(data.archive_files)
-    if (
-        not files
-        or not data.game_files
-        or any(
-            PurePosixPath(p).suffix.lower()
-            in {
-                ".exe",
-                ".msi",
-                ".cmd",
-                ".bat",
-                ".ps1",
-                ".lnk",
-                ".sh",
-                ".reg",
-                ".zip",
-                ".7z",
-                ".rar",
-            }
-            for p in files
-        )
-    ):
-        return None
+    if not files:
+        return Alignment("补丁清单中没有文件")
+    if not data.game_files:
+        return Alignment("游戏清单中没有文件可供比对")
+    suffixes = {PurePosixPath(p).suffix.lower() for p in files}
+    if suffixes & {".exe", ".msi", ".cmd", ".bat", ".ps1", ".lnk", ".sh", ".reg"}:
+        return Alignment("补丁包含可执行文件、脚本或快捷方式，无法验证为纯复制安装")
+    if suffixes & {".zip", ".7z", ".rar"}:
+        return Alignment("补丁包含嵌套压缩包，无法直接确定复制规则")
     payload = sorted(
         p
         for p in files
@@ -74,7 +69,7 @@ def copy_candidate(data: PatchInventories):
         not in {".txt", ".md", ".pdf", ".html", ".htm"}
     )
     if not payload:
-        return None
+        return Alignment("补丁中只有说明文档，没有可匹配的安装文件")
     game = set(data.game_files)
     by_name = defaultdict(list)
     for p in game:
@@ -124,7 +119,9 @@ def copy_candidate(data: PatchInventories):
             candidate = (len(anchors), src, dest, sorted(anchors)[:12])
             if key not in best or best[key][0] < len(anchors):
                 best[key] = candidate
-    if len(best) != 1:
-        return None
+    if not best:
+        return Alignment("未找到足够的唯一文件或游戏专属目录来确定复制位置")
+    if len(best) > 1:
+        return Alignment(f"匹配到 {len(best)} 种不同的复制方案", len(best))
     _, src, dest, anchors = next(iter(best.values()))
-    return {"patch_dir": src, "target_dir": dest, "anchors": anchors}
+    return Alignment("找到唯一复制方案", 1, {"patch_dir": src, "target_dir": dest, "anchors": anchors})

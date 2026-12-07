@@ -29,7 +29,7 @@ class AlignmentTests(unittest.TestCase):
             ["release/a.bin", "release/b.bin", "release/new.bin"],
             ["assets/a.bin", "assets/b.bin"],
         )
-        rule = copy_candidate(data)
+        rule = copy_candidate(data).rule
         self.assertEqual((rule["patch_dir"], rule["target_dir"]), ("release", "assets"))
 
     def test_unambiguous_named_resource_directory(self):
@@ -37,7 +37,7 @@ class AlignmentTests(unittest.TestCase):
             trees(
                 ["Sample_Data/new.asset", "README.txt"], ["game.exe"], ["Sample_Data"]
             )
-        )
+        ).rule
         self.assertEqual((rule["patch_dir"], rule["target_dir"]), ("", ""))
 
     def test_refuse_conflicts_generic_paths_and_installers(self):
@@ -47,7 +47,7 @@ class AlignmentTests(unittest.TestCase):
             trees(["a", "b", "setup.exe"], ["a", "b"]),
             trees(["a", "b"], ["A/a", "B/a", "A/b", "B/b"]),
         ]:
-            self.assertIsNone(copy_candidate(data))
+            self.assertIsNone(copy_candidate(data).rule)
         with self.assertRaises(ValidationError):
             trees(["../bad"], ["a"])
 
@@ -61,6 +61,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
             path.write_text(json.dumps({"patches": [row]}))
             key = steam_patch._make_patch_id(row)
             body = trees(["wrapper/a", "wrapper/b"], ["data/a", "data/b"])
+            settings = AgentSettings(enabled=True, model="test")
             model = AsyncMock(
                 return_value=(
                     {"calls": [{"name": "review", "arguments": {"approve": False}}]},
@@ -72,16 +73,35 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(
                     agent,
                     "load_settings",
-                    new=AsyncMock(
-                        return_value=(AgentSettings(enabled=True, model="test"), 1)
-                    ),
+                    new=AsyncMock(return_value=(settings, 1)),
                 ),
                 patch.object(agent.ModelClient, "turn", model),
             ):
-                self.assertEqual(
-                    (await agent.configure_local_patch(key, body, None))["status"],
-                    "pending",
-                )
+                request_id = "a" * 32
+                with self.assertLogs(agent.logger, level="INFO") as records:
+                    conflict = await agent.configure_local_patch(
+                        key, trees(["a", "b", "c", "private-d"], ["A/a", "A/b", "B/c", "B/private-d"]), None, request_id
+                    )
+                self.assertEqual(conflict["status"], "pending")
+                self.assertEqual(conflict["diagnostics"]["candidate_count"], 2)
+                self.assertFalse(conflict["diagnostics"]["model_called"])
+                model.assert_not_awaited()
+                self.assertIn("2 种不同的复制方案；未调用模型", conflict["message"])
+                self.assertIn(conflict["message"], records.output[0])
+                self.assertIn(request_id, records.output[0])
+                self.assertNotIn("private-d", records.output[0])
+                rejected = await agent.configure_local_patch(key, body, None)
+                self.assertEqual(rejected["status"], "pending")
+                self.assertTrue(rejected["diagnostics"]["model_called"])
+                self.assertIn("模型未批准", rejected["message"])
+                review = model.return_value[0]["calls"].pop()
+                invalid = await agent.configure_local_patch(key, body, None)
+                self.assertIn("未返回一个有效的审核结论", invalid["message"])
+                model.return_value[0]["calls"].append(review)
+                settings.max_tokens = 99
+                over_budget = await agent.configure_local_patch(key, body, None)
+                self.assertIn("100 Token 超出上限 99", over_budget["message"])
+                settings.max_tokens = 0
                 self.assertEqual(json.loads(path.read_text())["patches"], [row])
                 model.return_value[0]["calls"][0]["arguments"]["approve"] = True
                 self.assertEqual(
@@ -93,7 +113,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["target_dir"], "data")
                 with self.assertRaises(HTTPException):
                     await agent.configure_local_patch(key, body, None)
-                self.assertEqual(model.await_count, 2)
+                self.assertEqual(model.await_count, 4)
 
     async def test_local_patch_reads_the_server_file_without_a_client_archive(self):
         with tempfile.TemporaryDirectory() as tmp:

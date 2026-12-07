@@ -73,6 +73,11 @@ file; keep a single copy of the rules here. Long-form documentation lives on the
   command arguments.
 - When adding network code in the Flutter client, route ordinary HTTP calls through the logged
   HTTP wrapper when practical.
+- Log user operations at the point where their outcome is known. Include the operation,
+  relevant item or task ID, and the reason for rejection, fallback, or partial completion.
+  Correlate multi-stage operations across client and server without logging inventories or payloads.
+- Log polling state changes, failures, and recovery rather than unchanged responses or progress
+  ticks. When fixing a missing decision log, test the emitted record alongside the actual outcome.
 
 ## Comments
 

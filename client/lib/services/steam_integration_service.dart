@@ -79,20 +79,20 @@ class SteamIntegrationService {
         prefs.getString("steam_common_dir");
   }
 
-  Future<void> setSteamappsDir(String path) async {
+  Future<void> setSteamappsDir(String path) => LoggerService().action('settings', 'steam.library', '设置 Steam 库目录', () async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString("steamapps_dir", path);
-  }
+    if (!await prefs.setString("steamapps_dir", path)) throw StateError('无法保存 Steam 库目录');
+  });
 
   Future<String?> getSteamUserId() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString("steam_user_id");
   }
 
-  Future<void> setSteamUserId(String id) async {
+  Future<void> setSteamUserId(String id) => LoggerService().action('settings', 'steam.user', '选择本地 Steam 用户', () async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString("steam_user_id", id);
-  }
+    if (!await prefs.setString("steam_user_id", id)) throw StateError('无法保存 Steam 用户选择');
+  });
 
   Future<String?> findSteamUserId(String steamRoot) async {
     final loginUserId = await _findRecentSteamUserIdFromLoginUsers(steamRoot);
@@ -541,10 +541,13 @@ class SteamIntegrationService {
     String? iconPath,
     bool manageSteamProcess = false,
   }) async {
+    var phase = '检查 Steam 库目录';
+    return LoggerService().action('steam', 'steam.import', '添加到 Steam', () async {
     final steamapps = await getSteamappsDir();
     if (steamapps == null) {
       return SteamIntegrationResult(false, "未配置 Steam 目录。请先在设置中选 steamapps 文件夹。");
     }
+    phase = '检查游戏文件';
     if (!await File(exePath).exists()) {
       return SteamIntegrationResult(false, "游戏文件不存在:\n$exePath");
     }
@@ -560,12 +563,14 @@ class SteamIntegrationService {
       );
     }
 
+    phase = '查找本地 Steam 用户';
     final steam = await resolveSteam();
     if (steam == null) {
       return SteamIntegrationResult(false,
         "找不到 Steam 用户 ID。请在 $steamapps\\..\\userdata\\ 下找到你的纯数字用户文件夹名。");
     }
 
+    phase = '查找 Python 运行环境';
     final py = await _resolvePython();
     if (py == null) {
       return SteamIntegrationResult(false,
@@ -577,6 +582,7 @@ class SteamIntegrationService {
     final start = startDir ?? File(exePath).parent.path;
     final icon = iconPath ?? exePath;
 
+    phase = '检查或关闭 Steam 进程';
     final runningProcesses = await _runningSteamProcesses();
     final restartSteamAfterImport = runningProcesses.isNotEmpty;
     if (restartSteamAfterImport && !manageSteamProcess) {
@@ -607,6 +613,7 @@ class SteamIntegrationService {
     }
 
     try {
+      phase = '写入 Steam 快捷方式';
       final scriptPath = _resolveScriptPath();
       final result = await Process.run(py, [
         scriptPath,
@@ -661,6 +668,7 @@ class SteamIntegrationService {
         }
       }
 
+      phase = (coverUrl.isNotEmpty && !coverOk || heroUrl.isNotEmpty && !heroOk) ? '快捷方式已写入，部分图片未导入' : '快捷方式已写入';
       String fullMsg = msg;
       if (!coverOk && coverUrl.isNotEmpty) fullMsg += "（封面导入失败）";
       if (!heroOk && heroUrl.isNotEmpty) fullMsg += "（背景导入失败）";
@@ -685,6 +693,12 @@ class SteamIntegrationService {
         steamRoot: steam.root,
       );
     }
+    }, succeeded: (r) => r.success, describe: (r) {
+      if (r.needsSteamShutdown) return '等待确认关闭 Steam';
+      if (!r.success) return '未完成：$phase';
+      if (r.launchKind == 'native') return '已是 Steam 原生游戏，跳过写入';
+      return r.steamWasRunning && !r.steamRestarted ? '$phase；需手动重启 Steam' : phase;
+    });
   }
 
   Future<SteamIntegrationResult> _withSteamRestart(

@@ -2,6 +2,7 @@
 /// Windows: .lnk via PowerShell COM; Linux: .desktop file.
 
 import "dart:io";
+import 'logger_service.dart';
 
 import "logged_http.dart" as http;
 import "package:path_provider/path_provider.dart";
@@ -114,12 +115,11 @@ class ShortcutService {
     required String exePath,
     required String? coverPath,
     String? workingDir,
-  }) async {
-    if (Platform.isWindows) {
-      return await _createWindowsShortcut(gameName, exePath, coverPath, workingDir);
-    }
-    return false;
-  }
+  }) => LoggerService().action('desktop', 'shortcut.create', '创建桌面快捷方式', () async {
+    if (!Platform.isWindows) return false;
+    return _createWindowsShortcut(gameName, exePath, coverPath, workingDir);
+  }, succeeded: (created) => created, describe: (created) => created ? '已创建' :
+      (Platform.isWindows ? '未找到桌面目录或未生成快捷方式文件' : '当前平台不支持'));
 
   /// Escape a string for safe use inside a PowerShell double-quoted string.
   /// Backtick is the PowerShell escape char; backslash is literal and left as-is.

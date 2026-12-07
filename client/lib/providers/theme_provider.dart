@@ -6,6 +6,7 @@ import "package:flutter/material.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 import "../services/background_image_store.dart";
+import '../services/logger_service.dart';
 
 class BackgroundSettings {
   final String? path;
@@ -88,25 +89,25 @@ class ThemeProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> setAccentColor(Color color) async {
+  Future<void> setAccentColor(Color color) => LoggerService().action('settings', 'theme.accent', '更改主题色', () async {
     _accentColor = color;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString("theme_accent", color.value.toString());
+    if (!await prefs.setString("theme_accent", color.value.toString())) throw StateError('无法保存主题色');
     notifyListeners();
-  }
+  });
 
   Future<void> setBackgroundImage({
     required bool mobile,
     String? path,
     bool clear = false,
-  }) async {
+  }) => LoggerService().action('settings', 'theme.background', '更改背景图片', () async {
     final current = backgroundFor(mobile);
     if (current.path != path) {
       await BackgroundImageStore.delete(current.path);
     }
     final updated = current.copyWith(path: path, clearPath: clear);
     await _save(mobile, updated);
-  }
+  }, fields: {'profile': mobile ? 'mobile' : 'desktop'});
 
   Future<void> setBackgroundOpacity(bool mobile, double value) async {
     await _save(
@@ -140,11 +141,11 @@ class ThemeProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> clearBackground(bool mobile) async {
+  Future<void> clearBackground(bool mobile) => LoggerService().action('settings', 'theme.reset', '恢复默认背景', () async {
     final current = backgroundFor(mobile);
     await BackgroundImageStore.delete(current.path);
     await _save(mobile, const BackgroundSettings());
-  }
+  }, fields: {'profile': mobile ? 'mobile' : 'desktop'});
 
   Future<void> _save(bool mobile, BackgroundSettings settings) {
     if (mobile) {

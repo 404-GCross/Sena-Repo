@@ -49,6 +49,7 @@ class LogRecord {
   final String message;
   final String? requestId;
   final String? taskId;
+  final String? error;
   final Map<String, Object?> fields;
 
   const LogRecord({
@@ -61,6 +62,7 @@ class LogRecord {
     required this.message,
     this.requestId,
     this.taskId,
+    this.error,
     this.fields = const {},
   });
 
@@ -89,6 +91,7 @@ class LogRecord {
         "message": message,
         if (requestId != null) "request_id": requestId,
         if (taskId != null) "task_id": taskId,
+        if (error != null) 'error': error,
         if (fields.isNotEmpty) "fields": fields,
         "context": context.toJson(),
       };
@@ -100,7 +103,9 @@ class LogRecord {
     if (requestId != null && requestId!.isNotEmpty) {
       buffer.write(" request_id=$requestId");
     }
+    if (taskId != null && taskId!.isNotEmpty) buffer.write(' task_id=$taskId');
     if (fields.isNotEmpty) buffer.write(" $fields");
+    if (error != null && error!.isNotEmpty) buffer.write(' | $error');
     return buffer.toString();
   }
 
@@ -129,6 +134,7 @@ class LogRecord {
       message: json["message"]?.toString() ?? "",
       requestId: json["request_id"]?.toString(),
       taskId: json["task_id"]?.toString(),
+      error: json['error'] as String?,
       fields: Map<String, Object?>.from(json["fields"] as Map? ?? const {}),
     );
   }

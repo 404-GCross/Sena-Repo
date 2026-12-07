@@ -36,7 +36,7 @@ class ScrapeService {
     String query, {
     String? proxy,
     ApiClient? api,
-  }) async {
+  }) => LoggerService().action('scrape', 'scrape.search', '查询游戏资料', () async {
     switch (source) {
       case "vndb_kana":
         return _searchVndb(query, proxy);
@@ -51,9 +51,9 @@ class ScrapeService {
         }
         return _searchNextmoe(query, client);
       default:
-        return [];
+        return <Map<String, dynamic>>[];
     }
-  }
+  }, fields: {'source': source}, describe: (rows) => '返回 ${rows.length} 个候选');
 
   // ── VNDB Kana ──
 

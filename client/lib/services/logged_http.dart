@@ -6,6 +6,7 @@ import "package:http/http.dart" as base;
 
 import "../models/log_models.dart";
 import "logger_service.dart";
+import 'task_poll_log.dart';
 
 export "package:http/http.dart"
     show
@@ -19,8 +20,14 @@ export "package:http/http.dart"
         Response,
         StreamedResponse;
 
-Future<base.Response> get(Uri url, {Map<String, String>? headers}) =>
-    _send("GET", url, () => base.get(url, headers: headers));
+final taskPollLog = TaskPollLog(LoggerService());
+
+Future<base.Response> get(Uri url, {Map<String, String>? headers}) {
+  if (TaskPollLog.matches(url)) {
+    return taskPollLog.observe(url, () => base.get(url, headers: headers).timeout(const Duration(seconds: 20)));
+  }
+  return _send("GET", url, () => base.get(url, headers: headers));
+}
 
 Future<base.Response> head(Uri url, {Map<String, String>? headers}) =>
     _send("HEAD", url, () => base.head(url, headers: headers));

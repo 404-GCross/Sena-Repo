@@ -2,7 +2,6 @@
 
 import "dart:io";
 
-import "../models/log_models.dart";
 import "logger_service.dart";
 
 class ManagerInstallService {
@@ -21,30 +20,32 @@ class ManagerInstallService {
       throw ArgumentError("不支持的管理器安装链接");
     }
 
-    await LoggerService().record(
-      LogLevel.info,
-      "manager.install_requested",
-      "已请求打开管理器安装链接",
-      module: "下载",
-      fields: {"target": scheme, "host": host},
+    await LoggerService().action(
+      '下载',
+      'manager.install_requested',
+      '请求外部管理器安装',
+      () async {
+        if (Platform.isWindows) {
+          await Process.start("rundll32", [
+            "url.dll,FileProtocolHandler",
+            url,
+          ], mode: ProcessStartMode.detached);
+          return;
+        }
+        if (Platform.isMacOS) {
+          await Process.start("open", [url], mode: ProcessStartMode.detached);
+          return;
+        }
+        if (Platform.isLinux) {
+          await Process.start("xdg-open", [
+            url,
+          ], mode: ProcessStartMode.detached);
+          return;
+        }
+        throw UnsupportedError("当前平台暂不支持推送到外部管理器");
+      },
+      fields: {'target': scheme},
+      describe: (_) => '已交给系统打开链接',
     );
-
-    if (Platform.isWindows) {
-      await Process.start(
-        "rundll32",
-        ["url.dll,FileProtocolHandler", url],
-        mode: ProcessStartMode.detached,
-      );
-      return;
-    }
-    if (Platform.isMacOS) {
-      await Process.start("open", [url], mode: ProcessStartMode.detached);
-      return;
-    }
-    if (Platform.isLinux) {
-      await Process.start("xdg-open", [url], mode: ProcessStartMode.detached);
-      return;
-    }
-    throw UnsupportedError("当前平台暂不支持推送到外部管理器");
   }
 }

@@ -571,7 +571,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
     if (_configuring.containsKey(m.appId) || _injectState.containsKey(m.appId)) return;
     setState(() => _configuring[m.appId] = const PatchProgress(PatchStage.readingGame));
     try {
-      final result = await SteamService.configureLocalPatch(agent, m, await _checkedGamePath(m), (progress) {
+      final result = await SteamService.configureLocalPatch(agent, m, _checkedGamePath(m), (progress) {
         if (mounted) setState(() => _configuring[m.appId] = progress);
       });
       if (!mounted) return;
