@@ -16,6 +16,10 @@ REVIEW_STATUSES = {
 PAGE_SIZE = 30
 
 
+def public_result_data(row):
+    return {k: v for k, v in (row.data or {}).items() if k not in {'scan_state', 'bad_requests'}}
+
+
 def _is_item(job, row):
     if row.kind:
         return row.kind in {"game", "patch"}
@@ -88,6 +92,8 @@ def _brief(records, state):
     if main is None:
         return "尚无最终结果"
     data = main.data or {}
+    if data.get('retry_at') or data.get('model_retry_at'):
+        return main.summary
     parts = []
     cover = data.get("cover_decision") or {}
     if cover.get("saved") is not None:
@@ -169,7 +175,7 @@ async def item_page(session, job, bucket, offset):
             if state == "scanning" and index.current.get("stage"):
                 brief = index.current["stage"]
         items.append({"key": key, "name": name, "state": state, "brief": brief, "records": [
-            {"id": r.id, "key": r.key, "status": r.status, "summary": r.summary, "data": r.data} for r in rows
+            {"id": r.id, "key": r.key, "status": r.status, "summary": r.summary, "data": public_result_data(r)} for r in rows
         ]})
     prep_failed = sum(r.status in REVIEW_STATUSES and not r.fallback_ok for r in index.preparation)
     return {

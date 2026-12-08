@@ -146,6 +146,7 @@ class CoverChecker:
         self.config = config
         self.runtime = runtime
         self.assets = OrderedDict()
+        self.unavailable = False
         self.client = None
 
     async def close(self):
@@ -175,6 +176,7 @@ class CoverChecker:
             httpx.HTTPError,
             asyncio.TimeoutError,
         ):
+            self.unavailable = True
             asset = None
         if len(self.assets) >= 12:
             self.assets.popitem(last=False)

@@ -6,7 +6,8 @@ import json
 import logging
 import posixpath
 import threading
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -16,12 +17,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import selectinload
 
 import database
-from config import load_config
+from config import load_config, reload_persisted_scraper_config
 from models.agent import AgentJob, AgentResult
 from models.file_source import FileSource
 from models.game import Game, GameVersion, PlatformCategory
 from models.root_directory import RootDirectory
 from services.agent.inventory import inventory, inspect_file, relative_path
+from services.agent.game_scan import GameScanState, ModelAttempts, ModelCooldown, RECHECK_SECONDS
 from services.agent.metadata import Catalog, select_metadata, _anchor_matches
 from services.library_identity import ID_FIELDS, matches_source_titles, reconcile_library
 from services.agent.covers import COVER_POLICY_VERSION
@@ -155,6 +157,33 @@ def fingerprint(data, settings):
 async def record(runtime, key, digest, status, summary, data=None):
     await runtime.session.refresh(runtime.job)
     data = dict(data or {})
+    scan = getattr(runtime, 'game_scan', None)
+    if scan is not None and str(key) == str(scan.game.id) and not status.startswith('nsfw_'):
+        if status in ('applied', 'cached') and not scan.platform_error and not any(
+            scan.data.get(kind, {}).get('pending') for kind in ('cover', 'background')
+        ):
+            scan.data['applied_digest'] = legacy_game_digest(scan.game, scan.versions, runtime.settings)
+        data['scan_state'] = scan.data
+        data['game_id'] = scan.game.id
+        uncertain = len(scan.data.get('platforms', {}))
+        if uncertain:
+            data['unconfirmed_platforms'] = uncertain
+            summary += f'；{uncertain} 个版本缺少平台证据，保留暂定分类'
+        digest = scan.key
+        if scan.platform_error:
+            summary += f'；版本平台待重试：{scan.platform_error}'
+            data['fallback_completed'] = False
+            if status in ('applied', 'cached'):
+                status = 'partial'
+        deferred = runtime.model_attempts.deferred
+        if deferred and status in ('model_fallback', 'partial'):
+            data.update(model_retry_at=dict(deferred), fallback_completed=False)
+            if 'retry_at' not in data:
+                summary += '；相同输入的 HTTP 400 已进入 24 小时冷却，可手动重试'
+        image_waits = {kind: scan.data[kind]['retry_at'] for kind in ('cover', 'background')
+                       if scan.data.get(kind, {}).get('retry_at', 0) > time.time()}
+        if image_waits:
+            data['image_retry_at'] = image_waits
     current = runtime.job.current_item or {}
     if current.get("kind") == "directory":
         data.update(item_kind="directory", root_id=current["key"])
@@ -183,9 +212,15 @@ async def start_item(runtime, kind, key, name):
     await runtime.session.commit()
 
 
-async def cached(runtime, digest):
+async def cached(runtime, digest, game=None):
     if runtime.job.request.get("retry"):
         return None
+    if game is not None:
+        state = await runtime.session.scalar(select(AgentResult.data).where(
+            AgentResult.fingerprint == GameScanState.result_key(game)
+        ).order_by(AgentResult.id.desc()).limit(1))
+        if state and state.get('scan_state', {}).get('applied_digest') == digest:
+            return True
     return (
         await runtime.session.execute(
             select(AgentResult)
@@ -306,6 +341,11 @@ async def discover_root(runtime, root, preflight=None):
                         root, source, batch, runtime.settings, args
                     ),
                 )
+                previous = await session.scalar(select(AgentResult.data).where(
+                    AgentResult.fingerprint == digest, AgentResult.data['item_kind'].as_string() == 'directory'
+                ).order_by(AgentResult.id.desc()).limit(1))
+                failures = dict((previous or {}).get('bad_requests', {}))
+                runtime.model_attempts = ModelAttempts(runtime, failures, digest)
                 try:
                     data = await runtime.reason(
                         "discovery",
@@ -443,7 +483,10 @@ async def discover_root(runtime, root, preflight=None):
                         digest,
                         outcome,
                         summary,
+                        {"bad_requests": failures},
                     )
+                finally:
+                    runtime.model_attempts = None
         await runtime.check()
         exclusions = (
             scanner_ignore_paths(root.source_type or "local", root.source_id, ignored)
@@ -529,24 +572,12 @@ async def check_game_nsfw(runtime, game, client, config):
         )
 
 
-async def scrape_game(runtime, game, client):
-    session, config = runtime.session, load_config()
-    if game.metadata_locked:
-        return
-    versions = (
-        (
-            await session.execute(
-                select(GameVersion).where(GameVersion.game_id == game.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    state = lambda: [
-        *([runtime.settings.background_preference] if not game.bg_path or runtime.settings.update_mode == "overwrite" else []),
+def legacy_game_digest(game, versions, settings):
+    state = [
+        *([settings.background_preference] if not game.bg_path or settings.update_mode == "overwrite" else []),
         COVER_POLICY_VERSION
-        if runtime.settings.portrait
-        and (not game.cover_path or runtime.settings.update_mode == "overwrite")
+        if settings.portrait
+        and (not game.cover_path or settings.update_mode == "overwrite")
         else "single-portrait-v1",
         game.id,
         game.name,
@@ -563,18 +594,56 @@ async def scrape_game(runtime, game, client):
             for v in versions
         ],
     ]
-    snapshot = state()
-    digest = fingerprint(snapshot, runtime.settings)
-    if (
+    return fingerprint(state, settings)
+
+
+async def scrape_game(runtime, game, client):
+    session, config = runtime.session, load_config()
+    if game.metadata_locked:
+        return
+    versions = (await session.scalars(select(GameVersion).where(GameVersion.game_id == game.id)
+                                      .order_by(GameVersion.id))).all()
+    digest = legacy_game_digest(game, versions, runtime.settings)
+    scan = None
+    if runtime.job.kind == 'game':
+        reload_persisted_scraper_config(config)
+        scan = GameScanState(runtime, game, config, versions)
+        await scan.load(digest)
+        runtime.game_scan = scan
+        runtime.model_attempts = ModelAttempts(runtime, scan.data.setdefault('bad_requests', {}), scan.key)
+        if not hasattr(runtime, 'scan_counts'):
+            runtime.scan_counts = Counter()
+    try:
+        await _scrape_game_stages(runtime, game, versions, client, config, digest, scan)
+    finally:
+        if scan is not None:
+            runtime.game_scan = None
+            runtime.model_attempts = None
+
+
+async def _scrape_game_stages(runtime, game, versions, client, config, digest, scan):
+    session = runtime.session
+    if scan is None and (
         not (runtime.settings.portrait and not game.cover_path)
         and not any(v.platform_is_fallback for v in versions)
-        and await cached(runtime, digest)
+        and await cached(runtime, digest, game)
     ):
         await check_game_nsfw(runtime, game, client, config)
         await record(runtime, game.id, digest, "cached", "复用未变化条目的已应用结果")
         return
-    catalog = Catalog(config, runtime.job.actor_id, runtime)
     platforms = set((await session.execute(select(PlatformCategory.name))).scalars())
+    if scan:
+        await session.refresh(game)
+        if game.metadata_locked or game.is_deleted:
+            await record(runtime, game.id, digest, 'skipped', '已锁定或已移除，保留原资料')
+            return
+        retry_text = scan.data.get('metadata_retry_at')
+        if scan.data.get('metadata') == scan.metadata_key() and not (retry_text and (scan.forced or time.time() >= retry_text)):
+            runtime.scan_counts['metadata_reused'] += 1
+            await scan.platforms(platforms)
+            await _reuse_game(runtime, game, client, config, scan)
+            return
+    catalog = Catalog(config, runtime.job.actor_id, runtime)
     try:
         try:
             result, evidence = await select_metadata(
@@ -593,7 +662,7 @@ async def scrape_game(runtime, game, client):
                         }
                         for v in versions
                     ][:100],
-                    "allowed_platforms": sorted(platforms),
+                    "allowed_platforms": [] if scan else sorted(platforms),
                     "saved_ids": {
                         k: getattr(game, k)
                         for k in (
@@ -645,7 +714,7 @@ async def scrape_game(runtime, game, client):
             )
             if not game.name_locked:
                 game.name = result.title or game.name
-            for version in versions:
+            for version in ([] if scan else versions):
                 await session.refresh(version)
                 platform = catalog.selection.platforms.get(str(version.id))
                 if platform in platforms and version.platform_is_fallback:
@@ -675,7 +744,8 @@ async def scrape_game(runtime, game, client):
                     background_policy=background_policy,
                 )
             await check_game_nsfw(runtime, game, client, config)
-            digest = fingerprint(state(), runtime.settings)
+            if not scan:
+                digest = legacy_game_digest(game, versions, runtime.settings)
             decision = catalog.cover_decision
             audit = {}
             if decision is not None:
@@ -684,21 +754,7 @@ async def scrape_game(runtime, game, client):
                     catalog.cover_review = "已选定封面但未写入，保留现有封面待复核"
                 saved = decision.selected if cover_saved else None
                 reason = catalog.cover_review or decision.selection_reason
-                audit["cover_decision"] = {
-                    "policy": COVER_POLICY_VERSION,
-                    "source_id": result.source_id,
-                    "selected_source": decision.source if decision.asset else None,
-                    "selected_source_id": decision.source_id if decision.asset else None,
-                    "orientation": ("landscape" if decision.asset.preview.width > decision.asset.preview.height else "portrait") if cover_saved and decision.asset else None,
-                    "language": next((check.get("language") for check in decision.checks if check.get("cover") == saved), None),
-                    "recommended": recommended,
-                    "selected": decision.selected,
-                    "saved": saved,
-                    "saved_sha256": decision.asset.preview.digest
-                    if saved is not None
-                    else None,
-                    "reason": reason,
-                }
+                audit["cover_decision"] = _cover_audit(result, decision, recommended, cover_saved, reason)
                 outcome = f"实际写入 {decision.source} #{saved}" if saved is not None else "未写入"
                 suggestion = f"#{recommended}" if recommended is not None else "无"
                 evidence = f"封面：{result.source_name} 推荐 {suggestion}，{outcome}。{reason}。作品匹配依据：{evidence}"
@@ -707,6 +763,15 @@ async def scrape_game(runtime, game, client):
             background_failed = bool(background_policy.attempted) and not background_policy.saved
             if background_failed:
                 evidence += '；背景候选均未写入，保留原背景，可重试'
+            if scan:
+                await scan.platforms(platforms)
+                scan.data.update(metadata=scan.metadata_key(), source=result.source_name)
+                scan.data['metadata_retry_at'] = 0 if game.description and game.developer else time.time() + RECHECK_SECONDS
+                cover_pending = catalog.cover_review or ('' if scan.image_reference('cover') else '缺少封面，稍后补查')
+                scan.completed_image('cover', cover_pending, retry_soon=scan.image_error or catalog.cover_checker.unavailable
+                                     or catalog.source_unavailable or bool(decision and decision.asset and not cover_saved))
+                bg_pending = '背景未写入，稍后补查' if background_failed or not scan.image_reference('background') else ''
+                scan.completed_image('background', bg_pending, retry_soon=background_failed)
             await record(
                 runtime,
                 game.id,
@@ -724,6 +789,11 @@ async def scrape_game(runtime, game, client):
             )
         except (ModelError, ValueError) as exc:
             outcome, summary = fallback_details(exc)
+            if isinstance(exc, ModelCooldown):
+                await scan.platforms(platforms)
+                await check_game_nsfw(runtime, game, client, config)
+                await record(runtime, game.id, digest, 'model_fallback', str(exc), {'retry_at': exc.until})
+                return
             if runtime.settings.portrait:
                 summary += "；封面需通过作品和构图校验，已保留现有封面"
             await runtime.check()
@@ -741,6 +811,8 @@ async def scrape_game(runtime, game, client):
                 ),
             )
             await check_game_nsfw(runtime, game, client, config)
+            if scan:
+                await scan.platforms(platforms)
             await record(
                 runtime,
                 game.id,
@@ -751,6 +823,76 @@ async def scrape_game(runtime, game, client):
             )
     finally:
         await catalog.close()
+
+
+def _cover_audit(work, decision, recommended, written, reason):
+    saved = decision.selected if written else None
+    preview = decision.asset.preview if written and decision.asset else None
+    return {
+        'policy': COVER_POLICY_VERSION, 'source_id': work.source_id,
+        'selected_source': decision.source if decision.asset else None,
+        'selected_source_id': decision.source_id if decision.asset else None,
+        'orientation': ('landscape' if preview.width > preview.height else 'portrait') if preview else None,
+        'language': next((r.get('language') for r in decision.checks if r.get('cover') == saved), None),
+        'recommended': recommended, 'selected': decision.selected, 'saved': saved,
+        'saved_sha256': preview.digest if preview else None, 'reason': reason,
+    }
+
+
+async def _reuse_game(runtime, game, client, config, scan):
+    info = {'source': scan.data.get('source')}
+    due = [kind for kind in ('cover', 'background') if scan.image_due(kind)]
+    if due:
+        runtime.scan_counts['artwork_rechecks'] += 1
+        catalog = Catalog(config, runtime.job.actor_id, runtime)
+        before = game.updated_at
+        ids = {field: getattr(game, field) for field in ID_FIELDS}
+        try:
+            work = await catalog.bound_artwork(info['source'], ids)
+            if work is None:
+                for kind in due:
+                    scan.completed_image(kind, '已绑定的来源未返回可核实的作品图片')
+            else:
+                decision = None
+                if 'cover' in due and runtime.settings.portrait:
+                    decision = await catalog.choose_cover(work, {'game': game.name, 'saved_ids': ids})
+                    work.cover_url = decision.asset.url if decision.asset else ''
+                    info['cover_checks'] = catalog.cover_checks
+                await runtime.check()
+                await runtime.session.refresh(game)
+                if game.updated_at != before or game.metadata_locked or game.is_deleted:
+                    await record(runtime, game.id, scan.key, 'review', '补查期间条目已变化，保留最新资料')
+                    return
+                if 'cover' in due:
+                    saved = await _apply_result(work, work.source_name, game, client, config.covers_path,
+                        runtime.session, config, 'images', allow_background=False,
+                        allow_cover=bool(work.cover_url), cover_data=decision.asset.data if decision and decision.asset else None)
+                    pending = '' if saved else (decision.reason if decision else '') or '未能写入已核实的封面'
+                    scan.completed_image('cover', pending, retry_soon=bool(work.cover_url) or scan.image_error
+                                         or catalog.cover_checker.unavailable or catalog.source_unavailable)
+                    if decision:
+                        info['cover_decision'] = _cover_audit(work, decision, catalog.selection.cover, saved, pending or decision.selection_reason)
+                if 'background' in due:
+                    policy = AgentBackgroundPolicy(runtime.settings.background_preference,
+                        runtime.settings.update_mode == 'overwrite' or not scan.image_reference('background'), work)
+                    await policy.apply([work], game, client, runtime.session, config)
+                    if not policy.saved:
+                        async for alternate in catalog.bound_cover_sources(work, ids, require_model=False):
+                            await policy.apply([alternate], game, client, runtime.session, config)
+                            if policy.saved:
+                                break
+                    scan.completed_image('background', '' if policy.saved else '未找到可写入的匹配背景',
+                                         retry_soon=bool(policy.attempted) or catalog.source_unavailable)
+                await runtime.session.commit()
+        except (httpx.HTTPError, OSError, ValueError, asyncio.TimeoutError, ModelError) as exc:
+            for kind in due:
+                scan.completed_image(kind, f'图片补查未完成（{type(exc).__name__}）', retry_soon=True)
+        finally:
+            await catalog.close()
+    pending = '；'.join(dict.fromkeys(scan.data[k]['pending'] for k in ('cover', 'background') if scan.data[k]['pending']))
+    await check_game_nsfw(runtime, game, client, config)
+    await record(runtime, game.id, scan.key, 'partial' if pending else 'cached',
+                 '复用已核验资料；' + (pending or '版本与图片检查完成'), info)
 
 
 async def patch_scan(runtime):
@@ -1068,6 +1210,8 @@ async def run_job(job_id):
 
 
 async def _run_job(job_id):
+    started_at = time.monotonic()
+    counts = Counter()
     async with database._session_factory() as session:
         job = await session.get(AgentJob, job_id)
         if job is None or job.status not in {'pending', 'running'}:
@@ -1081,6 +1225,7 @@ async def _run_job(job_id):
                     raise ValueError("扫描或恢复正在运行，请稍后重试")
                 settings, revision = await load_settings(session)
                 runtime = Runtime(session, job, settings, revision)
+                counts = runtime.scan_counts
                 await runtime.check()
                 started = await session.execute(
                     update(AgentJob)
@@ -1259,10 +1404,12 @@ async def _run_job(job_id):
                     raise AgentStopped()
         except (AgentStopped, TaskStopped):
             await session.rollback()
+            await session.refresh(job)
             job.status = "cancelled"
             job.message = "任务已停止，已应用结果保留"
         except Exception as exc:
             await session.rollback()
+            await session.refresh(job)
             job.status = "failed"
             job.message = str(exc) if isinstance(exc, SourceUnavailable) else f"任务失败（{type(exc).__name__}），已完成结果保留，可重试"
             logger.warning(
@@ -1270,8 +1417,18 @@ async def _run_job(job_id):
             )
         job.current_item = None
         job.finished_at = datetime.utcnow()
+        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+        if job.kind == 'game':
+            job.message += (f"；耗时 {elapsed_ms // 1000} 秒，模型请求 {job.calls} 次，资料复用 {counts['metadata_reused']} 款，"
+                            f"平台重判 {counts['platform_rechecks']} 个版本，图片补查 {counts['artwork_rechecks']} 款，"
+                            f"HTTP 400 冷却跳过 {counts['cooldowns']} 次")
         await session.commit()
         logger.info("Agent job finished: job=%s status=%s calls=%s tokens=%s", job_id, job.status, job.calls, job.tokens)
+        if job.kind == 'game':
+            logger.info('Game scan summary: job=%s duration_ms=%d calls=%d metadata_reused=%d '
+                        'platform_rechecks=%d artwork_rechecks=%d http400_deferred=%d',
+                        job_id, elapsed_ms, job.calls, counts['metadata_reused'],
+                        counts['platform_rechecks'], counts['artwork_rechecks'], counts['cooldowns'])
         return job.status
 
 

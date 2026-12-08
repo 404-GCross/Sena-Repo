@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+from collections import Counter
 from pathlib import Path
 
 from models.user import User
-from services.agent.providers import ModelClient, ModelError, tool_spec
+from services.agent.providers import ModelClient, ModelError, ModelHTTPError, tool_spec
 from services.agent.settings import load_settings
 from services.task_stop import checkpoint, stoppable_request
+
+logger = logging.getLogger(__name__)
 
 
 class AgentStopped(Exception):
@@ -31,6 +35,9 @@ class Runtime:
             revision,
         )
         self.client = ModelClient(settings)
+        self.game_scan = None
+        self.model_attempts = None
+        self.scan_counts = Counter()
 
     async def check(self, *, model=False):
         checkpoint()
@@ -84,6 +91,19 @@ class Runtime:
         tools: dict | None = None,
         images=None,
     ):
+        attempts = self.model_attempts
+        key = attempts.before(skill, context, images) if attempts else None
+        try:
+            answer = await self._reason(skill, context, schema, tools, images)
+        except ModelError as exc:
+            if attempts:
+                attempts.finish(key, skill, exc)
+            raise
+        if attempts:
+            attempts.finish(key, skill)
+        return answer
+
+    async def _reason(self, skill, context, schema, tools, images):
         prompt = (Path(__file__).parent / "skills" / f"{skill}.md").read_text()
         messages = [
             {
@@ -101,12 +121,13 @@ class Runtime:
         specs = [entry[0] for entry in tools.values()] + [
             tool_spec("submit", "Submit verified result or unresolved items", schema)
         ]
-        for _ in range(self.settings.rounds):
+        for round_index in range(self.settings.rounds):
             await self.check(model=True)
             self.job.calls += 1
             stage = {
                 "discovery": "游戏识别",
-                "metadata": "资料与分类",
+                "metadata": "作品资料" if self.game_scan else "资料与分类",
+                "platform": "版本平台判定",
                 "patch": "补丁配置",
                 "image_nsfw": "封面与背景 NSFW 检测",
                 "cover_quality": "单张正封面校验",
@@ -115,7 +136,14 @@ class Runtime:
                 self.job.current_item = {**self.job.current_item, "stage": stage}
             self.job.message = f"正在调用模型：{stage}（第 {self.job.calls} 次请求）"
             await self.session.commit()
-            result, tokens = await stoppable_request(self.client.turn(messages, specs))
+            try:
+                result, tokens = await stoppable_request(self.client.turn(messages, specs))
+            except ModelHTTPError as exc:
+                logger.warning('Agent model request failed: job=%s stage=%s round=%d protocol=%s '
+                               'has_images=%s tool_replies=%d error=%s', self.job.id, skill, round_index + 1,
+                               self.settings.protocol, any(m.get('images') for m in messages),
+                               sum(m['role'] == 'tool' for m in messages), exc)
+                raise
             self.job.tokens += max(
                 tokens,
                 (len(messages[-1].get("content", "")) + len(result.get("content", "")))
@@ -124,7 +152,7 @@ class Runtime:
             await self.session.commit()
             await self.check()
             messages.append(result)
-            calls = result.get("calls", [])[:8]
+            calls = result.get("calls", [])
             if not calls:
                 messages.append(
                     {
@@ -133,11 +161,14 @@ class Runtime:
                     }
                 )
                 continue
-            for call in calls:
+            inspected_images = []
+            for index, call in enumerate(calls):
                 if call["name"] == "submit":
                     return call["arguments"]
                 await self.check()
-                if call["name"] not in tools:
+                if index >= 8:
+                    output = {"error": "Too many tool calls in one turn"}
+                elif call["name"] not in tools:
                     output = {"error": "Unknown tool"}
                 else:
                     try:
@@ -166,13 +197,11 @@ class Runtime:
                     }
                 )
                 if images:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": "Inspected candidate images, in the order reported by the tool.",
-                            "images": images,
-                        }
-                    )
+                    inspected_images.extend(images)
+            # Chat providers require every tool reply before another user message.
+            if inspected_images:
+                messages.append({"role": "user", "content": "Inspected candidate images, in tool call order.",
+                                 "images": inspected_images})
         raise ModelError("智能分析达到调用轮数上限")
 
 

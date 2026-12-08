@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from urllib.parse import quote
 
@@ -12,6 +13,46 @@ from services.agent.settings import client_options
 
 class ModelError(RuntimeError):
     pass
+
+
+class ModelHTTPError(ModelError):
+    def __init__(self, status, protocol, code, reason):
+        self.status = status
+        self.code = code
+        super().__init__(f"模型服务请求失败（HTTP {status}，协议 {protocol}，{code}）：{reason}")
+
+
+async def _response_error(response, protocol):
+    # Providers sometimes echo the prompt, an image or credentials in error.message.
+    chunk = bytearray()
+    try:
+        async for part in response.aiter_bytes(chunk_size=4096):
+            if len(chunk) + len(part) > 16384:
+                break
+            chunk.extend(part)
+    except httpx.HTTPError:
+        chunk.clear()
+    try:
+        data = json.loads(chunk)
+    except (ValueError, RecursionError):
+        data = {}
+    error = data.get("error", {}) if isinstance(data, dict) else {}
+    message = str(error.get("message", "") if isinstance(error, dict) else error).lower()
+    known_codes = {"invalid_request_error", "invalid_argument", "unsupported_parameter", "invalid_value",
+                   "context_length_exceeded", "model_not_found", "invalid_image", "invalid_image_format",
+                   "unsupported_value", "invalid_api_key", "rate_limit_exceeded", "bad_request"}
+    codes = [str(error.get(key, '')) for key in ('code', 'type', 'status')] if isinstance(error, dict) else []
+    code = next((c for c in codes if c.lower() in known_codes), '未知错误码')
+    text = f"{code.lower()} {message}"
+    categories = (
+        (r"tool.call|tool.use|function.call|tool.result", "上游拒绝了工具调用或工具回复"),
+        (r"image|vision|multimodal", "上游拒绝了图片输入"),
+        (r"context.length|context window|too many tokens", "请求超出模型上下文限制"),
+        (r"model.not.found|unknown model", "上游未找到指定模型"),
+        (r"unsupported.parameter|unknown parameter", "上游不支持请求中的参数"),
+    )
+    reason = next((label for pattern, label in categories if re.search(pattern, text)), "上游未提供可安全归类的原因")
+    return ModelHTTPError(response.status_code, protocol, code, reason)
 
 
 def tool_spec(name: str, description: str, parameters: dict) -> dict:
@@ -57,9 +98,7 @@ class ModelClient:
                     method, s.base_url + path, json=payload, headers=headers
                 ) as response:
                     if response.status_code != 200:
-                        raise ModelError(
-                            f"模型服务请求失败（HTTP {response.status_code}），请检查协议、凭据与模型 ID"
-                        )
+                        raise await _response_error(response, s.protocol)
                     chunks = bytearray()
                     async for chunk in response.aiter_bytes():
                         chunks.extend(chunk)

@@ -50,6 +50,7 @@ class Catalog:
         self.cover_data = None
         self.cover_review = ""
         self.cover_checks = []
+        self.source_unavailable = False
         self.cover_decision = None
 
     async def close(self):
@@ -130,7 +131,7 @@ class Catalog:
             ],
         }
 
-    async def bound_cover_sources(self, original, saved_ids):
+    async def bound_cover_sources(self, original, saved_ids, *, require_model=True):
         primary_ids = {f"{key}_id": value for key, value in original.external_ids.items()}
         primary_key = "vndb" if original.source_name == "vndb_kana" else original.source_name
         primary_ids[f"{primary_key}_id"] = original.source_id
@@ -143,7 +144,7 @@ class Catalog:
             if not re.fullmatch(r"[1-9][0-9]*", saved):
                 continue
             try:
-                await self.runtime.check(model=True)
+                await self.runtime.check(model=require_model)
             except AgentBudget:
                 self.cover_checks.append({"source": source, "source_id": saved, "reason": "模型预算或配置已变化，停止补查"})
                 return
@@ -151,6 +152,7 @@ class Catalog:
                 query = f"v{saved}" if key == "vndb" else saved
                 rows = await asyncio.wait_for(stoppable_request(scraper.search(query)), timeout=35)
             except Exception as exc:
+                self.source_unavailable = True
                 self.cover_checks.append({"source": source, "source_id": saved,
                                           "reason": f"按作品 ID 读取来源失败：{type(exc).__name__}"})
                 continue
@@ -206,6 +208,24 @@ class Catalog:
                 if best.priority == 0:
                     break
         return best
+
+    async def bound_artwork(self, source, saved_ids):
+        """Reload the selected edition without running metadata selection or writing text."""
+        key = 'vndb' if source == 'vndb_kana' else source
+        saved = _work_id(key, saved_ids.get(f'{key}_id'))
+        if not re.fullmatch(r'[1-9][0-9]*', saved):
+            return None
+        for scraper in self.scrapers:
+            if scraper.source_name != source:
+                continue
+            await self.runtime.check()
+            rows = await asyncio.wait_for(stoppable_request(scraper.search(f'v{saved}' if key == 'vndb' else saved)), timeout=35)
+            self.results.extend(rows)
+            for row in rows:
+                if row.source_name == source and _work_id(source, row.source_id) == saved and all(_anchor_matches(row, saved_ids)):
+                    self.selection = Selection(candidate=self.results.index(row), evidence='按已核实的作品 ID 补查图片')
+                    return row
+        return None
 
     async def search(self, args):
         query = str(args.get("query", ""))[:256].strip()

@@ -20,7 +20,7 @@ from models.agent import AgentJob, AgentResult
 from models.user import User
 from schemas.agent import AgentRequest, AgentSettings, IgnoreResults
 from services.agent.jobs import launch
-from services.agent.results import REVIEW_STATUSES, item_index, item_page
+from services.agent.results import REVIEW_STATUSES, item_index, item_page, public_result_data
 from services.agent.providers import ModelClient, ModelError, tool_spec
 from services.agent.inventory import archive_inventory
 from services.agent.patch_alignment import PatchInventories, copy_candidate, file_digest
@@ -408,7 +408,7 @@ async def job_detail(
                 "key": r.key,
                 "status": r.status,
                 "summary": r.summary,
-                "data": r.data,
+                "data": public_result_data(r),
             }
             for r in rows
         ],
