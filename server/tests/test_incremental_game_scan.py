@@ -19,7 +19,8 @@ from models.game import Game, GameVersion, PlatformCategory, PlatformCategoryRul
 from models.root_directory import RootDirectory
 from schemas.agent import AgentSettings
 from services.agent.jobs import legacy_game_digest, scrape_game, start_item
-from services.agent.covers import CoverAsset, CoverDecision
+from services.agent.covers import CoverAsset, CoverDecision, PREVIOUS_COVER_POLICY_VERSION
+from services.agent.game_scan import GameScanState
 from services.agent.images import image_preview
 from services.agent.providers import ModelClient, ModelHTTPError
 from services.agent.results import item_index, public_result_data
@@ -245,6 +246,36 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
                          ('Edition', 'Existing text', 'Studio', 'bg.jpg'))
         self.assertEqual(self.calls['metadata'], calls)
         self.assertEqual((await self.scan())[0].job.calls, 0)
+
+    async def test_upgrade_rechecks_only_the_missing_cover_before_its_old_cooldown(self):
+        self.game.cover_path = None
+        await self.session.commit()
+        with patch('services.agent.game_scan.COVER_POLICY_VERSION', PREVIOUS_COVER_POLICY_VERSION), \
+             patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+            runtime, previous = await self.scan()
+        self.assertGreater(previous.data['scan_state']['cover']['retry_at'], time.time())
+        metadata_calls = self.calls['metadata']
+        old_background = previous.data['scan_state']['background']
+        self.source.search.reset_mock()
+        runtime, result = await self.scan()
+        self.assertEqual(runtime.scan_counts['artwork_rechecks'], 1)
+        self.source.search.assert_awaited_once_with('42')
+        self.assertEqual(result.data['scan_state']['background'], old_background)
+        self.assertEqual(self.calls['metadata'], metadata_calls)
+        self.source.search.reset_mock()
+        await self.scan()
+        self.source.search.assert_not_awaited()
+
+    async def test_cover_upgrade_preserves_current_cover_even_in_overwrite_mode(self):
+        self.settings.update_mode = 'overwrite'
+        self.source.search_best.return_value = None
+        self.revision = await save_settings(self.session, self.settings)
+        with patch('services.agent.game_scan.COVER_POLICY_VERSION', PREVIOUS_COVER_POLICY_VERSION):
+            runtime, _ = await self.scan()
+        state = GameScanState(runtime, self.game, self.config, [self.version])
+        await state.load('unused')
+        self.assertFalse(state.image_due('cover'))
+        self.assertFalse(state.image_due('background'))
 
     async def test_parallel_tools_receive_all_replies_before_inspected_image(self):
         job = AgentJob(kind='game', request={})

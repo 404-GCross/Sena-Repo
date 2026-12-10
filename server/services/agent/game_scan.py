@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 
 from models.agent import AgentJob, AgentResult
 from models.game import Game, GameVersion, PlatformCategory
-from services.agent.covers import COVER_POLICY_VERSION
+from services.agent.covers import COVER_POLICY_VERSION, PREVIOUS_COVER_POLICY_VERSION
 from services.agent.providers import ModelError, ModelHTTPError
 from services.library_identity import ID_FIELDS
 from services.platforms import load_platform_rules
@@ -132,10 +132,12 @@ class GameScanState:
                 return None
         return path
 
-    def image_key(self, kind):
+    def image_key(self, kind, *, policy=None):
         prefs = {'background_preference'} if kind == 'background' else {'cover_language', 'cover_fallback',
                  'portrait', 'high_resolution', 'vision'}
-        return digest(self.metadata_key(), self.image_reference(kind), COVER_POLICY_VERSION,
+        # Keep the existing background fingerprint across cover-only policy changes.
+        version = COVER_POLICY_VERSION if kind == 'cover' else PREVIOUS_COVER_POLICY_VERSION
+        return digest(self.metadata_key(), self.image_reference(kind), policy or version,
                       self.runtime.settings.model_dump(include=prefs))
 
     async def load(self, legacy_digest):
@@ -189,7 +191,12 @@ class GameScanState:
 
     def image_due(self, kind):
         old = self.data.get(kind, {})
-        if old.get('input') != self.image_key(kind):
+        current = self.image_key(kind)
+        if old.get('input') != current:
+            if (kind == 'cover' and self.image_reference(kind)
+                    and old.get('input') == self.image_key(kind, policy=PREVIOUS_COVER_POLICY_VERSION)):
+                old['input'] = current
+                return bool(old.get('pending')) and (self.forced or time.time() >= old.get('retry_at', 0))
             if self.image_reference(kind) and self.runtime.settings.update_mode != 'overwrite':
                 self.completed_image(kind)
                 return False

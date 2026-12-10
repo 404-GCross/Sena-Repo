@@ -317,14 +317,22 @@ def _parse_work(item: dict) -> ScraperResult | None:
         is_nsfw=_content_rating_nsfw(item),
         tags=_work_tags(item),
         aliases=_title_aliases(item),
-        cover_titles=[
-            text
-            for row in (item.get("titles") or [])
-            if isinstance(row, dict) and not row.get("is_machine")
-            for text in (row.get("title"), row.get("latin"))
-            if isinstance(text, str) and text.strip()
-        ],
+        cover_titles=_cover_titles(item),
     )
+
+
+def _cover_titles(item):
+    values = [item.get('display_name'), item.get('latin')]
+    localized = item.get('localized')
+    if isinstance(localized, dict):
+        for entry in localized.values():
+            value, machine = _localized_entry(entry)
+            if not machine:
+                values.append(value)
+    for row in item.get('titles') or []:
+        if isinstance(row, dict) and not row.get('is_machine') and row.get('title_kind') not in ('alias', 'abbreviation'):
+            values.extend((row.get('title'), row.get('latin')))
+    return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
 
 
 def _work_title(item: dict) -> str:

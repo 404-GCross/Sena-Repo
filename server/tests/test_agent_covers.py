@@ -23,6 +23,7 @@ from services.agent.metadata import Catalog, select_metadata
 from services.agent.providers import ModelError
 from services.agent.runtime import AgentBudget, AgentStopped
 from services.scraper.base import ScraperResult
+from services.scraper.nextmoe import _parse_work
 from services.scraper.orchestrator import (
     _apply_result,
     _reuse_existing_metadata,
@@ -264,6 +265,70 @@ class AgentCoverTests(unittest.IsolatedAsyncioTestCase):
             item.update(visible_title=title, subtitle=subtitle)
             self.assertIsNone((await self.choose([url], {})).asset)
 
+    async def test_repeated_edition_fields_and_old_single_field_transcripts(self):
+        url = self.candidate('sana')
+        self.target.update(titles=['Mashiroiro Symphony HD -Sana Edition-'])
+        verdict = assessments((0, 'single_cover', 'other'))
+        item = verdict['covers'][0]
+        self.runtime.reason.return_value = verdict
+        item.update(visible_title='Mashiroiro Symphony HD SANA EDITION', edition='SANA EDITION')
+        structured = await self.choose([url], {})
+        self.assertEqual(structured.selected, 0)
+        self.assertEqual(structured.checks[0]['edition'], 'SANA EDITION')
+        self.assertEqual(structured.checks[0]['visible_title'], item['visible_title'])
+        item.update(visible_title='Mashiroiro Symphony HD SANA EDITION SANA EDITION', edition='')
+        self.assertEqual((await self.choose([url], {})).selected, 0)
+        for text in ['Mashiroiro Symphony HD', 'Mashiroiro Symphony HD SANA EDITION Extended Edition']:
+            item['visible_title'] = text
+            self.assertIsNone((await self.choose([url], {})).asset)
+
+    async def test_parallel_subtitle_must_be_fully_attested_and_original_edition_preserved(self):
+        self.target.update(titles=['缘之空', 'In Solitude', 'Where We Are Least Alone.'], edition_titles=['缘之空'])
+        url = self.candidate('yosuga')
+        verdict = assessments((0, 'single_cover', 'zh'))
+        item = verdict['covers'][0]
+        self.runtime.reason.return_value = verdict
+        item.update(visible_title='缘之空', subtitle='In solitude, where we are least alone.')
+        decision = await self.choose([url], {})
+        self.assertEqual(decision.selected, 0)
+        self.assertEqual(decision.checks[0]['matched_titles'], self.target['titles'])
+        item['subtitle'] += ' Extended Edition'
+        self.assertIsNone((await self.choose([url], {})).asset)
+        self.target.update(titles=['WHITE ALBUM 2', 'WHITE ALBUM 2 Extended Edition'], edition_titles=['WHITE ALBUM 2'])
+        item.update(visible_title='WHITE ALBUM 2', subtitle='', edition='Extended Edition')
+        self.assertIsNone((await self.choose([url], {url: {'official_work_id': '1'}})).asset)
+        self.target.update(titles=['Series', 'Series FD'], edition_titles=['Series FD'])
+        item.update(visible_title='Series', edition='')
+        self.assertIsNone((await self.choose([url], {})).asset)
+
+    def test_nextmoe_provides_original_and_authored_localized_titles_for_cover_verification(self):
+        result = _parse_work({'id': '10', 'display_name': 'パルフェリメイク', 'latin': 'Parfait Remake',
+                              'localized': {'zh': '帕露菲重制版', 'en': {'value': 'Invented', 'is_machine': True}}})
+        self.assertEqual(result.cover_titles, ['パルフェリメイク', 'Parfait Remake', '帕露菲重制版'])
+
+    async def test_corroborate_original_transcription_without_sending_the_image_twice(self):
+        primary = ScraperResult(title='帕露菲重制版', source_name='nextmoe', source_id='10', cover_url=self.candidate('primary'))
+        alternate = ScraperResult(title='帕露菲重制版', source_name='bangumi', source_id='11', cover_titles=['パルフェリメイク'])
+        scraper = SimpleNamespace(source_name='bangumi', search=AsyncMock(return_value=[alternate]), close=AsyncMock())
+        with patch('services.agent.metadata._build_scrapers', return_value=[scraper]):
+            catalog = Catalog(self.config, None, self.runtime)
+        catalog.cover_checker = self.checker
+        catalog.selection = SimpleNamespace(cover=None)
+        ids = {'nextmoe_id': '10', 'bangumi_id': '11'}
+        verdict = assessments((0, 'single_cover', 'other'))
+        verdict['covers'][0]['visible_title'] = 'パルフェ Remake'
+        self.runtime.reason.return_value = verdict
+        pick = await catalog.choose_cover(primary, {'saved_ids': ids})
+        self.assertEqual(pick.asset.url, primary.cover_url)
+        self.assertEqual(pick.checks[0]['title_evidence_id'], '11')
+        self.runtime.reason.assert_awaited_once()
+        scraper.search.assert_awaited_once_with('11')
+        # A base game and a special edition can have the same series label in a catalog.
+        primary.cover_titles = [primary.title]
+        primary.title += ' SANA EDITION'
+        self.assertIsNone((await catalog.choose_cover(primary, {'saved_ids': ids})).asset)
+        await catalog.close()
+
     async def test_yun2_prefers_verified_landscape_over_wrong_portrait_and_screenshot(self):
         self.target["titles"] = ["D.C. II ~Featuring Yun2!~"]
         urls = [self.candidate("wrong"), self.candidate("scene", 900, 600), self.candidate("yun2", 450, 338)]
@@ -334,6 +399,27 @@ class AgentCoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.cover_url, "")
         self.assertIn("ID 冲突", catalog.cover_review)
         self.assertEqual(self.runtime.reason.await_count, 1)
+        await catalog.close()
+
+    async def test_missing_primary_record_still_checks_an_enabled_bound_source_but_not_conflicting_ids(self):
+        alternate = ScraperResult(title='Edition 2', source_name='steam', source_id='20', cover_url=self.candidate('alt'))
+        steam = SimpleNamespace(source_name='steam', search=AsyncMock(return_value=[alternate]), close=AsyncMock())
+        primary = SimpleNamespace(source_name='nextmoe', search=AsyncMock(return_value=[]), close=AsyncMock())
+        with patch('services.agent.metadata._build_scrapers', return_value=[primary, steam]):
+            catalog = Catalog(self.config, None, self.runtime)
+        catalog.cover_checker = self.checker
+        ids = {'nextmoe_id': '10', 'steam_id': '20', 'bangumi_id': '30'}
+        work = await catalog.bound_artwork('nextmoe', ids, cover_title='Edition 2')
+        verdict = assessments((0, 'single_cover', 'other'))
+        verdict['covers'][0]['visible_title'] = 'Edition 2'
+        self.runtime.reason.return_value = verdict
+        pick = await catalog.choose_cover(work, {'saved_ids': ids})
+        self.assertEqual((pick.source_id, pick.asset.url), ('20', alternate.cover_url))
+        self.assertTrue(any(c['source'] == 'bangumi' and '未启用' in c['reason'] for c in catalog.cover_checks))
+        primary.search.return_value = [ScraperResult(title='Edition 1', source_name='nextmoe', source_id='10', external_ids={'steam': '21'})]
+        self.assertIsNone(await catalog.bound_artwork('nextmoe', ids, cover_title='Edition 2'))
+        self.assertIn('steam', catalog.artwork_conflict)
+        steam.search.assert_awaited_once_with('20')
         await catalog.close()
 
     async def test_selection_is_checked_even_if_model_did_not_inspect_the_cover(self):

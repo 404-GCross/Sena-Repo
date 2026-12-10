@@ -24,9 +24,9 @@ from models.game import Game, GameVersion, PlatformCategory
 from models.root_directory import RootDirectory
 from services.agent.inventory import inventory, inspect_file, relative_path
 from services.agent.game_scan import GameScanState, ModelAttempts, ModelCooldown, RECHECK_SECONDS
-from services.agent.metadata import Catalog, select_metadata, _anchor_matches
+from services.agent.metadata import Catalog, select_metadata, _anchor_matches, anchor_conflict_reason
 from services.library_identity import ID_FIELDS, matches_source_titles, reconcile_library
-from services.agent.covers import COVER_POLICY_VERSION
+from services.agent.covers import COVER_POLICY_VERSION, PREVIOUS_COVER_POLICY_VERSION
 from services.agent.nsfw import inspect_game_images
 from services.agent.providers import ModelError, tool_spec
 from services.agent.runtime import (
@@ -57,6 +57,7 @@ from services.scanner import (
 from services.agent.backgrounds import AgentBackgroundPolicy
 from services.scraper.orchestrator import _apply_result, scrape_single_game
 from utils.process_lock import process_lock, scan_lock_path
+from utils.log_redaction import redact_text
 
 logger = logging.getLogger(__name__)
 _tasks: dict[int, asyncio.Task] = {}
@@ -575,7 +576,7 @@ async def check_game_nsfw(runtime, game, client, config):
 def legacy_game_digest(game, versions, settings):
     state = [
         *([settings.background_preference] if not game.bg_path or settings.update_mode == "overwrite" else []),
-        COVER_POLICY_VERSION
+        PREVIOUS_COVER_POLICY_VERSION
         if settings.portrait
         and (not game.cover_path or settings.update_mode == "overwrite")
         else "single-portrait-v1",
@@ -677,8 +678,9 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
             )
             original_updated = game.updated_at
             await session.refresh(game)
-            if not all(_anchor_matches(result, {f: getattr(game, f) for f in ID_FIELDS})):
-                await record(runtime, game.id, digest, 'review', '候选作品与已保存的作品 ID 冲突，保留现有资料')
+            saved_ids = {f: getattr(game, f) for f in ID_FIELDS}
+            if not all(_anchor_matches(result, saved_ids)):
+                await record(runtime, game.id, digest, 'review', anchor_conflict_reason(result, saved_ids))
                 return
             if game.metadata_locked or game.updated_at != original_updated:
                 await record(
@@ -754,7 +756,7 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
                     catalog.cover_review = "已选定封面但未写入，保留现有封面待复核"
                 saved = decision.selected if cover_saved else None
                 reason = catalog.cover_review or decision.selection_reason
-                audit["cover_decision"] = _cover_audit(result, decision, recommended, cover_saved, reason)
+                audit["cover_decision"] = _cover_audit(runtime.job.id, game.id, result, decision, recommended, cover_saved, reason)
                 outcome = f"实际写入 {decision.source} #{saved}" if saved is not None else "未写入"
                 suggestion = f"#{recommended}" if recommended is not None else "无"
                 evidence = f"封面：{result.source_name} 推荐 {suggestion}，{outcome}。{reason}。作品匹配依据：{evidence}"
@@ -825,9 +827,12 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
         await catalog.close()
 
 
-def _cover_audit(work, decision, recommended, written, reason):
+def _cover_audit(job_id, game_id, work, decision, recommended, written, reason):
     saved = decision.selected if written else None
     preview = decision.asset.preview if written and decision.asset else None
+    logger.info('Cover decision: job=%s game=%s source=%s work_id=%s selected=%s written=%s reason=%s',
+                job_id, game_id, decision.source or work.source_name, decision.source_id or work.source_id,
+                decision.selected, written, redact_text(reason, limit=400))
     return {
         'policy': COVER_POLICY_VERSION, 'source_id': work.source_id,
         'selected_source': decision.source if decision.asset else None,
@@ -848,10 +853,16 @@ async def _reuse_game(runtime, game, client, config, scan):
         before = game.updated_at
         ids = {field: getattr(game, field) for field in ID_FIELDS}
         try:
-            work = await catalog.bound_artwork(info['source'], ids)
+            work = await catalog.bound_artwork(info['source'], ids, cover_title=game.name if 'cover' in due and runtime.settings.portrait else None)
             if work is None:
+                info['cover_checks'] = catalog.cover_checks
+                if catalog.artwork_conflict:
+                    for kind in due:
+                        scan.completed_image(kind, catalog.artwork_conflict)
+                    await record(runtime, game.id, scan.key, 'review', catalog.artwork_conflict, info)
+                    return
                 for kind in due:
-                    scan.completed_image(kind, '已绑定的来源未返回可核实的作品图片')
+                    scan.completed_image(kind, '已绑定的来源未返回可核实的作品图片', retry_soon=catalog.source_unavailable)
             else:
                 decision = None
                 if 'cover' in due and runtime.settings.portrait:
@@ -871,7 +882,7 @@ async def _reuse_game(runtime, game, client, config, scan):
                     scan.completed_image('cover', pending, retry_soon=bool(work.cover_url) or scan.image_error
                                          or catalog.cover_checker.unavailable or catalog.source_unavailable)
                     if decision:
-                        info['cover_decision'] = _cover_audit(work, decision, catalog.selection.cover, saved, pending or decision.selection_reason)
+                        info['cover_decision'] = _cover_audit(runtime.job.id, game.id, work, decision, catalog.selection.cover, saved, pending or decision.selection_reason)
                 if 'background' in due:
                     policy = AgentBackgroundPolicy(runtime.settings.background_preference,
                         runtime.settings.update_mode == 'overwrite' or not scan.image_reference('background'), work)

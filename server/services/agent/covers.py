@@ -5,7 +5,7 @@ import re
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +15,8 @@ from services.agent.providers import ModelError
 from services.scraper.base import title_search_key
 from utils.log_redaction import redact_text
 
-COVER_POLICY_VERSION = "work-edition-cover-v3"
+PREVIOUS_COVER_POLICY_VERSION = "work-edition-cover-v3"
+COVER_POLICY_VERSION = "work-edition-cover-v4"
 CHINESE_LANGUAGES = {
     "zh",
     "zh-cn",
@@ -76,8 +77,18 @@ class CoverDecision:
     source_id: str = ""
 
 
+def _cover_key(text):
+    text = unicodedata.normalize('NFKC', text).casefold()
+    # Preserve the edition marker when a logo uses its English spelling.
+    text = re.sub(r'リメイク|重[制製]版', 'remake', text)
+    text = re.sub(r'(\d+)\s*(?:周年\s*(?:纪念|記念|紀念)?\s*版|(?:st|nd|rd|th)\s+anniversary\s+edition)\b',
+                  r'\1anniversaryedition', text)
+    text = re.sub(r'(?<=[a-z])\s*×\s*(?=[a-z])', 'x', text)
+    return title_search_key(text)
+
+
 def _title_keys(title: str) -> set[str]:
-    keys = {title_search_key(title)} - {""}
+    keys = {_cover_key(title)} - {""}
     text = unicodedata.normalize("NFKC", title)
     # D.C. II ~Da Capo II~ repeats the initials and numeral, not an edition subtitle.
     match = re.search(
@@ -90,29 +101,128 @@ def _title_keys(title: str) -> set[str]:
         if (title_search_key(match["initials"]) == initials.casefold()
                 and number.casefold() == (match["repeat"] or "").casefold()):
             short = text[:match.start()] + match["initials"] + number + text[match.end():]
-            keys.add(title_search_key(short))
+            keys.add(_cover_key(short))
     return keys
 
 
-def _match_printed_title(text, aliases, ambiguous):
-    key = title_search_key(text)
+class TitleEvidence(NamedTuple):
+    aliases: dict[str, str]
+    ambiguous: set[str]
+    anchors: set[str]
+    subtitles: dict[str, str]
+
+
+def _match_printed_title(text, evidence):
+    aliases, ambiguous, anchors, subtitles = evidence
+    key = _cover_key(text)
     if key in ambiguous:
         return []
     if key in aliases:
         return [aliases[key]]
-    # Older models sometimes transcribe an entire bilingual logo in a single field.
+    # Transcriptions from older models can contain the whole logo as a single field.
     for first, alias in aliases.items():
-        if key.startswith(first):
-            second = key[len(first):]
-            if (second in aliases and first.isascii() != second.isascii()
-                    and any(c.isalpha() for c in first) and any(c.isalpha() for c in second)):
-                return [alias, aliases[second]]
+        if not key.startswith(first) or not any(c.isalpha() for c in first):
+            continue
+        tail = key[len(first):]
+        if not tail:
+            continue
+        # Remove a repeated printed suffix only after matching a complete known title,
+        # and only at an actual field/word boundary (never strip a sequel number).
+        if first.endswith(tail) and sum(c.isalpha() for c in tail) >= 2 and not re.fullmatch('[ivxlcdm]+', tail):
+            if any(_cover_key(text[:m.start()]) == first and _already_printed(text[:m.start()], text[m.end():])
+                   for m in re.finditer(r'[\s~〜:：—–-]+', text)):
+                return [alias]
+        # Every part of the remaining text must be attested for this work. In
+        # particular an unknown tagline or a bare "Plus" is not corroboration.
+        if (first in anchors or tail in anchors) and _qualifies_as_parallel_title(tail, aliases):
+            return [alias, aliases[tail]]
+        if first not in anchors:
+            continue
+        if tail in subtitles:
+            return [alias, subtitles[tail]]
+        for fragment in re.finditer(r'[,，;；]', text):
+            left = _cover_key(text[:fragment.start()])[len(first):]
+            right = _cover_key(text[fragment.end():])
+            if left + right == tail and all(_qualifies_as_parallel_title(k, aliases) for k in (left, right)):
+                return [alias, aliases[left], aliases[right]]
     return []
 
 
-def _identity_check(item, aliases, ambiguous, official):
-    printed = [" ".join(filter(None, (item.visible_title, item.subtitle, item.edition))), *item.other_titles]
-    matches = [_match_printed_title(text, aliases, ambiguous) for text in printed]
+def _qualifies_as_parallel_title(key, aliases):
+    return (key in aliases and sum(c.isalpha() for c in key) >= 3 and
+            key not in {'plus', 'edition', 'hd', 'remake', 'extendededition', 'fandisc', 'fandisk',
+                        'completeedition', 'anniversaryedition', 'soundtrack', 'afterstory'})
+
+
+def _edition_markers(key):
+    markers = {word for word in ('remake', 'edition', 'extendededition', 'completeedition', 'plus') if key.endswith(word)}
+    markers.update(re.findall(r'\d+anniversaryedition', key))
+    if re.search('fandis[ck]|ファンディスク|ファンデ[ィイ]スク|fd$', key):
+        markers.add('fandisc')
+    if re.search('soundtrack|音楽全集|原声带|原聲帶', key):
+        markers.add('soundtrack')
+    return markers
+
+
+def _safe_title(text):
+    return redact_text(re.sub(r'https?://\S+', '[链接]', text, flags=re.I), limit=512)
+
+
+def _already_printed(main, part):
+    key = _cover_key(part)
+    if not key or not _cover_key(main).endswith(key):
+        return False
+    text = unicodedata.normalize('NFKC', main)
+    for start in range(len(text)):
+        if start and text[start - 1].isalnum() and text[start - 1].isascii() and text[start].isascii():
+            continue
+        if _cover_key(text[start:]) == key:
+            return True
+    return False
+
+
+def cover_title_index(target):
+    ambiguous = {key for title in target['ambiguous_titles'] for key in _title_keys(title)}
+    official = target.get('edition_titles', target['titles'])
+    anchors = {k for t in official for k in _title_keys(t)} - ambiguous
+    markers = {marker for k in anchors for marker in _edition_markers(k)}
+    aliases = {}
+    for title in target['titles']:
+        for key in _title_keys(title):
+            if key not in ambiguous and not (_edition_markers(key) - markers):
+                aliases[key] = title
+    for key in list(aliases):
+        if any(full.startswith(key) and full != key and
+               (_edition_markers(full) - _edition_markers(key) or re.fullmatch(r'(?:\d+|[ivxlcdm]+)', full[len(key):]))
+               for full in anchors):
+            ambiguous.add(key)
+            del aliases[key]
+    anchors.difference_update(ambiguous)
+    subtitles = {}
+    for title in official:
+        if not (_title_keys(title) & anchors):
+            continue
+        for sep in re.finditer(r'\s[-–—]|[~〜～:：]', title):
+            tail = _cover_key(title[sep.end():])
+            if len(tail) >= 4 and tail not in ambiguous:
+                subtitles[tail] = title
+    return TitleEvidence(aliases, ambiguous, anchors, subtitles)
+
+
+def _identity_check(item, titles, official):
+    main = item.visible_title
+    for part in (item.subtitle, item.edition):
+        if part and not _already_printed(main, part):
+            main = f'{main} {part}'.strip()
+    printed = [main, *item.other_titles]
+    matches = [_match_printed_title(text, titles) for text in printed]
+    if item.edition and matches[0] and not any(_already_printed(title, item.edition) for title in matches[0]):
+        matches[0] = []
+    if matches[0]:
+        for i, text in enumerate(item.other_titles, 1):
+            key = _cover_key(text)
+            if not matches[i] and key not in titles.ambiguous and key in titles.subtitles:
+                matches[i] = [titles.subtitles[key]]
     if item.basis == "official_asset":
         has_evidence = official and (not any(t.strip() for t in printed) or all(matches))
     else:
@@ -120,9 +230,11 @@ def _identity_check(item, aliases, ambiguous, official):
     verified = item.identity == "match" and has_evidence
     check = item.model_dump(include={"layout", "language", "identity", "basis"})
     check.update(
-        reason=redact_text(item.reason, limit=240),
-        printed_titles=[redact_text(re.sub(r"https?://\S+", "[链接]", t, flags=re.I), limit=512) for t in printed if t],
-        matched_titles=[redact_text(t, limit=512) for group in matches for t in group],
+        reason=_safe_title(item.reason)[:240],
+        visible_title=_safe_title(item.visible_title), subtitle=_safe_title(item.subtitle), edition=_safe_title(item.edition),
+        other_titles=[_safe_title(t) for t in item.other_titles],
+        printed_titles=[_safe_title(t) for t in printed if t],
+        matched_titles=[_safe_title(t) for group in matches for t in group],
         identity_verified=verified,
     )
     if item.layout != "single_cover":
@@ -188,7 +300,11 @@ class CoverChecker:
         pending = {}
         for i, key in keys.items():
             if key not in assessments:
-                pending.setdefault(key, i)
+                prior = assessments.get((key[0], not key[1]))
+                if prior and prior.basis == 'visible_title' and prior.identity == 'match':
+                    assessments[key] = prior
+                else:
+                    pending.setdefault(key, i)
         if pending:
             indexes = list(pending.values())
             data = await self.runtime.reason(
@@ -206,7 +322,7 @@ class CoverChecker:
             assessments.update((keys[item.cover], item) for item in result.covers)
         return {i: assessments[key] for i, key in keys.items()}
 
-    async def choose(self, urls, metadata, preferred=None, *, target, assessments=None):
+    async def choose(self, urls, metadata, preferred=None, *, target, assessments=None, corroborate=None):
         decision = CoverDecision()
         settings = self.runtime.settings
         if not settings.vision:
@@ -220,8 +336,8 @@ class CoverChecker:
             order.remove(preferred)
             order.insert(0, preferred)
         accepted = []
-        ambiguous = {key for title in target["ambiguous_titles"] for key in _title_keys(title)}
-        aliases = {key: title for title in target["titles"] for key in _title_keys(title) if key not in ambiguous}
+        titles = cover_title_index(target)
+        extra = None
         if assessments is None:
             assessments = {}
         official_urls = {
@@ -262,7 +378,17 @@ class CoverChecker:
                 verdicts = await self._assess_batch(batch, target, official_urls, assessments)
                 for index, item in verdicts.items():
                     asset = batch[index]
-                    check = _identity_check(item, aliases, ambiguous, asset.url in official_urls)
+                    check = _identity_check(item, titles, asset.url in official_urls)
+                    if (corroborate and item.layout == 'single_cover' and item.identity == 'match'
+                            and item.basis == 'visible_title' and not check['identity_verified']):
+                        if extra is None:
+                            extra = await corroborate()
+                        for source, source_id, evidence_titles in extra:
+                            verified = _identity_check(item, evidence_titles, False)
+                            if verified['identity_verified']:
+                                check = {**verified, 'title_evidence_source': source, 'title_evidence_id': source_id}
+                                check['reason'] += f"；题名经 {source} #{source_id} 补证：" + ' / '.join(check['matched_titles'])[:240]
+                                break
                     check.update(
                         cover=index,
                         width=asset.preview.width,
@@ -331,9 +457,9 @@ class CoverChecker:
             if asset.preview.width > asset.preview.height:
                 decision.selection_reason += "（横版回退）"
         else:
-            decision.reason = (
-                f"封面构图校验未完成：{incomplete}；已保留现有封面"
-                if incomplete
-                else "没有符合语言策略且可核实作品和版本的单张正封面，已保留现有封面待复核"
-            )
+            if incomplete:
+                decision.reason = f"封面构图校验未完成：{incomplete}；已保留现有封面"
+            else:
+                reasons = dict.fromkeys(c.get('rejection') or c.get('reason') for c in decision.checks)
+                decision.reason = '封面候选未采用：' + '；'.join(filter(None, reasons))
         return decision
