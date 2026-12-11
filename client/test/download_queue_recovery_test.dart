@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/download_origin.dart';
 import 'package:sena_repo/services/download_service.dart';
+import 'package:sena_repo/services/logger_service.dart';
 
 class _Paths extends PathProviderPlatform {
   _Paths(this.root);
@@ -24,10 +25,13 @@ void main() {
     'restored downloads reacquire links and only append a verified prefix',
     () async {
       final temp = await Directory.systemTemp.createTemp('sena-queue-');
-      addTearDown(() => temp.delete(recursive: true));
       final paths = PathProviderPlatform.instance;
       PathProviderPlatform.instance = _Paths(temp.path);
-      addTearDown(() => PathProviderPlatform.instance = paths);
+      addTearDown(() async {
+        await LoggerService().flush();
+        PathProviderPlatform.instance = paths;
+        await temp.delete(recursive: true);
+      });
       SharedPreferences.setMockInitialValues({});
       FlutterSecureStorage.setMockInitialValues({});
       await ApiClient.persistSessionInfo(
