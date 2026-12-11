@@ -15,8 +15,9 @@ from services.agent.providers import ModelError
 from services.scraper.base import title_search_key
 from utils.log_redaction import redact_text
 
-PREVIOUS_COVER_POLICY_VERSION = "work-edition-cover-v3"
-COVER_POLICY_VERSION = "work-edition-cover-v4"
+LEGACY_IMAGE_POLICY = "work-edition-cover-v3"
+PREVIOUS_COVER_POLICY_VERSION = "work-edition-cover-v4"
+COVER_POLICY_VERSION = "work-edition-cover-v5"
 CHINESE_LANGUAGES = {
     "zh",
     "zh-cn",
@@ -75,6 +76,8 @@ class CoverDecision:
     priority: int = 4
     source: str = ""
     source_id: str = ""
+    bindings: dict = field(default_factory=dict)
+    edition_title: str = ""
 
 
 def _cover_key(text):
@@ -110,10 +113,11 @@ class TitleEvidence(NamedTuple):
     ambiguous: set[str]
     anchors: set[str]
     subtitles: dict[str, str]
+    series: dict[str, str]
 
 
 def _match_printed_title(text, evidence):
-    aliases, ambiguous, anchors, subtitles = evidence
+    aliases, ambiguous, anchors, subtitles, _ = evidence
     key = _cover_key(text)
     if key in ambiguous:
         return []
@@ -161,11 +165,19 @@ def _edition_markers(key):
         markers.add('fandisc')
     if re.search('soundtrack|音楽全集|原声带|原聲帶', key):
         markers.add('soundtrack')
+    if re.search('collection|合集|合輯|セット版', key):
+        markers.add('collection')
+    if re.search('remaster|リマスター', key):
+        markers.add('remaster')
     return markers
 
 
 def _safe_title(text):
     return redact_text(re.sub(r'https?://\S+', '[链接]', text, flags=re.I), limit=512)
+
+
+def _numbers(text):
+    return set(re.findall(r'\d+|(?<![a-z])[ivxlcdm]+(?![a-z])', unicodedata.normalize('NFKC', text).casefold()))
 
 
 def _already_printed(main, part):
@@ -206,7 +218,13 @@ def cover_title_index(target):
             tail = _cover_key(title[sep.end():])
             if len(tail) >= 4 and tail not in ambiguous:
                 subtitles[tail] = title
-    return TitleEvidence(aliases, ambiguous, anchors, subtitles)
+    series = {}
+    for title in aliases.values():
+        for sep in re.finditer(r'[:：~〜～(（]|\s[-–—]|\s+(?=(?:FD|After Stor(?:y|ies)|Fine Days)\b)', title, re.I):
+            base, suffix = _cover_key(title[:sep.start()]), _cover_key(title[sep.end():])
+            if len(base) >= 2 and suffix and base != _cover_key(title):
+                series[base] = title
+    return TitleEvidence(aliases, ambiguous, anchors, subtitles, series)
 
 
 def _identity_check(item, titles, official):
@@ -223,10 +241,36 @@ def _identity_check(item, titles, official):
             key = _cover_key(text)
             if not matches[i] and key not in titles.ambiguous and key in titles.subtitles:
                 matches[i] = [titles.subtitles[key]]
+    # A series logo may accompany an independently verified edition, but a
+    # prefix of an unknown title (or a bare series logo) is never edition proof.
+    edition_lines = []
+    for text, group in zip(printed, matches):
+        if not group or _cover_key(text) in titles.series:
+            continue
+        if any(_cover_key(t) in titles.anchors and _cover_key(t) not in titles.series for t in group):
+            edition_lines.append(text)
+        elif text == main and any(part and _cover_key(part) != _cover_key(item.visible_title)
+                                   and any(_already_printed(titles.aliases[k], part) for k in titles.anchors)
+                                   for part in (item.subtitle, item.edition)):
+            edition_lines.append(text)
+    edition_numbers = {n for k in titles.anchors for n in _numbers(titles.aliases[k])}
+    series_lines = []
+    unresolved = []
+    for i, (text, group) in enumerate(zip(printed, matches)):
+        if group:
+            continue
+        if (edition_lines and _cover_key(text) in titles.series and not _edition_markers(_cover_key(text))
+                and _numbers(text) <= edition_numbers
+                and (i != 0 or not (item.edition or item.subtitle))):
+            series_lines.append(text)
+        else:
+            unresolved.append(text)
+    supported = not unresolved and (bool(edition_lines) or all(matches) and
+                                     any(_cover_key(t) not in titles.series for t in printed))
     if item.basis == "official_asset":
-        has_evidence = official and (not any(t.strip() for t in printed) or all(matches))
+        has_evidence = official and (not any(t.strip() for t in printed) or supported)
     else:
-        has_evidence = item.basis == "visible_title" and all(matches)
+        has_evidence = item.basis == "visible_title" and supported
     verified = item.identity == "match" and has_evidence
     check = item.model_dump(include={"layout", "language", "identity", "basis"})
     check.update(
@@ -235,14 +279,25 @@ def _identity_check(item, titles, official):
         other_titles=[_safe_title(t) for t in item.other_titles],
         printed_titles=[_safe_title(t) for t in printed if t],
         matched_titles=[_safe_title(t) for group in matches for t in group],
+        edition_lines=[_safe_title(t) for t in edition_lines],
+        series_lines=[_safe_title(t) for t in series_lines],
+        unresolved_lines=[_safe_title(t) for t in unresolved if t],
         identity_verified=verified,
     )
+    if verified and series_lines:
+        check['reason'] += '；版本依据：' + ' / '.join(check['edition_lines']) + '；系列标识：' + ' / '.join(check['series_lines'])
     if item.layout != "single_cover":
         check["rejection"] = "不是完整单张正封面"
     elif item.identity != "match":
         check["rejection"] = "作品或版本不符" if item.identity == "mismatch" else "作品或版本归属不明"
     elif not verified:
         check["rejection"] = "图上完整标题未匹配到无歧义的作品和版本别名" if item.basis == "visible_title" else "缺少可信的版本绑定"
+        if check['unresolved_lines']:
+            check['rejection'] += '：' + ' / '.join(check['unresolved_lines'])[:240]
+        extra_markers = {m for text in unresolved for m in _edition_markers(_cover_key(text))}
+        if extra_markers - {m for k in titles.anchors for m in _edition_markers(k)}:
+            check['edition_conflict'] = True
+            check['rejection'] = '图上有与目标不符的版本标记：' + ' / '.join(check['unresolved_lines'])[:240]
     return check
 
 
@@ -258,6 +313,7 @@ class CoverChecker:
         self.config = config
         self.runtime = runtime
         self.assets = OrderedDict()
+        self.history = None
         self.unavailable = False
         self.client = None
 
@@ -307,6 +363,7 @@ class CoverChecker:
                     pending.setdefault(key, i)
         if pending:
             indexes = list(pending.values())
+            await self.runtime.check(model=True)
             data = await self.runtime.reason(
                 "cover_quality",
                 {"target": target, "covers": [
@@ -321,6 +378,38 @@ class CoverChecker:
                 raise ValueError("Unverified cover indexes")
             assessments.update((keys[item.cover], item) for item in result.covers)
         return {i: assessments[key] for i, key in keys.items()}
+
+    async def _review_candidates(self, batch, target, titles, official_urls, assessments, isolated_assessments):
+        checks, trace, verdicts = {}, {}, {}
+        fresh, isolated = {}, []
+        failure = ''
+        for index, asset in batch.items():
+            prior, audit = (self.history.resolve(target, titles, index, asset.preview, asset.url in official_urls)
+                            if self.history else (None, None))
+            if audit:
+                trace[index] = audit
+            if prior:
+                checks[index] = prior
+            elif audit:
+                isolated.append({index: asset})
+            else:
+                fresh[index] = asset
+        for group in [*isolated, fresh]:
+            if not group:
+                continue
+            try:
+                cache = assessments if group is fresh else isolated_assessments
+                verdicts.update(await self._assess_batch(group, target, official_urls, cache))
+                continue
+            except ModelError as exc:
+                failure = redact_text(exc, limit=240)
+            except ValueError:
+                failure = '模型未给出与候选对应的有效归属和构图结论'
+            for index in group:
+                checks[index] = {'reason': failure, 'rejection': '视觉复核未完成'}
+        for index, item in verdicts.items():
+            checks[index] = _identity_check(item, titles, batch[index].url in official_urls)
+        return checks, verdicts, trace, failure
 
     async def choose(self, urls, metadata, preferred=None, *, target, assessments=None, corroborate=None):
         decision = CoverDecision()
@@ -338,6 +427,7 @@ class CoverChecker:
         accepted = []
         titles = cover_title_index(target)
         extra = None
+        isolated_assessments = {}
         if assessments is None:
             assessments = {}
         official_urls = {
@@ -349,7 +439,7 @@ class CoverChecker:
         incomplete = ""
         for start in range(0, len(order), 4):
             try:
-                await self.runtime.check(model=True)
+                await self.runtime.check()
                 batch = {}
                 for index in order[start : start + 4]:
                     asset = await self.load(urls[index])
@@ -375,11 +465,14 @@ class CoverChecker:
                         batch[index] = asset
                 if not batch:
                     continue
-                verdicts = await self._assess_batch(batch, target, official_urls, assessments)
-                for index, item in verdicts.items():
-                    asset = batch[index]
-                    check = _identity_check(item, titles, asset.url in official_urls)
-                    if (corroborate and item.layout == 'single_cover' and item.identity == 'match'
+                checks, verdicts, trace, failure = await self._review_candidates(
+                    batch, target, titles, official_urls, assessments, isolated_assessments)
+                incomplete = failure or incomplete
+                for index, asset in batch.items():
+                    audit = trace.get(index, {})
+                    item = verdicts.get(index)
+                    check = checks[index]
+                    if (item and corroborate and item.layout == 'single_cover' and item.identity == 'match'
                             and item.basis == 'visible_title' and not check['identity_verified']):
                         if extra is None:
                             extra = await corroborate()
@@ -389,6 +482,17 @@ class CoverChecker:
                                 check = {**verified, 'title_evidence_source': source, 'title_evidence_id': source_id}
                                 check['reason'] += f"；题名经 {source} #{source_id} 补证：" + ' / '.join(check['matched_titles'])[:240]
                                 break
+                    check.update(audit)
+                    if audit.get('conflict_job') and 'rejection' not in check:
+                        old_text = [_cover_key(t) for t in audit['conflict_titles']]
+                        qualifier = _cover_key(item.edition or item.subtitle)
+                        specific = qualifier and old_text and all(qualifier not in t for t in old_text)
+                        if not (check['edition_lines'] and (asset.url in official_urls or specific)):
+                            check['rejection'] = '单图复核没有提供能区分历史冲突版本的版名或官方封面依据'
+                    if audit.get('history_review'):
+                        check['reason'] += f"；单图复核任务 #{audit['history_job']} 的记录：{audit['history_review']}"
+                    elif audit.get('history_reused'):
+                        check['reason'] += f"（任务 #{audit['history_job']}）"
                     check.update(
                         cover=index,
                         width=asset.preview.width,
@@ -401,8 +505,8 @@ class CoverChecker:
                     source_language = str(
                         metadata.get(asset.url, {}).get("language") or ""
                     ).lower()
-                    chinese = item.language == "zh" or (
-                        item.language == "unknown"
+                    chinese = check['language'] == "zh" or (
+                        check['language'] == "unknown"
                         and source_language in CHINESE_LANGUAGES
                     )
                     if settings.cover_language == "zh" and not chinese and settings.cover_fallback != "original":
@@ -417,6 +521,8 @@ class CoverChecker:
                     and not settings.high_resolution
                     and any(row[1] == 0 for row in accepted)
                 ):
+                    break
+                if failure and not self.history:
                     break
             except ModelError as exc:
                 incomplete = redact_text(exc, limit=240)
@@ -454,6 +560,11 @@ class CoverChecker:
                 asset,
                 why,
             )
+            picked = next(c for c in decision.checks if c.get('cover') == index)
+            if picked.get('history_reused'):
+                decision.selection_reason += f"；已核对任务 #{picked['history_job']} 的同版同图记录"
+            elif picked.get('history_review'):
+                decision.selection_reason += f"；单图复核通过（原记录 #{picked['history_job']}）"
             if asset.preview.width > asset.preview.height:
                 decision.selection_reason += "（横版回退）"
         else:

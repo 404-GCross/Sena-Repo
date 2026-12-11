@@ -20,6 +20,7 @@ from models.root_directory import RootDirectory
 from schemas.agent import AgentSettings
 from services.agent.jobs import legacy_game_digest, scrape_game, start_item
 from services.agent.covers import CoverAsset, CoverDecision, PREVIOUS_COVER_POLICY_VERSION
+from services.agent.cover_history import CoverHistory
 from services.agent.game_scan import GameScanState
 from services.agent.images import image_preview
 from services.agent.providers import ModelClient, ModelHTTPError
@@ -276,6 +277,50 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
         await state.load('unused')
         self.assertFalse(state.image_due('cover'))
         self.assertFalse(state.image_due('background'))
+
+    async def test_rebuilt_game_uses_prior_catalog_identity_and_sha_not_old_local_id(self):
+        self.game.steam_id = self.game.cover_path = None
+        buf = io.BytesIO()
+        Image.new('RGB', (150, 200), 'green').save(buf, format='PNG')
+        content = buf.getvalue()
+        work = self.source.search.return_value[0]
+        work.cover_url = 'https://example.invalid/poster'
+        asset = CoverAsset(work.cover_url, content, image_preview(content))
+        old = AgentJob(kind='game', request={}, status='completed')
+        self.session.add(old)
+        await self.session.flush()
+        self.session.add(AgentResult(job_id=old.id, key='8888', status='applied', fingerprint='historical', summary='已写入', data={
+            'item_kind':'game', 'game_id':8888, 'source':'steam', 'name':work.title,
+            'cover_decision':{'source_id':'42','saved':0,'selected':0,'saved_sha256':asset.preview.digest},
+            'cover_checks':[{'cover':0,'sha256':asset.preview.digest,'identity_verified':True,'layout':'single_cover',
+                             'identity':'match','basis':'visible_title','printed_titles':['Edition'],'matched_titles':['Edition'],
+                             'language':'other','width':150,'height':200}]}))
+        await self.session.commit()
+        with patch('services.agent.covers.CoverChecker.load', new_callable=AsyncMock, return_value=asset) as fetch, \
+             patch.object(CoverHistory, 'load', wraps=CoverHistory.load) as load_history:
+            _, result = await self.scan()
+            self.assertEqual(result.data['cover_decision']['saved_sha256'], asset.preview.digest)
+            self.assertEqual(result.data['cover_checks'][0]['history_job'], old.id)
+            self.assertEqual(self.game.steam_id, '42')
+            self.assertEqual(Path(self.game.cover_path).read_bytes(), content)
+            next_run, _ = await self.scan()
+            self.assertEqual(next_run.job.calls, 0)
+            fetch.assert_awaited_once()
+            self.assertEqual(load_history.call_count, 1)
+
+    async def test_unbound_game_retries_identification_and_names_the_missing_evidence(self):
+        self.game.steam_id = self.game.cover_path = None
+        self.source.search.return_value = []
+        await self.session.commit()
+        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock), \
+             patch('services.agent.covers.CoverChecker.choose', new_callable=AsyncMock) as covers:
+            for _ in range(2):
+                runtime, record = await self.scan()
+                self.assertGreater(runtime.job.calls, 0)
+                self.assertEqual(record.status, 'validation_fallback')
+                self.assertIn('未取得资料源候选', record.summary)
+                self.assertIn('未进入封面选择', record.summary)
+            covers.assert_not_awaited()
 
     async def test_parallel_tools_receive_all_replies_before_inspected_image(self):
         job = AgentJob(kind='game', request={})

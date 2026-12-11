@@ -5,9 +5,10 @@ import dataclasses
 import re
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from services.agent.covers import CoverChecker, CoverDecision, _edition_markers, _title_keys, cover_title_index
+from services.agent.cover_history import CoverHistory
 from services.agent.providers import tool_spec
 from services.agent.runtime import AgentBudget, object_schema
 from services.scraper.base import ScraperResult
@@ -22,6 +23,10 @@ class Selection(BaseModel):
     translated_description: str = Field(default="", max_length=2000)
     evidence: str = Field(min_length=1, max_length=2000)
     platforms: dict[str, str] = Field(default_factory=dict)
+
+
+class SelectionError(ValueError):
+    """A metadata validation message that contains no model-generated text."""
 
 
 def _work_id(source, value):
@@ -195,32 +200,47 @@ class Catalog:
                 self.cover_checks.append({"source": source, "source_id": saved, "reason": "来源没有返回该作品 ID 的匹配记录"})
 
     async def choose_cover(self, original, context):
-        saved_ids = context.get("saved_ids", {})
-        matches = _anchor_matches(original, saved_ids)
+        stored = {k: v for k, v in context.get('saved_ids', {}).items() if v}
+        matches = _anchor_matches(original, stored)
         if not all(matches):
-            return CoverDecision(reason=anchor_conflict_reason(original, saved_ids))
+            return CoverDecision(reason=anchor_conflict_reason(original, stored))
 
-        primary = self.cover_target(original, self.covers(original), context)
+        lookup_ids = dict(stored)
+        can_lookup = bool(matches) or (not stored and bool(original.source_id))
+        if can_lookup:
+            # Only the selected scraper record supplies new lookup hints. They are
+            # not saved bindings and a secondary catalog must confirm the edition.
+            for source, ident in {**original.external_ids, original.source_name: original.source_id}.items():
+                key = 'vndb' if source == 'vndb_kana' else source
+                if key in {'vndb', 'bangumi', 'steam', 'nextmoe', 'hikarinagi'} and re.fullmatch('[1-9][0-9]*', _work_id(key, ident)):
+                    lookup_ids.setdefault(f'{key}_id', str(ident))
+
+        primary = self.cover_target(original, self.covers(original), {**context, 'saved_ids': lookup_ids})
         assessments = {}
         alternatives = []
-        remaining = self.bound_cover_sources(original, saved_ids)
+        remaining = self.bound_cover_sources(original, lookup_ids)
         recorded_scope = False
 
         async def bound_sources():
             nonlocal recorded_scope
-            if not matches:
+            if not can_lookup:
                 return
             if not recorded_scope:
                 recorded_scope = True
                 enabled = {'vndb' if s.source_name == 'vndb_kana' else s.source_name for s in self.scrapers}
                 primary_source = 'vndb' if original.source_name == 'vndb_kana' else original.source_name
                 for source in ('vndb', 'bangumi', 'steam', 'nextmoe', 'hikarinagi'):
-                    saved = _work_id(source, saved_ids.get(f'{source}_id'))
+                    saved = _work_id(source, lookup_ids.get(f'{source}_id'))
                     if source != primary_source and re.fullmatch(r'[1-9][0-9]*', saved) and source not in enabled:
                         self.cover_checks.append({'source': source, 'source_id': saved, 'reason': '来源未启用，未补查'})
             for work in alternatives:
                 yield work
             async for work in remaining:
+                source = 'vndb' if work.source_name == 'vndb_kana' else work.source_name
+                if not stored.get(f'{source}_id') and not alternate_target(work)[1]:
+                    self.cover_checks.append({'source': work.source_name, 'source_id': work.source_id,
+                                              'reason': '本轮候选提供的外部 ID 未获得同版本题名印证，未采用'})
+                    continue
                 alternatives.append(work)
                 yield work
 
@@ -254,6 +274,10 @@ class Catalog:
                 target, same_edition = alternate_target(work)
                 if not same_edition:
                     metadata = {url: {"language": value.get("language")} for url, value in metadata.items()}
+            if urls and self.runtime.settings.vision and getattr(self.runtime, 'session', None) is not None:
+                if getattr(self.runtime, 'cover_history', None) is None:
+                    self.runtime.cover_history = await CoverHistory.load(self.runtime.session, self.runtime.job.id)
+                self.cover_checker.history = self.runtime.cover_history
             decision = await self.cover_checker.choose(urls, metadata, preferred, target=target, assessments=assessments,
                                                        corroborate=corroborate if work is original else None)
             decision.source, decision.source_id = work.source_name, work.source_id
@@ -265,7 +289,7 @@ class Catalog:
         if best.asset is None and self.primary_lookup_issue:
             best.reason = self.primary_lookup_issue
         failures = [f'{original.source_name}: {best.reason}'] if best.reason else []
-        if self.runtime.settings.vision and matches and best.priority > 0:
+        if self.runtime.settings.vision and can_lookup and best.priority > 0:
             async for work in bound_sources():
                 candidate = await inspect(work)
                 if candidate.reason:
@@ -276,6 +300,8 @@ class Catalog:
                     break
         if best.asset is None and failures:
             best.reason = '；'.join(failures)
+        best.bindings = {key: _work_id(key.removesuffix('_id'), v) for key, v in lookup_ids.items()}
+        best.edition_title = original.title
         return best
 
     async def bound_artwork(self, source, saved_ids, *, cover_title=None):
@@ -413,10 +439,15 @@ class Catalog:
         }
 
     def selected(self, data):
-        selection = Selection.model_validate(data)
+        if not self.results:
+            raise SelectionError('作品识别未取得资料源候选，无法确认绑定；未进入封面选择')
+        try:
+            selection = Selection.model_validate(data)
+        except ValidationError:
+            raise SelectionError('作品选择缺少有效候选编号或匹配依据；未进入封面选择') from None
         self.selection = selection
         if selection.candidate >= len(self.results):
-            raise ValueError("未验证的候选")
+            raise SelectionError('模型选择的作品编号不在本次资料源候选中；未进入封面选择')
         result = dataclasses.replace(self.results[selection.candidate])
         if selection.title and selection.title in [result.title, *result.aliases]:
             result.title = selection.title
@@ -428,7 +459,7 @@ class Catalog:
         urls = self.covers(result)
         if selection.cover is not None:
             if selection.cover >= len(urls):
-                raise ValueError("未验证的封面")
+                raise SelectionError('模型推荐的封面编号不属于已选作品')
             result.cover_url = urls[selection.cover]
             if self.runtime.settings.cover_language == "zh":
                 metadata = result.cover_metadata.get(result.cover_url, {})

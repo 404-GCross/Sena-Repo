@@ -17,6 +17,7 @@ from models.agent import AgentJob, AgentResult
 from models.game import Game
 from schemas.agent import AgentSettings
 from services.agent.covers import CoverAsset, CoverChecker
+from services.agent.cover_history import CoverHistory
 from services.agent.images import image_preview
 from services.agent.jobs import scrape_game
 from services.agent.metadata import Catalog, select_metadata
@@ -301,6 +302,78 @@ class AgentCoverTests(unittest.IsolatedAsyncioTestCase):
         item.update(visible_title='Series', edition='')
         self.assertIsNone((await self.choose([url], {})).asset)
 
+    async def test_full_edition_in_either_language_can_confirm_a_nonconflicting_series_logo(self):
+        url = self.candidate('fine-days')
+        official = ['見上げてごらん、夜空の星を FINE DAYS', 'A Sky Full of Stars: FINE DAYS']
+        self.target.update(titles=official, edition_titles=official)
+        reply = assessments((0, 'single_cover', 'other'))
+        self.runtime.reason.return_value = reply
+        item = reply['covers'][0]
+        for main, other in [(official[0], 'A Sky Full of Stars'), ('A Sky Full of Stars', official[0])]:
+            item.update(visible_title=main, other_titles=[other])
+            pick = await self.choose([url], {})
+            self.assertEqual(pick.selected, 0)
+            self.assertEqual(pick.checks[0]['edition_lines'], [official[0]])
+            self.assertEqual(pick.checks[0]['series_lines'], ['A Sky Full of Stars'])
+        for main, other in [(official[0], 'A Sky Full of Stars 2'), (official[0], 'Unexplained text'),
+                            ('A Sky Full of Stars', ''), (official[0], '1+2 Full HD Remaster')]:
+            item.update(visible_title=main, other_titles=[other] if other else [])
+            self.assertIsNone((await self.choose([url], {})).asset)
+        self.assertTrue((await self.choose([url], {})).checks[0]['edition_conflict'])
+
+    async def test_history_restores_real_bytes_and_conflicts_get_one_separate_review(self):
+        a = self.candidate('saved')
+        b = self.candidate('disputed', 400, 600)
+        c = self.candidate('new', 410, 615)
+        saved = await self.checker.load(a)
+        disputed = await self.checker.load(b)
+        history = CoverHistory()
+        for asset in [saved, disputed]:
+            sha = asset.preview.digest
+            record = dict(assessments((3, 'single_cover', 'other'))['covers'][0], sha256=sha,
+                          printed_titles=['Original Game'], matched_titles=['Original Game'], identity_verified=True,
+                          width=asset.preview.width, height=asset.preview.height)
+            history.observe(238, 'steam', 'Original Game', {'source_id': '1', 'saved': 3, 'saved_sha256': sha}, [record])
+        history.observe(245, 'steam', 'Original Game', {'source_id': '1', 'saved': None},
+                        [{'sha256': disputed.preview.digest, 'identity':'mismatch'}])
+        self.target.update(source='steam', saved_ids={'steam_id': '1'})
+        self.checker.history = history
+        self.runtime.reason.side_effect = [assessments((1, 'single_cover', 'zh')), assessments((2, 'collage', 'zh'))]
+        pick = await self.choose([a,b,c], {})
+        self.assertEqual(pick.asset.data, self.payloads[a])
+        self.assertTrue(pick.checks[0]['history_reused'])
+        self.assertEqual(pick.checks[1]['conflict_job'], 245)
+        self.assertIn('冲突', pick.checks[1]['rejection'])
+        self.assertEqual([len(call.kwargs['images']) for call in self.runtime.reason.await_args_list], [1, 1])
+        self.runtime.settings.cover_fallback = 'keep'
+        self.assertIsNone((await self.choose([a], {})).asset)
+        self.assertEqual(self.runtime.reason.await_count, 2)
+
+    async def test_legacy_or_changed_binding_requires_a_new_read_and_another_id_has_no_hit(self):
+        url = self.candidate('old')
+        asset = await self.checker.load(url)
+        sha = asset.preview.digest
+        record = dict(assessments((0, 'single_cover', 'zh'))['covers'][0], sha256=sha, width=600,
+                      height=900, identity_verified=True)
+        decision = {'source_id': '1', 'saved': 0, 'saved_sha256': sha}
+        history = CoverHistory()
+        self.target.update(source='steam', saved_ids={'vndb_id':'v11'})
+        self.checker.history = history
+        self.runtime.reason.return_value = assessments((0, 'single_cover', 'zh'))
+        history.observe(100,'steam','Original Game',decision,[record])
+        outcome = await self.choose([url], {})
+        self.assertIn('转录', outcome.checks[0]['history_review'])
+        self.assertEqual(outcome.selected, 0)
+        decision['bindings'] = {'vndb_id': '22'}
+        record.update(matched_titles=['Original Game'], printed_titles=['Original Game'])
+        history.observe(110,'steam','Original Game',decision,[record])
+        outcome = await self.choose([url], {})
+        self.assertIn('绑定', outcome.checks[0]['history_review'])
+        self.target.update(source_id='2')
+        outcome = await self.choose([url], {})
+        self.assertNotIn('history_job', outcome.checks[0])
+        self.assertEqual(self.runtime.reason.await_count, 3)
+
     def test_nextmoe_provides_original_and_authored_localized_titles_for_cover_verification(self):
         result = _parse_work({'id': '10', 'display_name': 'パルフェリメイク', 'latin': 'Parfait Remake',
                               'localized': {'zh': '帕露菲重制版', 'en': {'value': 'Invented', 'is_machine': True}}})
@@ -420,6 +493,38 @@ class AgentCoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await catalog.bound_artwork('nextmoe', ids, cover_title='Edition 2'))
         self.assertIn('steam', catalog.artwork_conflict)
         steam.search.assert_awaited_once_with('20')
+        await catalog.close()
+
+    async def test_first_scan_uses_selected_source_refs_before_saving_metadata(self):
+        primary = ScraperResult(title='Game: Route B', source_name='nextmoe', source_id='10',
+                                external_ids={'steam': '20', 'vndb': 'v123'})
+        alternate = ScraperResult(title=primary.title, source_name='steam', source_id='20',
+                                  external_ids={'nextmoe': '10'}, cover_url=self.candidate('bound'))
+        steam = SimpleNamespace(source_name='steam', search=AsyncMock(return_value=[alternate]), close=AsyncMock())
+        with patch('services.agent.metadata._build_scrapers', return_value=[steam]):
+            catalog = Catalog(self.config, None, self.runtime)
+        catalog.cover_checker = self.checker
+        catalog.selection = SimpleNamespace(cover=None)
+        verdict = assessments((0, 'single_cover', 'zh'))
+        verdict['covers'][0]['visible_title'] = primary.title
+        self.runtime.reason.return_value = verdict
+        stored = {'steam_id': None}
+        found = await catalog.choose_cover(primary, {'saved_ids': stored})
+        self.assertEqual((found.source, found.asset.url), ('steam', alternate.cover_url))
+        self.assertEqual(stored, {'steam_id': None})
+        self.assertTrue(any('未启用' in c['reason'] and c['source']=='vndb' for c in catalog.cover_checks))
+        steam.search.assert_awaited_once_with('20')
+        self.runtime.reason.reset_mock()
+        alternate.title = 'Game: Route A'
+        self.assertIsNone((await catalog.choose_cover(primary, {})).asset)
+        self.runtime.reason.assert_not_awaited()
+        alternate.title = primary.title
+        alternate.external_ids = {'nextmoe': '99'}
+        self.assertIsNone((await catalog.choose_cover(primary, {})).asset)
+        self.runtime.reason.assert_not_awaited()
+        previous = steam.search.await_count
+        self.assertIsNone((await catalog.choose_cover(primary, {'saved_ids': {'steam_id':'999'}})).asset)
+        self.assertEqual(steam.search.await_count, previous)
         await catalog.close()
 
     async def test_selection_is_checked_even_if_model_did_not_inspect_the_cover(self):

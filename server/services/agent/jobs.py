@@ -24,9 +24,9 @@ from models.game import Game, GameVersion, PlatformCategory
 from models.root_directory import RootDirectory
 from services.agent.inventory import inventory, inspect_file, relative_path
 from services.agent.game_scan import GameScanState, ModelAttempts, ModelCooldown, RECHECK_SECONDS
-from services.agent.metadata import Catalog, select_metadata, _anchor_matches, anchor_conflict_reason
+from services.agent.metadata import Catalog, SelectionError, select_metadata, _anchor_matches, anchor_conflict_reason
 from services.library_identity import ID_FIELDS, matches_source_titles, reconcile_library
-from services.agent.covers import COVER_POLICY_VERSION, PREVIOUS_COVER_POLICY_VERSION
+from services.agent.covers import COVER_POLICY_VERSION, LEGACY_IMAGE_POLICY
 from services.agent.nsfw import inspect_game_images
 from services.agent.providers import ModelError, tool_spec
 from services.agent.runtime import (
@@ -70,6 +70,8 @@ def fallback_details(error):
         return "budget_fallback", f"{error}；本项转常规流程，不代表无法识别"
     if isinstance(error, ModelError):
         return "model_fallback", f"{error}；本项转常规流程"
+    if isinstance(error, SelectionError):
+        return 'validation_fallback', f'{error}；本项转常规流程'
     if isinstance(error, ValueError):
         return "validation_fallback", "智能体结果未通过校验，本项转常规流程"
     return (
@@ -205,6 +207,9 @@ async def record(runtime, key, digest, status, summary, data=None):
     )
     runtime.job.message = summary[:500]
     await runtime.session.commit()
+    history = getattr(runtime, 'cover_history', None)
+    if history is not None and 'cover_decision' in data:
+        history.observe(runtime.job.id, data.get('source'), data.get('name'), data['cover_decision'], data.get('cover_checks'), status)
 
 
 async def start_item(runtime, kind, key, name):
@@ -576,7 +581,7 @@ async def check_game_nsfw(runtime, game, client, config):
 def legacy_game_digest(game, versions, settings):
     state = [
         *([settings.background_preference] if not game.bg_path or settings.update_mode == "overwrite" else []),
-        PREVIOUS_COVER_POLICY_VERSION
+        LEGACY_IMAGE_POLICY
         if settings.portrait
         and (not game.cover_path or settings.update_mode == "overwrite")
         else "single-portrait-v1",
@@ -639,7 +644,10 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
             await record(runtime, game.id, digest, 'skipped', '已锁定或已移除，保留原资料')
             return
         retry_text = scan.data.get('metadata_retry_at')
-        if scan.data.get('metadata') == scan.metadata_key() and not (retry_text and (scan.forced or time.time() >= retry_text)):
+        # A missing cover cannot be retried by ID before the work is bound.
+        missing_identity = not scan.image_reference('cover') and not any(getattr(game, field) for field in ID_FIELDS)
+        if (not missing_identity and scan.data.get('metadata') == scan.metadata_key()
+                and not (retry_text and (scan.forced or time.time() >= retry_text))):
             runtime.scan_counts['metadata_reused'] += 1
             await scan.platforms(platforms)
             await _reuse_game(runtime, game, client, config, scan)
@@ -835,6 +843,7 @@ def _cover_audit(job_id, game_id, work, decision, recommended, written, reason):
                 decision.selected, written, redact_text(reason, limit=400))
     return {
         'policy': COVER_POLICY_VERSION, 'source_id': work.source_id,
+        'edition_title': decision.edition_title, 'bindings': decision.bindings,
         'selected_source': decision.source if decision.asset else None,
         'selected_source_id': decision.source_id if decision.asset else None,
         'orientation': ('landscape' if preview.width > preview.height else 'portrait') if preview else None,
