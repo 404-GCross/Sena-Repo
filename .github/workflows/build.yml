@@ -82,6 +82,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Ensure unzip is available for the Flutter SDK
+        shell: bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
+
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.44.8"
@@ -208,6 +212,10 @@ jobs:
           $pkgVer = $env:PACKAGE_VERSION
           (Get-Content pubspec.yaml) -replace '^version: .+', "version: $pkgVer" | Set-Content pubspec.yaml
           (Get-Content lib\utils\version.dart) -replace 'const appVersion = ".*"', "const appVersion = ""$ver""" | Set-Content lib\utils\version.dart
+
+      - name: Ensure unzip is available for the Flutter SDK
+        shell: bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
 
       - uses: subosito/flutter-action@v2
         with:

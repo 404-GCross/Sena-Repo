@@ -92,6 +92,9 @@ jobs:
       - name: Resolve version
         shell: bash
         run: bash ../.github/scripts/resolve_release_version.sh
+      - name: Ensure unzip is available for the Flutter SDK
+        shell: bash
+        run: command -v unzip >/dev/null || choco install unzip -y --no-progress
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: "3.44.8"
