@@ -5,8 +5,10 @@ import '../widgets/task_progress_actions.dart';
 import '../widgets/dialog_picker.dart';
 import '../widgets/agent_result_view.dart';
 
+import '../services/agent_result_reader.dart';
 import '../services/agent_service.dart';
 import '../services/api_client.dart';
+import '../services/logger_service.dart';
 import '../utils/theme_utils.dart';
 import '../widgets/feedback_dialog.dart';
 
@@ -562,7 +564,8 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
     'nsfw_unknown',
   };
   late final service = AgentService(widget.api);
-  List<dynamic> rows = [];
+  final resultReader = AgentResultReader(LoggerService());
+  List<Map> rows = [];
   Map<String, dynamic>? job;
   String? error;
   bool review = false, loading = false;
@@ -597,10 +600,11 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
       if (mounted && version == requestVersion) {
         setState(() {
           if (widget.jobId == null) {
-            rows = data as List;
+            rows = (data as List).whereType<Map>().toList();
           } else {
-            job = Map<String, dynamic>.from(data);
-            rows = (job!['items'] ?? job!['results'] ?? []) as List;
+            final next = Map<String, dynamic>.from(data);
+            rows = resultReader.read(widget.jobId!, next);
+            job = next;
             bucket = job!['bucket'] as String? ?? bucket;
             offset = job!['offset'] as int? ?? offset;
             if (!taskActive(job!['status'])) {
@@ -649,6 +653,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
         'cancelled': '已停止',
         'failed': '失败',
         'interrupted': '已中断',
+        'invalid': '记录异常',
         'review': '待处理',
         'nsfw_enabled': '已自动开启 NSFW',
         'nsfw_checked': '图片检测完成',
@@ -674,9 +679,12 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
       }[value] ??
       '$value';
 
+  bool canIgnore(Map row) =>
+      row['id'] is int && reviewStatuses.contains(row['status']);
+
   String resultSummary(Map row) {
-    final summary = '${row['summary']}';
-    final groups = (row['data'] as Map?)?['groups'];
+    final summary = '${row['summary'] ?? ''}';
+    final groups = row['data']?['groups'];
     if (row['status'] == 'identified' && groups is List && groups.isNotEmpty &&
         summary.contains('未确定内容交给常规扫描')) {
       return '已识别 ${groups.length} 组游戏';
@@ -685,32 +693,37 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
   }
 
   Widget resultDetails(Map row) {
-    final data = row['data'] as Map? ?? {};
-    final patch = data['patch'] as Map?;
+    final data = row['data'];
+    if (data is! Map) return const SizedBox.shrink();
+    final patch = data['patch'];
     return Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (patch != null) ...[
+            if (patch is Map) ...[
               Text('${patch['game_name'] ?? '未匹配'}', style: AppText.title),
               Text('Steam AppID：${patch['app_id'] ?? '待确认'}'),
               const SizedBox(height: 10),
-              SelectableText(
-                  '复制源目录：${patch['patch_dir'] ?? ''}\n游戏内目标：${(patch['target_dir'] ?? '').toString().isEmpty ? '游戏根目录' : patch['target_dir']}'),
+              SelectionArea(
+                child: Text(
+                    '复制源目录：${patch['patch_dir'] ?? ''}\n游戏内目标：${(patch['target_dir'] ?? '').toString().isEmpty ? '游戏根目录' : patch['target_dir']}'),
+              ),
               Text(
                   '安装配置：${patch['manifest_status'] == 'confirmed' ? '已确认（安装前客户端仍会校验）' : '待配置，请到补丁管理页补充'}'),
             ] else ...[
               if (data['name'] != null) Text('${data['name']}'),
               if (data['source'] != null) Text('资料来源：${data['source']}'),
-              for (final group in data['groups'] as List? ?? [])
-                ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text('${group['name']}'),
-                    subtitle: Text(
-                        '${group['source']} · ${group['evidence']}${group['directory_only'] == true ? '\n散装目录条目，尚无压缩包下载版本' : ''}')),
-              for (final file in data['files'] as List? ?? [])
-                SelectableText('$file'),
+              if (data['groups'] case final List groups)
+                for (final group in groups.whereType<Map>())
+                  ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('${group['name'] ?? ''}'),
+                      subtitle: Text(
+                          '${group['source'] ?? ''} · ${group['evidence'] ?? ''}${group['directory_only'] == true ? '\n散装目录条目，尚无压缩包下载版本' : ''}')),
+              if (data['files'] case final List files)
+                for (final file in files.whereType<String>())
+                  SelectionArea(child: Text(file)),
             ],
           ],
         ));
@@ -730,7 +743,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
     if (job?.containsKey('item_counts') == true) {
       final id = widget.jobId!;
       return AgentResultView(
-        job: job!, items: rows.cast<Map>(), bucket: bucket, offset: offset,
+        job: job!, items: rows, bucket: bucket, offset: offset,
         loading: loading, busy: acting, onPage: selectPage,
         refresh: () => load(replace: true),
         control: TaskControl(widget.api, '/api/agent/jobs/$id', '/api/agent/jobs/$id/cancel', id),
@@ -783,12 +796,11 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
                   });
                   load();
                 }),
-            if (rows.any((r) => reviewStatuses.contains(r['status'])))
+            if (rows.any(canIgnore))
               TextButton(
                   onPressed: () => action('/results/ignore', {
                         'ids': rows
-                            .where((r) =>
-                                reviewStatuses.contains(r['status']))
+                            .where(canIgnore)
                             .map((r) => r['id'])
                             .toList()
                       }),
@@ -809,11 +821,14 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
                               builder: (_) => AgentJobsScreen(
                                   api: widget.api, jobId: row['id'] as int))))
                   : ExpansionTile(
-                      title: Text(resultSummary(row as Map)),
-                      subtitle: Text('${label(row['status'])} · ${row['key']}'),
+                      key: row['id'] is int
+                          ? PageStorageKey('record:${widget.jobId}:$review:${row['id']}')
+                          : null,
+                      title: Text(resultSummary(row)),
+                      subtitle: Text('${label(row['status'])} · ${row['key'] ?? ''}'),
                       children: [
-                          resultDetails(row as Map),
-                          if (reviewStatuses.contains(row['status']))
+                          resultDetails(row),
+                          if (canIgnore(row))
                             TextButton(
                                 onPressed: () =>
                                     action('/results/${row['id']}/ignore'),

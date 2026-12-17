@@ -39,11 +39,19 @@ class AgentResultView extends StatelessWidget {
   final Set<String> reviewStatuses;
   final Widget Function(Map) recordDetails;
 
-  int count(String state) => (job['item_counts'] as Map)[state] as int? ?? 0;
+  int _number(Object? value, [int fallback = 0]) =>
+      value is int ? value : fallback;
+
+  int count(String state) {
+    final counts = job['item_counts'];
+    return counts is Map ? _number(counts[state]) : 0;
+  }
+
+  int get preparationFailures => _number(job['preparation_failed']);
   bool get active => taskActive(job['status']);
 
   Future<void> taskDetails(BuildContext context) async {
-    final preparation = job['preparation_count'] as int? ?? 0;
+    final preparation = _number(job['preparation_count']);
     final showRecords = await showDialog<bool>(
       context: context,
       builder: (ctx) => AppDialog(
@@ -67,7 +75,7 @@ class AgentResultView extends StatelessWidget {
               TextButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 child: Text(
-                  '目录与准备记录 $preparation 条 · ${job['preparation_failed']} 条待核实',
+                  '目录与准备记录 $preparation 条 · $preparationFailures 条待核实',
                 ),
               ),
           ],
@@ -78,8 +86,8 @@ class AgentResultView extends StatelessWidget {
   }
 
   Widget progress(BuildContext context) {
-    final current = job['current_item'] as Map?;
-    final total = job['item_total'] as int;
+    final current = job['current_item'] is Map ? job['current_item'] : null;
+    final total = _number(job['item_total'], items.length);
     final processed = count('success') + count('failed') + count('ignored');
     final status = job['status'];
     final heading = switch (status) {
@@ -179,10 +187,10 @@ class AgentResultView extends StatelessWidget {
                 ),
             ],
           ),
-          if ((job['preparation_failed'] as int? ?? 0) > 0)
+          if (preparationFailures > 0)
             TextButton(
               onPressed: () => onPage('preparation', 0),
-              child: Text('目录检查有 ${job['preparation_failed']} 条待核实 ›'),
+              child: Text('目录检查有 $preparationFailures 条待核实 ›'),
             ),
         ],
       ),
@@ -230,6 +238,37 @@ class AgentResultView extends StatelessWidget {
     );
   }
 
+  Widget coverChecks(Map record, int index, List<Map> checks) {
+    final id = record['id'];
+    return ExpansionTile(
+      key: PageStorageKey('covers:${id is int ? id : 'index:$index'}'),
+      title: const Text('候选封面与依据'),
+      children: [
+        for (final check in checks)
+          ListTile(
+            dense: true,
+            title: Text(
+              [
+                check['source'],
+                if (check['cover'] != null) '#${check['cover']}',
+                if (check['width'] != null && check['height'] != null)
+                  '${check['width']} × ${check['height']}',
+              ].whereType<String>().join(' · '),
+            ),
+            subtitle: SelectionArea(
+              child: Text(
+                [
+                  check['rejection'],
+                  check['reason'],
+                  if (check['printed_titles'] case final List titles) ...titles,
+                ].whereType<String>().join(' · '),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget entry(BuildContext context, Map item) {
     final cs = Theme.of(context).colorScheme;
     final (label, icon, color) = switch (item['state']) {
@@ -240,10 +279,14 @@ class AgentResultView extends StatelessWidget {
       'waiting' => ('等待中', Icons.schedule, cs.outline),
       _ => ('未完成', Icons.pause, cs.outline),
     };
-    final records = (item['records'] as List).cast<Map>();
+    final records = switch (item['records']) {
+      List values => values.whereType<Map>(),
+      _ => const <Map>[],
+    };
     final ids = [
       for (final r in records)
-        if (reviewStatuses.contains(r['status'])) r['id'] as int,
+        if (r['id'] case final int id when reviewStatuses.contains(r['status']))
+          id,
     ];
     return ExpansionTile(
       key: PageStorageKey('${job['id']}:$bucket:${item['key']}'),
@@ -258,13 +301,13 @@ class AgentResultView extends StatelessWidget {
         ),
       ),
       title: Text(
-        '${item['name']}',
+        '${item['name'] ?? item['key']}',
         style: AppText.section,
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
       ),
       subtitle: Text(
-        '$label · ${item['brief']}',
+        [label, item['brief']].whereType<String>().join(' · '),
         style: AppText.bodySmall,
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
@@ -272,40 +315,19 @@ class AgentResultView extends StatelessWidget {
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       expandedAlignment: Alignment.centerLeft,
       children: [
-        for (final r in records) ...[
+        // SelectableText would read the tile's saved expansion bool as a scroll offset.
+        for (final (index, r) in records.indexed) ...[
           Align(
             alignment: Alignment.centerLeft,
-            child: SelectableText(
-              '${statusLabel(r['status'])}：${r['summary'] ?? ''}',
+            child: SelectionArea(
+              child: Text('${statusLabel(r['status'])}：${r['summary'] ?? ''}'),
             ),
           ),
           recordDetails(r),
-          if (((r['data'] as Map?)?['cover_checks'] as List? ?? []).isNotEmpty)
-            ExpansionTile(
-              title: const Text('候选封面与依据'),
-              children: [
-                for (final c
-                    in (r['data']['cover_checks'] as List).whereType<Map>())
-                  ListTile(
-                    dense: true,
-                    title: Text(
-                      [
-                        c['source'],
-                        if (c['cover'] != null) '#${c['cover']}',
-                        if (c['width'] != null)
-                          '${c['width']} × ${c['height']}',
-                      ].whereType<String>().join(' · '),
-                    ),
-                    subtitle: SelectableText(
-                      [
-                        c['rejection'],
-                        c['reason'],
-                        ...(c['printed_titles'] as List? ?? []),
-                      ].whereType<String>().join(' · '),
-                    ),
-                  ),
-              ],
-            ),
+          if (r['data'] case {
+            'cover_checks': final List<Map> checks,
+          } when checks.isNotEmpty)
+            coverChecks(r, index, checks),
         ],
         if (records.isEmpty)
           Text(item['state'] == 'scanning' ? '${job['message']}' : '尚无处理记录'),
@@ -325,7 +347,7 @@ class AgentResultView extends StatelessWidget {
         bucket == 'all' &&
         successes.isNotEmpty &&
         successes.length < items.length;
-    final pageSize = job['page_size'] as int;
+    final pageSize = _number(job['page_size'], 30);
     return Scaffold(
       appBar: AppBar(
         title: const Text('分析结果'),
@@ -363,7 +385,7 @@ class AgentResultView extends StatelessWidget {
                           loading
                               ? '读取中…'
                               : bucket == 'scanning' &&
-                                    job['current_item'] != null
+                                    job['current_item'] is Map
                               ? '正在扫描目录：${job['current_item']['name']}'
                               : bucket == 'failed'
                               ? '暂无失败条目'
@@ -377,7 +399,9 @@ class AgentResultView extends StatelessWidget {
                         entry(context, row),
                     if (collapse)
                       ExpansionTile(
-                        key: PageStorageKey('success:${job['id']}:$offset'),
+                        key: PageStorageKey(
+                          'success:${job['id']}:$bucket:$offset',
+                        ),
                         title: Text(
                           '${job['has_more'] == true || offset > 0 ? '本页' : '已'}成功 ${successes.length} 项',
                         ),

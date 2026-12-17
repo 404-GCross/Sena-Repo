@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sena_repo/models/log_models.dart';
+import 'package:sena_repo/services/agent_result_reader.dart';
 import 'package:sena_repo/services/agent_service.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/logger_service.dart';
@@ -37,6 +38,28 @@ void main() {
   tearDown(() async {
     await logger.flush();
     await root.delete(recursive: true);
+  });
+
+  test('malformed agent results are isolated and logged once per change', () async {
+    final reader = AgentResultReader(logger);
+    final page = {
+      'items': [
+        {'key': 'private-directory', 'records': 'private payload'},
+        {'key': '2', 'records': [{'status': 'cached', 'summary': '保留记录'}]},
+      ],
+    };
+    final rows = reader.read(7, page);
+    expect(rows.first['records'].single['summary'], '该条记录解析失败');
+    expect(rows.last['records'].single['summary'], '保留记录');
+    reader.read(7, page);
+    await logger.flush();
+    final entries = await logger.readEntries(access, (await logger.listFiles(access)).single);
+    final warning = entries.single;
+    expect(warning.event, 'agent.results.invalid');
+    expect(warning.taskId, '7');
+    expect(warning.fields['invalid_fields'], ['records']);
+    expect(warning.visibility, LogVisibility.management);
+    expect(warning.raw, isNot(contains('private')));
   });
 
   test(
