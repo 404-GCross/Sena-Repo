@@ -29,6 +29,7 @@ import "../utils/local_dirs.dart";
 import "../utils/theme_utils.dart";
 import "../widgets/app_shell.dart";
 import "../widgets/game_description.dart";
+import '../widgets/library_cover.dart';
 import "../widgets/nsfw_image.dart";
 import "game_edit_screen.dart";
 
@@ -38,7 +39,36 @@ Future<void> _showDialog(BuildContext ctx, String title, String msg) =>
 
 class GameDetailScreen extends StatefulWidget {
   final int gameId;
-  const GameDetailScreen({super.key, required this.gameId});
+  final GameSummary? summary;
+  final Future<GameDetail?>? _initial;
+
+  const GameDetailScreen({super.key, required this.gameId})
+      : summary = null, _initial = null;
+
+  GameDetailScreen._fromLibrary(GameSummary game, ApiClient api)
+      : gameId = game.id, summary = game, _initial = _fetch(api, game.id);
+
+  static Future<void> open(BuildContext context, GameSummary game) {
+    final screen = GameDetailScreen._fromLibrary(
+      game,
+      context.read<GameProvider>().api,
+    );
+    return Navigator.push<void>(
+      context,
+      MaterialPageRoute(builder: (_) => screen),
+    );
+  }
+
+  static Future<GameDetail?> _fetch(ApiClient api, int id) async {
+    final scope = api.sessionScope;
+    try {
+      final result = await api.getGame(id);
+      return scope == api.sessionScope ? result : null;
+    } catch (error) {
+      LoggerService().warn('读取游戏详情失败: game=$id reason=${error.runtimeType}');
+      return null;
+    }
+  }
 
   @override
   State<GameDetailScreen> createState() => _GameDetailScreenState();
@@ -93,7 +123,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    unawaited(_load(widget._initial));
   }
 
   @override
@@ -127,55 +157,104 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load([Future<GameDetail?>? initial]) async {
     if (!mounted) return;
-    setState(() => _isLoading = true);
-    try {
-      final game = await _api.getGame(widget.gameId);
-      if (mounted)
-        setState(() {
-          _game = game;
-          _isLoading = false;
-          _refreshKey++;
-          _revealedSpoilerTags.clear();
-        });
-    } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
+    if (!_isLoading) setState(() => _isLoading = true);
+    final game = await (initial ?? GameDetailScreen._fetch(_api, widget.gameId));
+    if (!mounted) return;
+    setState(() {
+      _game = game;
+      _isLoading = false;
+      _refreshKey++;
+      _revealedSpoilerTags.clear();
+    });
+  }
+
+  Widget _cover(GameDetail? game) {
+    final summary = widget.summary;
+    if (summary != null &&
+        _refreshKey <= 1 &&
+        (game == null ||
+            (summary.id == game.id &&
+                summary.coverPath == game.coverPath &&
+                summary.isNsfw == game.isNsfw))) {
+      return LibraryCover(
+        game: summary,
+        baseUrl: _baseUrl,
+        placeholder: (_) => _coverPlaceholder(),
+      );
     }
+    if (game == null || game.coverPath?.isNotEmpty != true) {
+      return _coverPlaceholder();
+    }
+    final name = game.coverPath!.split(RegExp(r'[/\\]')).last;
+    final url = Uri.parse(_baseUrl).replace(
+      pathSegments: ['api', 'files', 'covers', name],
+      queryParameters: {'t': '${game.updatedAt}-$_refreshKey'},
+    ).toString();
+    return NsfwImage(
+      isNsfw: game.isNsfw,
+      child: Image.network(
+        url,
+        headers: mediaHeadersFor(url),
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => _coverPlaceholder(),
+      ),
+    );
+  }
+
+  Widget _mobileHero(GameDetail? game, bool wide) {
+    final path = game?.bgPath;
+    return AnimatedSize(
+      alignment: Alignment.topCenter,
+      curve: AppMotion.curve,
+      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
+      child: game != null && (path == null || path.isEmpty)
+          ? const SizedBox(width: double.infinity)
+          : Padding(
+              padding: EdgeInsets.fromLTRB(wide ? 16 : 0, wide ? 12 : 0, wide ? 16 : 0, 0),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(wide ? 14 : 0),
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: ColoredBox(
+                    color: cardBg(context),
+                    child: game == null ? null : _background(game),
+                  ),
+                ),
+              ),
+            ),
+    );
+  }
+
+  Widget _background(GameDetail game, {bool desktop = false}) {
+    final name = game.bgPath!.split(RegExp(r'[/\\]')).last;
+    final url = Uri.parse(_baseUrl).replace(
+      pathSegments: ['api', 'files', 'backgrounds', name],
+      queryParameters: {'t': '${game.updatedAt}-$_refreshKey'},
+    ).toString();
+    return NsfwImage(
+      isNsfw: game.isNsfw,
+      child: Image.network(
+        url,
+        key: ValueKey((game.id, name, game.isNsfw)),
+        headers: mediaHeadersFor(url),
+        width: double.infinity,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => desktop ? _desktopMediaPlaceholder() : const SizedBox.shrink(),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) {
-      return AppScaffold(
-        title: "加载中",
-        subtitle: "正在读取游戏详情",
-        leading: const Icon(Icons.videogame_asset_outlined, size: 24),
-        child: AppMotion.reveal(
-          context,
-          const AppStateView.loading(title: "正在加载游戏详情"),
-          loading: true,
-        ),
-      );
-    }
     final game = _game;
-    if (game == null)
-      return const AppScaffold(
-        title: "错误",
-        subtitle: "无法打开游戏详情",
-        leading: Icon(Icons.error_outline, size: 24),
-        child: AppStateView(
-          icon: Icons.search_off_outlined,
-          title: "游戏未找到",
-          message: "该条目可能已被删除或服务器暂时无法返回详情",
-        ),
-      );
-
-    final hasCover = game.coverPath != null && game.coverPath!.isNotEmpty;
-    final cs = Theme.of(context).colorScheme;
+    final summary = widget.summary;
+    final name = game?.name ?? summary?.name ?? '游戏详情';
 
     return AppScaffold(
-      title: game.name,
+      title: name,
       subtitle: "游戏详情、资源和下载操作",
       leading: const Icon(Icons.videogame_asset_outlined, size: 24),
       scrollable: false,
@@ -185,24 +264,49 @@ class _GameDetailScreenState extends State<GameDetailScreen>
         AppActionButton(
           icon: Icons.edit_outlined,
           label: "编辑",
-          onPressed: () async {
+          onPressed: game == null || _isLoading ? null : () async {
             final isAdmin = await _refreshIsAdmin();
+            if (!context.mounted) return;
             if (!isAdmin) {
-              if (mounted) await showPermissionFeedback(context, '编辑游戏');
+              await showPermissionFeedback(context, '编辑游戏');
               return;
             }
             final changed = await Navigator.push<bool>(
               context,
               MaterialPageRoute(builder: (_) => GameEditScreen(game: game)),
             );
-            if (changed == true) {
+            if (changed == true && context.mounted) {
               unawaited(context.read<GameProvider>().refreshGames());
               _load();
             }
           },
         ),
       ],
-      child: AppMotion.reveal(context, SingleChildScrollView(
+      child: _body(game, name),
+    );
+  }
+
+  Widget _body(GameDetail? game, String name) {
+    if (game == null && !_isLoading) {
+      return AppStateView(
+        icon: Icons.search_off_outlined,
+        title: '无法读取游戏详情',
+        message: '该条目可能已被删除或服务器暂时无法返回详情',
+        action: FilledButton(onPressed: () => _load(), child: const Text('重试')),
+      );
+    }
+    final summary = widget.summary;
+    if (game == null && summary == null) {
+      return const PagePending(label: '正在读取游戏详情');
+    }
+    final company = game == null
+        ? summary?.companyName ?? summary?.developer
+        : game.companyName ?? game.developer;
+    final hasCover = (game == null ? summary?.coverPath : game.coverPath)?.isNotEmpty == true;
+    final cs = Theme.of(context).colorScheme;
+    return AbsorbPointer(
+      absorbing: _isLoading && game != null,
+      child: SingleChildScrollView(
         padding: const EdgeInsets.only(bottom: 32),
         child: Center(
           child: ConstrainedBox(
@@ -220,33 +324,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                 final coverH = coverW * 1.4;
                 return Column(
                   children: [
-                    // ── Hero banner (landscape, 16:9) ──
-                    if (game.bgPath != null && game.bgPath!.isNotEmpty)
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          wide ? 16 : 0,
-                          wide ? 12 : 0,
-                          wide ? 16 : 0,
-                          0,
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(wide ? 14 : 0),
-                          child: AspectRatio(
-                            aspectRatio: 16 / 9,
-                            child: NsfwImage(
-                              isNsfw: game.isNsfw,
-                              child: Image.network(
-                                "$_baseUrl/api/files/backgrounds/${game.bgPath!.split("/").last}?t=$_refreshKey",
-                                headers: mediaHeadersFor(_baseUrl),
-                                width: double.infinity,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) =>
-                                    const SizedBox.shrink(),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
+                    _mobileHero(game, wide),
                     // ── Header ──
                     Padding(
                       padding: EdgeInsets.fromLTRB(
@@ -265,14 +343,14 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                         CrossAxisAlignment.start,
                                     children: [
                                       Text(
-                                        game.name,
-                                        style: TextStyle(
+                                        name,
+                                        style: const TextStyle(
                                           fontSize: 28,
                                           fontWeight: FontWeight.bold,
                                           height: 1.2,
                                         ),
                                       ),
-                                      if (game.companyName != null) ...[
+                                      if (company != null) ...[
                                         const SizedBox(height: 6),
                                         Row(
                                           children: [
@@ -282,18 +360,20 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                               color: subTextColor(context),
                                             ),
                                             const SizedBox(width: 6),
-                                            Text(
-                                              game.companyName!,
+                                            Expanded(child: Text(
+                                              company,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
                                               style: TextStyle(
                                                 fontSize: 16,
                                                 color: subTextColor(context),
                                               ),
-                                            ),
+                                            )),
                                           ],
                                         ),
                                       ],
                                       const SizedBox(height: 16),
-                                      if (game.versions.isNotEmpty)
+                                      if (game != null && game.versions.isNotEmpty)
                                         FilledButton.icon(
                                           onPressed: () =>
                                               _showDownloadDialog(game),
@@ -342,18 +422,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                   ),
                                   child: ClipRRect(
                                     borderRadius: BorderRadius.circular(14),
-                                    child: hasCover
-                                        ? NsfwImage(
-                                            isNsfw: game.isNsfw,
-                                            child: Image.network(
-                                              "$_baseUrl/api/files/covers${game.coverPath!}?t=$_refreshKey",
-                                              headers: mediaHeadersFor(_baseUrl),
-                                              fit: BoxFit.cover,
-                                              errorBuilder: (_, __, ___) =>
-                                                  _coverPlaceholder(),
-                                            ),
-                                          )
-                                        : _coverPlaceholder(),
+                                    child: _cover(game),
                                   ),
                                 ),
                               ],
@@ -385,22 +454,13 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                       ),
                                       child: ClipRRect(
                                         borderRadius: BorderRadius.circular(14),
-                                        child: NsfwImage(
-                                          isNsfw: game.isNsfw,
-                                          child: Image.network(
-                                            "$_baseUrl/api/files/covers${game.coverPath!}?t=$_refreshKey",
-                                            headers: mediaHeadersFor(_baseUrl),
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, __, ___) =>
-                                                _coverPlaceholder(),
-                                          ),
-                                        ),
+                                        child: _cover(game),
                                       ),
                                     ),
                                   ),
                                 const SizedBox(height: 10),
                                 Text(
-                                  game.name,
+                                  name,
                                   textAlign: TextAlign.center,
                                   style: const TextStyle(
                                     fontSize: 20,
@@ -408,10 +468,10 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                     height: 1.2,
                                   ),
                                 ),
-                                if (game.companyName != null) ...[
+                                if (company != null) ...[
                                   const SizedBox(height: 4),
                                   Text(
-                                    game.companyName!,
+                                    company,
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       fontSize: 14,
@@ -419,7 +479,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                                     ),
                                   ),
                                 ],
-                                if (game.versions.isNotEmpty) ...[
+                                if (game != null && game.versions.isNotEmpty) ...[
                                   const SizedBox(height: 12),
                                   Center(
                                     child: FilledButton.icon(
@@ -444,6 +504,9 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                     ),
 
                     // ── Body: responsive ──
+                    if (game == null)
+                      const PagePending(label: '正在读取游戏详情')
+                    else
                     Padding(
                       padding: EdgeInsets.fromLTRB(
                         wide ? 32 : 8,
@@ -837,11 +900,11 @@ class _GameDetailScreenState extends State<GameDetailScreen>
             ),
           ),
         ),
-      )),
+      ),
     );
   }
 
-  Widget _buildDesktopDetail(GameDetail game) {
+  Widget _buildDesktopDetail(GameDetail? game) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 0),
       child: Column(
@@ -869,6 +932,9 @@ class _GameDetailScreenState extends State<GameDetailScreen>
           const SizedBox(height: 30),
           Divider(height: 1, color: cardBorder(context)),
           const SizedBox(height: 28),
+          if (game == null)
+            const PagePending(label: '正在读取游戏详情')
+          else
           LayoutBuilder(
             builder: (context, constraints) {
               final compact = constraints.maxWidth < 1000;
@@ -897,8 +963,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     );
   }
 
-  Widget _desktopHero(GameDetail game) {
-    final hasBackground = game.bgPath?.isNotEmpty == true;
+  Widget _desktopHero(GameDetail? game) {
     return AspectRatio(
       aspectRatio: 16 / 9,
       child: Container(
@@ -915,19 +980,11 @@ class _GameDetailScreenState extends State<GameDetailScreen>
             ),
           ],
         ),
-        child: hasBackground
-            ? NsfwImage(
-                isNsfw: game.isNsfw,
-                child: Image.network(
-                  "$_baseUrl/api/files/backgrounds/${game.bgPath!.split("/").last}?t=$_refreshKey",
-                  headers: mediaHeadersFor(_baseUrl),
-                  fit: BoxFit.cover,
-                  width: double.infinity,
-                  height: double.infinity,
-                  errorBuilder: (_, __, ___) => _desktopMediaPlaceholder(),
-                ),
-              )
-            : _desktopMediaPlaceholder(),
+        child: game == null
+            ? null
+            : game.bgPath?.isNotEmpty == true
+                ? _background(game, desktop: true)
+                : _desktopMediaPlaceholder(),
       ),
     );
   }
@@ -945,13 +1002,9 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     );
   }
 
-  Widget _desktopIdentity(GameDetail game, {required bool compact}) {
-    final hasCover = game.coverPath?.isNotEmpty == true;
-    final studio = game.companyName?.isNotEmpty == true
-        ? game.companyName!
-        : game.developer?.isNotEmpty == true
-            ? game.developer!
-            : null;
+  Widget _desktopIdentity(GameDetail? game, {required bool compact}) {
+    final company = game == null ? widget.summary?.companyName : game.companyName;
+    final studio = company?.isNotEmpty == true ? company : game == null ? widget.summary?.developer : game.developer;
     final coverWidth = compact ? 88.0 : 132.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -975,17 +1028,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                   ),
                 ],
               ),
-              child: hasCover
-                  ? NsfwImage(
-                      isNsfw: game.isNsfw,
-                      child: Image.network(
-                        "$_baseUrl/api/files/covers${game.coverPath!}?t=$_refreshKey",
-                        headers: mediaHeadersFor(_baseUrl),
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => _coverPlaceholder(),
-                      ),
-                    )
-                  : _coverPlaceholder(),
+              child: _cover(game),
             ),
             SizedBox(width: compact ? 12 : 18),
             Expanded(
@@ -995,7 +1038,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      game.name,
+                      game?.name ?? widget.summary!.name,
                       style: TextStyle(
                         fontSize: compact ? 22 : 28,
                         fontWeight: FontWeight.w700,
@@ -1042,7 +1085,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
               Expanded(
                 child: _desktopFact(
                   "发售日期",
-                  game.releaseDate?.isNotEmpty == true
+                  game != null && game.releaseDate?.isNotEmpty == true
                       ? game.releaseDate!
                       : "—",
                 ),
@@ -1056,7 +1099,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                 ),
               ),
               Expanded(
-                child: _desktopFact("平均时长", _formatPlaytime(game)),
+                child: _desktopFact("平均时长", game == null ? '—' : _formatPlaytime(game)),
               ),
               SizedBox(
                 height: 54,
@@ -1067,7 +1110,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
                 ),
               ),
               Expanded(
-                  child: _desktopFact("可用版本", "${game.versions.length} 个")),
+                  child: _desktopFact("可用版本", game == null ? '—' : "${game.versions.length} 个")),
             ],
           ),
         ),
@@ -1076,7 +1119,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
           height: 44,
           child: FilledButton.icon(
             onPressed:
-                game.versions.isEmpty ? null : () => _showDownloadDialog(game),
+                game == null || _isLoading || game.versions.isEmpty ? null : () => _showDownloadDialog(game),
             icon: const Icon(Icons.download_outlined, size: 19),
             label: const Text("下载游戏"),
             style: FilledButton.styleFrom(
@@ -1091,7 +1134,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
           SizedBox(
             height: 42,
             child: OutlinedButton.icon(
-              onPressed: game.versions.isEmpty
+              onPressed: game == null || _isLoading || game.versions.isEmpty
                   ? null
                   : () => _showManagerInstallDialog(game),
               icon: const Icon(Icons.send_outlined, size: 18),

@@ -45,9 +45,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _loadAndAutoConnect();
-    });
+    _loadAndAutoConnect();
   }
 
   Future<void> _loadAndAutoConnect() async {
@@ -864,16 +862,6 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const AppScaffold(
-        title: "Sena Repo",
-        subtitle: "正在读取本地连接配置",
-        leading: Icon(Icons.dns_outlined, size: 24),
-        showBack: false,
-        child: AppStateView.loading(title: "正在加载"),
-      );
-    }
-
     return AppScaffold(
       title: "Sena Repo",
       subtitle: "连接服务器或切换已保存的账号配置",
@@ -885,7 +873,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         AppActionButton(
           icon: Icons.palette_outlined,
           label: "美化",
-          onPressed: () => Navigator.push(
+          onPressed: _loading ? null : () => Navigator.push(
             context,
             MaterialPageRoute(builder: (_) => const BeautifyScreen()),
           ),
@@ -893,7 +881,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         AppActionButton(
           icon: Icons.settings_outlined,
           label: "本地设置",
-          onPressed: () => _showClientSetupDialog(),
+          onPressed: _loading ? null : () => _showClientSetupDialog(),
         ),
       ],
       child: Center(
@@ -926,11 +914,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       ),
                 ),
                 const SizedBox(height: 24),
-                if (_profiles.isNotEmpty) ...[
+                if (_loading)
+                  const PagePending(label: '正在读取本地连接配置')
+                else if (_profiles.isNotEmpty) ...[
                   _buildProfilesSection(),
                   const SizedBox(height: 16),
                 ],
-                _buildAddServerButton(),
+                if (!_loading) _buildAddServerButton(),
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),

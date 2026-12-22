@@ -1,0 +1,290 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:sena_repo/models/game.dart';
+import 'package:sena_repo/providers/game_provider.dart';
+import 'package:sena_repo/providers/settings_provider.dart';
+import 'package:sena_repo/providers/theme_provider.dart';
+import 'package:sena_repo/screens/agent_screen.dart';
+import 'package:sena_repo/screens/backup_screen.dart';
+import 'package:sena_repo/screens/game_detail_screen.dart';
+import 'package:sena_repo/screens/game_edit_screen.dart';
+import 'package:sena_repo/widgets/app_shell.dart';
+import 'package:sena_repo/widgets/game_description.dart';
+
+const _game = {'id': 42, 'name': 'Summer', 'company_name': 'Studio'};
+
+http.Response _reply(Object json) => http.Response(
+  jsonEncode(json),
+  200,
+  headers: {'content-type': 'application/json; charset=utf-8'},
+);
+
+Future<void> _mount(
+  WidgetTester tester, {
+  bool jobs = false,
+  bool narrow = false,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = Size(narrow ? 390 : 1140, 800);
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  final provider = GameProvider();
+  await provider.api.connect('localhost');
+  await tester.pumpWidget(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => provider),
+        ChangeNotifierProvider(create: (_) => SettingsProvider()),
+        ChangeNotifierProvider(create: (_) => ThemeProvider()),
+      ],
+      child: MaterialApp(
+        theme: ThemeData(
+          platform: narrow ? TargetPlatform.android : TargetPlatform.linux,
+          pageTransitionsTheme: AppMotion.routes,
+        ),
+        builder: (_, child) => AppBackdrop(child: child!),
+        home: Builder(
+          builder: (context) => AppScaffold(
+            title: 'Library',
+            showBack: false,
+            child: TextButton(
+              onPressed: () {
+                if (jobs) {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          AgentJobsScreen(api: provider.api, jobId: 7),
+                    ),
+                  );
+                } else {
+                  GameDetailScreen.open(context, GameSummary.fromJson(_game));
+                }
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Open'));
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({'is_admin': true}));
+
+  testWidgets(
+    'a slow route keeps its wallpaper and shows only local progress',
+    (tester) async {
+      final nav = GlobalKey<NavigatorState>();
+      final frame = GlobalKey();
+      final pending = Completer<http.Response>();
+      await http.runWithClient(() async {
+        final provider = GameProvider();
+        await provider.api.connect('localhost');
+        await tester.pumpWidget(
+          ChangeNotifierProvider(
+            create: (_) => ThemeProvider(),
+            child: MaterialApp(
+              navigatorKey: nav,
+              theme: ThemeData(
+                platform: TargetPlatform.android,
+                pageTransitionsTheme: AppMotion.routes,
+              ),
+              builder: (_, child) => RepaintBoundary(
+                key: frame,
+                child: AppBackdrop(child: child!),
+              ),
+              home: const AppBackdrop(child: ColoredBox(color: Colors.red)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<int> background() async {
+          final boundary =
+              frame.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary;
+          return (await tester.runAsync(() async {
+            final image = await boundary.toImage();
+            try {
+              final pixels = (await image.toByteData())!;
+              return pixels.getUint32(
+                (image.width * (image.height - 4) + image.width ~/ 2) * 4,
+              );
+            } finally {
+              image.dispose();
+            }
+          }))!;
+        }
+
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => BackupScreen(api: provider.api),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 240));
+        expect(find.text('服务端上的备份'), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.byType(LinearProgressIndicator), findsNothing);
+        final duringPush = await background();
+        await tester.pump(const Duration(milliseconds: 150));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        expect(await background(), duringPush);
+        nav.currentState!.pop();
+        await tester.pumpAndSettle();
+        pending.complete(_reply({'backups': []}));
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      }, () => MockClient((_) => pending.future));
+    },
+  );
+
+  for (final narrow in [true, false]) {
+    testWidgets(
+      'library preview stays visible on a mid-push response (narrow: $narrow)',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        var calls = 0;
+        await http.runWithClient(
+          () async {
+            await _mount(tester, narrow: narrow);
+            await tester.idle();
+            expect(calls, 1);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 220));
+            expect(find.text('Summer'), findsOneWidget);
+            expect(find.text('Studio'), findsOneWidget);
+            expect(find.byType(LinearProgressIndicator), findsNothing);
+            expect(find.byType(CircularProgressIndicator), findsNothing);
+            expect(find.byType(GameDescription), findsNothing);
+            expect(
+              tester
+                  .widget<AppActionButton>(find.byType(AppActionButton).first)
+                  .onPressed,
+              isNull,
+            );
+            final title = tester.element(find.text('Summer'));
+            final header = tester.element(
+              find.descendant(
+                of: find.byType(GameDetailScreen),
+                matching: find.byType(AppPageHeader),
+              ),
+            );
+            pending.complete(_reply({..._game, 'description': 'Ready'}));
+            await tester.pump();
+            await tester.pump();
+            expect(tester.element(find.text('Summer')), same(title));
+            expect(
+              tester.element(
+                find.descendant(
+                  of: find.byType(GameDetailScreen),
+                  matching: find.byType(AppPageHeader),
+                ),
+              ),
+              same(header),
+            );
+            final body = find.byType(GameDescription);
+            expect(body, findsOneWidget);
+            expect(
+              tester
+                  .widgetList<Opacity>(
+                    find.ancestor(of: body, matching: find.byType(Opacity)),
+                  )
+                  .every((o) => o.opacity > .8),
+              isTrue,
+            );
+            await tester.pumpAndSettle();
+            expect(calls, 1);
+            expect(tester.takeException(), isNull);
+          },
+          () => MockClient((req) {
+            expect(req.url.path, '/api/games/42');
+            calls++;
+            return pending.future;
+          }),
+        );
+      },
+    );
+  }
+
+  testWidgets('returning from an edit refreshes details in place', (
+    tester,
+  ) async {
+    final refresh = Completer<http.Response>();
+    var calls = 0;
+    await http.runWithClient(
+      () async {
+        await _mount(tester);
+        await tester.pumpAndSettle();
+        final description = find.byType(GameDescription);
+        final original = tester.element(description);
+        await tester.tap(find.text('编辑'));
+        await tester.pumpAndSettle();
+        Navigator.pop(tester.element(find.byType(GameEditScreen)), true);
+        await tester.pumpAndSettle();
+        expect(calls, 2);
+        expect(tester.element(description), same(original));
+        expect(
+          tester.widget<GameDescription>(description).description,
+          'Before',
+        );
+        refresh.complete(_reply({..._game, 'description': 'After'}));
+        await tester.pumpAndSettle();
+        expect(tester.element(description), same(original));
+        expect(
+          tester.widget<GameDescription>(description).description,
+          'After',
+        );
+      },
+      () => MockClient((req) async {
+        if (req.url.path.endsWith('/profile/me')) {
+          return _reply({'is_admin': true, 'id': 1});
+        }
+        if (req.url.path != '/api/games/42') return _reply([]);
+        if (++calls == 1) return _reply({..._game, 'description': 'Before'});
+        return refresh.future;
+      }),
+    );
+  });
+
+  testWidgets(
+    'pending job details never show legacy pagination before the result view',
+    (tester) async {
+      final pending = Completer<http.Response>();
+      await http.runWithClient(() async {
+        await _mount(tester, jobs: true, narrow: true);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('下一页'), findsNothing);
+        final header = tester.element(find.byType(AppBar));
+        pending.complete(
+          _reply({
+            'id': 7,
+            'status': 'completed',
+            'kind': 'game',
+            'items': [],
+            'item_counts': {},
+          }),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.element(find.byType(AppBar)), same(header));
+        expect(find.text('任务详情'), findsOneWidget);
+        expect(find.text('下一页'), findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, () => MockClient((_) => pending.future));
+    },
+  );
+}

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sena_repo/widgets/app_dialog.dart';
 import 'package:sena_repo/widgets/app_motion.dart';
+import 'package:sena_repo/widgets/app_shell.dart' show PagePending;
 import 'package:sena_repo/widgets/library_motion.dart';
 
 const _library = ValueKey('library');
@@ -205,37 +206,38 @@ void main() {
     expect(tester.getTopLeft(card).dx, closeTo(0, .1));
   });
 
-  testWidgets('a quick detail response never flashes the loading indicator', (
-    tester,
-  ) async {
-    final loading = ValueNotifier(true);
-    addTearDown(loading.dispose);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: ValueListenableBuilder<bool>(
-          valueListenable: loading,
-          builder: (context, waiting, _) => AppMotion.reveal(
-            context,
-            Text(waiting ? 'Loading' : 'Ready'),
-            loading: waiting,
+  testWidgets(
+    'passive progress waits for route settlement and a grace period',
+    (tester) async {
+      final key = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: key,
+          theme: ThemeData(
+            platform: TargetPlatform.android,
+            pageTransitionsTheme: AppMotion.routes,
           ),
+          home: const Scaffold(),
         ),
-      ),
-    );
-    double opacity() => tester
-        .widget<Opacity>(
-          find
-              .ancestor(of: find.byType(Text), matching: find.byType(Opacity))
-              .first,
-        )
-        .opacity;
-    await tester.pump(const Duration(milliseconds: 120));
-    expect(opacity(), 0);
-    loading.value = false;
-    await tester.pumpAndSettle();
-    expect(find.text('Ready'), findsOneWidget);
-    expect(opacity(), 1);
-  });
+      );
+      key.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: PagePending()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      key.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+    },
+  );
 
   testWidgets(
     'reduced motion skips routes, sheets and dialogs without losing modal behavior',

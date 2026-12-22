@@ -54,27 +54,6 @@ abstract final class AppMotion {
           reverseDuration: fast,
         );
 
-  static Widget reveal(
-    BuildContext context,
-    Widget child, {
-    bool loading = false,
-  }) {
-    final reduced = MediaQuery.disableAnimationsOf(context);
-    return TweenAnimationBuilder<double>(
-      key: ValueKey(loading),
-      tween: Tween(begin: 0.0, end: 1.0),
-      duration: reduced
-          ? Duration.zero
-          : loading
-          ? pop
-          : fast,
-      curve: loading ? const Interval(.55, 1, curve: curve) : curve,
-      builder: (_, value, content) =>
-          Opacity(opacity: reduced ? 1 : value, child: content),
-      child: child,
-    );
-  }
-
   static const routes = PageTransitionsTheme(
     builders: {
       TargetPlatform.android: _PageMotionBuilder(),
@@ -126,6 +105,20 @@ class _PageMotionBuilder extends PageTransitionsBuilder {
       child: child,
     );
   }
+}
+
+// The wallpaper stays below the Navigator. Only paint the exposed part of the
+// previous route so its controls never show through the incoming page.
+class _ExposedPage extends CustomClipper<Rect> {
+  const _ExposedPage(this.covered);
+  final double covered;
+
+  @override
+  Rect getClip(Size size) =>
+      Rect.fromLTWH(0, 0, size.width * (1 - covered), size.height);
+
+  @override
+  bool shouldReclip(_ExposedPage oldClipper) => covered != oldClipper.covered;
 }
 
 class _PageMotion extends StatefulWidget {
@@ -249,10 +242,10 @@ class _PageMotionState extends State<_PageMotion> with WidgetsBindingObserver {
             : gesture
             ? widget.secondary.value
             : _back.value;
-        return Transform.translate(
+        final page = Transform.translate(
           offset: Offset(distance * (1 - front - .30 * back), 0),
           child: Opacity(
-            opacity: widget.desktop ? front : 1,
+            opacity: widget.desktop ? front * (1 - back) : 1,
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -268,6 +261,10 @@ class _PageMotionState extends State<_PageMotion> with WidgetsBindingObserver {
               ],
             ),
           ),
+        );
+        return ClipRect(
+          clipper: !widget.desktop && back > 0 ? _ExposedPage(back) : null,
+          child: page,
         );
       },
     );

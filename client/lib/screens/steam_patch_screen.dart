@@ -71,11 +71,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
     super.initState();
     _loadSavedDir();
     _loadIsAdmin();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_serverLoaded && !_serverLoading) {
-        unawaited(_loadServerPatches());
-      }
-    });
+    unawaited(_loadServerPatches());
   }
 
   Future<void> _loadIsAdmin() async {
@@ -304,7 +300,6 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
     setState(() {
       _loading = true;
       _status = "正在扫描本地 Steam 库...";
-      _matches = [];
     });
     final games = SteamService.scanInstalledGames(_commonDir!);
     if (!mounted) return;
@@ -851,8 +846,8 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                   ) : null),
           ),
           Divider(height: 1, color: cardBorder(context)),
-          if (_loading)
-            area(child: const Center(child: CircularProgressIndicator()))
+          if (_loading && _matches.isEmpty)
+            area(child: const PagePending(label: '正在匹配补丁'))
           else if (_matches.isEmpty)
             area(child: _emptyClientState())
           else if (available.isEmpty && noPatch.isEmpty)
@@ -865,7 +860,9 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
             )
           else
             area(
-              child: ListView(
+              child: AbsorbPointer(
+                absorbing: _loading,
+                child: ListView(
                 primary: false,
                 shrinkWrap: stacked,
                 physics: stacked ? const NeverScrollableScrollPhysics() : null,
@@ -891,6 +888,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                       ...noPatch.map((m) => _simpleCard(m)),
                   ],
                 ],
+                ),
               ),
             ),
         ],
@@ -1307,8 +1305,8 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
           Divider(height: 1, color: cardBorder(context)),
           if (_isAdmin) AgentScanProgress(api:context.read<GameProvider>().api, kind:'patch',showCompleted:false),
           PatchTaskProgress(api:context.read<GameProvider>().api,admin:_isAdmin),
-          if (_serverLoading)
-            area(child: const Center(child: CircularProgressIndicator()))
+          if (_serverLoading && _serverPatches.isEmpty)
+            area(child: const PagePending(label: '正在读取补丁配置'))
           else if (_serverPatches.isEmpty)
             area(
               child: Center(
@@ -1336,13 +1334,16 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
             )
           else
             area(
-              child: SingleChildScrollView(
+              child: AbsorbPointer(
+                absorbing: _serverLoading,
+                child: SingleChildScrollView(
                 physics: stacked ? const NeverScrollableScrollPhysics() : null,
                 controller: _serverListCtrl,
                 padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: patches.map((p) => _serverPatchCard(p)).toList(),
+                ),
                 ),
               ),
             ),

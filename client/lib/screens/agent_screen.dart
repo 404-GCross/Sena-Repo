@@ -4,6 +4,7 @@ import '../widgets/app_dialog.dart';
 import '../widgets/task_progress_actions.dart';
 import '../widgets/dialog_picker.dart';
 import '../widgets/agent_result_view.dart';
+import '../widgets/app_shell.dart' show PagePending;
 
 import '../services/agent_result_reader.dart';
 import '../services/agent_service.dart';
@@ -405,6 +406,7 @@ class _AgentScreenState extends State<AgentScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.transparent,
         appBar: AppBar(
             title: Text(widget.setup ? '初始化 4/4 · 智能体（可选）' : '智能体'),
             actions: [
@@ -417,11 +419,9 @@ class _AgentScreenState extends State<AgentScreen> {
                         MaterialPageRoute(
                             builder: (_) => AgentJobsScreen(api: widget.api))))
             ]),
-        body: value == null
+        body: value == null && error != null
             ? Center(
-                child: error == null
-                    ? const CircularProgressIndicator()
-                    : Column(mainAxisSize: MainAxisSize.min, children: [
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
                         Text(error!),
                         TextButton(onPressed: load, child: const Text('重试')),
                         if (widget.setup)
@@ -435,7 +435,10 @@ class _AgentScreenState extends State<AgentScreen> {
                       padding: EdgeInsets.only(bottom: 14),
                       child: Text('基础初始化已完成，已登录管理员。跳过此步不影响游戏库使用。')),
                 card('智能体辅助', [
-                  toggle('enabled', '启用智能体辅助', '默认关闭。关闭后不调用模型，保留已完成结果与配置。')
+                  if (value == null)
+                    const PagePending(label: '正在读取智能体设置')
+                  else
+                    toggle('enabled', '启用智能体辅助', '默认关闭。关闭后不调用模型，保留已完成结果与配置。')
                 ]),
                 Wrap(spacing: 8, runSpacing: 8, children: [
                   for (int i = 0; i < 4; i++)
@@ -443,8 +446,9 @@ class _AgentScreenState extends State<AgentScreen> {
                         showCheckmark: false,
                         label: Text(['模型与代理', '游戏偏好', '补丁偏好', '扫描默认项'][i]),
                         selected: page == i,
-                        onSelected: (_) => setState(() => page = i))
+                        onSelected: value == null ? null : (_) => setState(() => page = i))
                 ]),
+                if (value != null) ...[
                 const SizedBox(height: 16),
                 ...[modelPage, gamePage, patchPage, defaultPage][page](),
                 if (error != null) Text(error!),
@@ -461,6 +465,7 @@ class _AgentScreenState extends State<AgentScreen> {
                               ? '保存并完成'
                               : '保存设置'))
                 ]),
+                ],
               ]),
       );
 }
@@ -570,6 +575,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
   Map<String, dynamic>? job;
   String? error;
   bool review = false, loading = false;
+  bool _hasResponse = false;
   int offset = 0;
   String bucket = 'all';
   int requestVersion = 0;
@@ -612,6 +618,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
               timer?.cancel();
             }
           }
+          _hasResponse = true;
           error = null;
         });
       }
@@ -756,9 +763,10 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final AgentResultView? results;
     if (job?.containsKey('item_counts') == true) {
       final id = widget.jobId!;
-      return AgentResultView(
+      results = AgentResultView(
         job: job!, items: rows, bucket: bucket, offset: offset,
         loading: loading, busy: acting, onPage: selectPage,
         refresh: () => load(replace: true),
@@ -774,14 +782,26 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
         onIgnore: (ids) => action('/results/ignore', {'ids': ids}),
         recordDetails: resultDetails, statusLabel: label, reviewStatuses: reviewStatuses,
       );
+    } else {
+      results = null;
     }
+    final pending = !_hasResponse && loading && error == null;
     return Scaffold(
+      backgroundColor: Colors.transparent,
       appBar: AppBar(
           title: Text(widget.jobId == null ? '智能体任务' : '分析结果'),
           actions: [
-            IconButton(onPressed: load, icon: const Icon(Icons.refresh))
+            if (results case final AgentResultView view)
+              TextButton(onPressed: () => view.taskDetails(context), child: const Text('任务详情'))
+            else if (!pending || widget.jobId == null)
+              IconButton(onPressed: pending ? null : load, icon: const Icon(Icons.refresh))
           ]),
-      body: ListView(padding: const EdgeInsets.all(18), children: [
+      body: results ?? (pending
+          ? const PagePending(label: '正在读取任务')
+          : _legacyRecords()));
+  }
+
+  Widget _legacyRecords() => ListView(padding: const EdgeInsets.all(18), children: [
         if (error != null) Text(error!),
         if (job != null) ...[
           TaskProgressCardBody(header:Text(
@@ -873,6 +893,5 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
                     },
               child: const Text('下一页'))
         ]),
-      ]));
-  }
+      ]);
 }

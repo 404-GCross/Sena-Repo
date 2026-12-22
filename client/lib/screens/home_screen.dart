@@ -16,6 +16,7 @@ import "package:font_awesome_flutter/font_awesome_flutter.dart";
 import "../providers/settings_provider.dart";
 
 import "../providers/game_provider.dart";
+import '../models/game.dart' show GameSummary;
 import "../models/scraper_sources.dart";
 import "../utils/theme_utils.dart";
 import "../services/download_service.dart";
@@ -159,9 +160,9 @@ class _HomeScreenState extends State<HomeScreen> {
         _buildLibraryToolbar(gameProvider),
         Expanded(
           child: LibraryEntrance(
-            ready: !gameProvider.isLoading && games.isNotEmpty,
-            child: gameProvider.isLoading
-              ? AppMotion.reveal(context, const Center(child: CircularProgressIndicator()), loading: true)
+            ready: games.isNotEmpty,
+            child: gameProvider.isLoading && games.isEmpty
+              ? const PagePending(label: '正在读取游戏库')
               : games.isEmpty
                   ? Center(
                       child: gameProvider.error != null
@@ -948,15 +949,12 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _openDetail(game) async {
+  void _openDetail(GameSummary game) async {
     if (_multiSelect) {
       _toggleSelect(game.id);
       return;
     }
-    await Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => GameDetailScreen(gameId: game.id)),
-    );
+    await GameDetailScreen.open(context, game);
     // Don't reload here — preserves scroll position. Pull-to-refresh still works.
   }
 

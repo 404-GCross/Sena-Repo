@@ -475,17 +475,7 @@ class AgentResultView extends StatelessWidget {
         successes.isNotEmpty &&
         successes.length < items.length;
     final pageSize = _number(job['page_size'], 30);
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('分析结果'),
-        actions: [
-          TextButton(
-            onPressed: () => taskDetails(context),
-            child: const Text('任务详情'),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
+    return RefreshIndicator(
         onRefresh: refresh,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -505,13 +495,13 @@ class AgentResultView extends StatelessWidget {
                 type: MaterialType.transparency,
                 child: Column(
                   children: [
-                    if (items.isEmpty)
+                    if (items.isEmpty && loading)
+                      const PagePending(label: '正在读取分析结果')
+                    else if (items.isEmpty)
                       Padding(
                         padding: const EdgeInsets.all(16),
                         child: Text(
-                          loading
-                              ? '读取中…'
-                              : bucket == 'scanning' &&
+                          bucket == 'scanning' &&
                                     job['current_item'] is Map
                               ? '正在扫描目录：${job['current_item']['name']}'
                               : bucket == 'failed'
@@ -569,7 +559,6 @@ class AgentResultView extends StatelessWidget {
               ),
           ],
         ),
-      ),
     );
   }
 }

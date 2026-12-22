@@ -50,6 +50,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _api = context.read<GameProvider>().api;
+    _isAdmin = _api.cachedIsAdmin ?? false;
+    _currentRole = _api.cachedRole ?? 'user';
     _loadIsAdmin();
     _loadServerVersion();
   }
@@ -229,7 +231,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           context,
                           MaterialPageRoute(
                               builder: (_) =>
-                                  PlatformCategoriesScreen(api: _api)),
+                                  PlatformCategoriesScreen(
+                                    api: _api,
+                                    initial: context.read<GameProvider>().platforms,
+                                  )),
                         );
                       },
                     ),
@@ -644,9 +649,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
         leading: const Icon(Icons.download_outlined, size: 24),
         scrollable: false,
         padding: EdgeInsets.zero,
-        child: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
+        child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
                   _sectionTitle("下载目录"),
@@ -659,12 +662,12 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                     child: ListTile(
                       leading: const Icon(Icons.folder_outlined),
                       title: Text(
-                        _downloadDir.isEmpty ? "未设置" : _downloadDir,
+                        _loading ? '' : _downloadDir.isEmpty ? "未设置" : _downloadDir,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
                       trailing: TextButton.icon(
-                        onPressed: _changeDir,
+                        onPressed: _loading ? null : _changeDir,
                         icon: const Icon(Icons.edit, size: 16),
                         label: const Text("更改"),
                       ),
@@ -672,11 +675,11 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                   ),
                   ListTile(
                     title: const Text('安装目录结构'),
-                    subtitle: Text(_layout == DownloadLayout.server ? '保留所选版本在游戏库中的相对路径' : '使用游戏资料中的会社名和作品名'),
+                    subtitle: Text(_loading ? '' : _layout == DownloadLayout.server ? '保留所选版本在游戏库中的相对路径' : '使用游戏资料中的会社名和作品名'),
                     trailing: DropdownButton<DownloadLayout>(
-                      value: _layout,
+                      value: _loading ? null : _layout,
                       items: [for (final option in DownloadLayout.values) DropdownMenuItem(value: option, child: Text(option.label))],
-                      onChanged: (value) async {
+                      onChanged: _loading ? null : (value) async {
                         if (value == null) return;
                         try {
                           await value.save();
@@ -698,13 +701,13 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                       child: ListTile(
                         leading: const Icon(Icons.desktop_windows),
                         title: Text(
-                          _shortcutDir.isEmpty ? "桌面" : _shortcutDir,
+                          _loading ? '' : _shortcutDir.isEmpty ? "桌面" : _shortcutDir,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                         subtitle: const Text("快捷方式存放目录"),
                         trailing: TextButton.icon(
-                          onPressed: _changeShortcutDir,
+                          onPressed: _loading ? null : _changeShortcutDir,
                           icon: const Icon(Icons.edit, size: 16),
                           label: const Text("更改"),
                         ),
@@ -726,7 +729,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                           title: const Text("最大同时下载数"),
                           subtitle: const Text("最高 10 个任务"),
                           trailing: DropdownButton<int>(
-                            value: _maxConcurrent,
+                            value: _loading ? null : _maxConcurrent,
                             underline: const SizedBox(),
                             items: List.generate(10, (i) => i + 1)
                                 .map(
@@ -734,7 +737,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                                       value: v, child: Text("$v")),
                                 )
                                 .toList(),
-                            onChanged: (v) {
+                            onChanged: _loading ? null : (v) {
                               if (v != null) _changeMaxConcurrent(v);
                             },
                           ),
@@ -748,6 +751,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                             width: 132,
                             child: TextField(
                               controller: _speedCtrl,
+                              enabled: !_loading,
                               textAlign: TextAlign.end,
                               keyboardType: TextInputType.number,
                               decoration: const InputDecoration(
@@ -763,7 +767,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                           child: Align(
                             alignment: Alignment.centerRight,
                             child: FilledButton(
-                              onPressed: _saveSpeedLimit,
+                              onPressed: _loading ? null : _saveSpeedLimit,
                               child: const Text("保存限速"),
                             ),
                           ),
@@ -771,6 +775,7 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                       ],
                     ),
                   ),
+                  if (_loading) const PagePending(label: '正在读取下载设置'),
                 ],
               ),
       );
@@ -1179,6 +1184,11 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   List<Map<String, dynamic>> _roots = [];
   List<Map<String, dynamic>> _patchRoots = [];
   List<Map<String, dynamic>> _fileSources = [];
+  bool _rootsPending = true;
+  bool _patchRootsPending = true;
+  bool _sourcesPending = true;
+  bool _optionsPending = true;
+  bool _scrapersPending = true;
   int _scanDepth = 2;
   bool _autoScan = false;
   int _interval = 24;
@@ -1218,17 +1228,26 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   @override
   void initState() {
     super.initState();
-    _loadRoots();
-    _loadPatchRoots();
-    _loadFileSources();
-    _loadScanSettings();
-    _loadScraperSettings();
+    _loadRoots().whenComplete(() {
+      if (mounted) setState(() => _rootsPending = false);
+    });
+    _loadPatchRoots().whenComplete(() {
+      if (mounted) setState(() => _patchRootsPending = false);
+    });
+    _loadFileSources().whenComplete(() {
+      if (mounted) setState(() => _sourcesPending = false);
+    });
+    _loadScanSettings().whenComplete(() {
+      if (mounted) setState(() => _optionsPending = false);
+    });
+    _loadScraperSettings().whenComplete(() {
+      if (mounted) setState(() => _scrapersPending = false);
+    });
     _startScanStatusPolling();
   }
 
   Future<void> _loadRoots() async {
     if (!mounted) return;
-    setState(() => _loading = true);
     try {
       final resp = await http.get(
         Uri.parse("${widget.api.baseUrl}/api/roots"),
@@ -1236,10 +1255,10 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
       );
       if (resp.statusCode == 200) {
         if (!mounted) return;
-        _roots = (jsonDecode(resp.body) as List).cast<Map<String, dynamic>>();
+        final roots = (jsonDecode(resp.body) as List).cast<Map<String, dynamic>>();
+        setState(() => _roots = roots);
       }
     } catch (_) {}
-    if (mounted) setState(() => _loading = false);
   }
 
   Future<void> _loadPatchRoots() async {
@@ -1755,7 +1774,9 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
             ),
           ],
           const SizedBox(height: 8),
-          if (items.isEmpty)
+          if (patchRoot ? _patchRootsPending : _rootsPending)
+            PagePending(label: '正在读取$title')
+          else if (items.isEmpty)
             _hintCard("\u6682\u65e0\u76ee\u5f55")
           else
             ...items.map(
@@ -1814,7 +1835,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.edit_outlined, size: 20),
-                      onPressed: () => onEdit(r),
+                      onPressed: _sourcesPending ? null : () => onEdit(r),
                       tooltip: "\u7f16\u8f91",
                     ),
                     IconButton(
@@ -1833,7 +1854,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
           Align(
             alignment: Alignment.centerLeft,
             child: FilledButton.icon(
-              onPressed: onAdd,
+              onPressed: _sourcesPending || (patchRoot ? _patchRootsPending : _rootsPending) ? null : onAdd,
               icon: const Icon(Icons.add, size: 18),
               label: const Text("\u6dfb\u52a0\u76ee\u5f55"),
             ),
@@ -1847,7 +1868,9 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         children: [
           _sectionHeader("OpenList \u670d\u52a1\u5668", Icons.cloud_outlined),
           const SizedBox(height: 8),
-          if (_fileSources.where((s) => s["type"] == "openlist").isEmpty)
+          if (_sourcesPending)
+            const PagePending(label: '正在读取 OpenList 文件源')
+          else if (_fileSources.where((s) => s["type"] == "openlist").isEmpty)
             _hintCard("\u6682\u65e0 OpenList \u670d\u52a1\u5668")
           else
             ..._fileSources.where((s) => s["type"] == "openlist").map(
@@ -1923,7 +1946,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
           Align(
             alignment: Alignment.centerLeft,
             child: FilledButton.icon(
-              onPressed: () => _saveOpenListSource(),
+              onPressed: _sourcesPending ? null : () => _saveOpenListSource(),
               icon: const Icon(Icons.add, size: 18),
               label: const Text("\u6dfb\u52a0 OpenList \u670d\u52a1\u5668"),
             ),
@@ -1939,9 +1962,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         leading: const Icon(Icons.manage_search_outlined, size: 24),
         scrollable: false,
         padding: EdgeInsets.zero,
-        child: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
+        child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
                   _openListSourceSection(),
@@ -1975,6 +1996,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                       final scrapeStatus = _scrapeJob?["status"]?.toString();
                       final scrapeActive = _scraping || taskActive(scrapeStatus);
                       final actionActive = _loading || scanActive || scrapeActive || _agentScanActive;
+                      final pending = _rootsPending || _sourcesPending || _optionsPending || _scrapersPending;
                       final actionLabel = _agentScanActive ? "智能体扫描中..." : scanActive
                           ? "扫描中..."
                           : (scrapeActive ? "刮削中..." : _loading ? "正在读取…" : "扫描并刮削");
@@ -1985,7 +2007,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                           SizedBox(
                             width: width,
                             child: FilledButton.tonalIcon(
-                              onPressed: !actionActive
+                              onPressed: !actionActive && !pending
                                   ? _scanAndScrapeNow
                                   : null,
                               icon: actionActive
@@ -2010,7 +2032,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                           SizedBox(
                             width: width,
                             child: OutlinedButton.icon(
-                              onPressed: actionActive ? null : _clearAndRescan,
+                              onPressed: actionActive || pending ? null : _clearAndRescan,
                               icon: const Icon(Icons.delete_sweep, size: 18),
                               label: const Text("清空并重扫"),
                               style: OutlinedButton.styleFrom(
@@ -2072,6 +2094,9 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                   // ── Options ──
                   _sectionHeader("选项", Icons.tune),
                   const SizedBox(height: 8),
+                  if (_optionsPending)
+                    const PagePending(label: '正在读取扫描选项')
+                  else
                   Container(
                     decoration: BoxDecoration(
                       color: cardBg(context),
@@ -2183,6 +2208,9 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                   const SizedBox(height: 24),
                   _sectionHeader("刮削源", Icons.image_search),
                   const SizedBox(height: 8),
+                  if (_scrapersPending)
+                    const PagePending(label: '正在读取刮削源')
+                  else ...[
                   _scraperModePicker(),
                   const SizedBox(height: 10),
                   if (_scraperMode == "nextmoe")
@@ -2268,6 +2296,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                       ],
                     ),
                   ),
+                  ],
                 ],
               ),
       );
@@ -2762,6 +2791,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         Uri.parse("${widget.api.baseUrl}/api/settings/scraper"),
         headers: widget.api.headers,
       );
+      if (!mounted) return;
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         for (final k in _keys.keys) {
@@ -2786,7 +2816,6 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         }
       }
     } catch (_) {}
-    if (mounted) setState(() {});
   }
 
   Timer? _scraperSaveTimer;
@@ -4019,12 +4048,12 @@ class _UserManagePageState extends State<_UserManagePage> {
       scrollable: false,
       padding: EdgeInsets.zero,
       floatingActionButton: FloatingActionButton.small(
-        onPressed: _createUser,
+        onPressed: _loading ? null : _createUser,
         tooltip: "创建用户",
         child: const Icon(Icons.person_add_outlined),
       ),
-      child: _loading
-          ? const AppStateView.loading(title: "正在读取用户")
+      child: _loading && _users.isEmpty
+          ? const PagePending(label: '正在读取用户')
           : _users.isEmpty
               ? (_usersError != null
                   ? AppStateView(
@@ -4112,6 +4141,7 @@ class _UserManagePageState extends State<_UserManagePage> {
                                   (actions.first as PopupMenuItem).enabled ==
                                       false))
                             PopupMenuButton<String>(
+                              enabled: !_loading,
                               onSelected: (action) => _handleAction(action, u),
                               itemBuilder: (_) => actions,
                               icon: const Icon(Icons.more_vert, size: 20),

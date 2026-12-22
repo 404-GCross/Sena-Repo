@@ -78,6 +78,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
   @override
   void initState() {
     super.initState();
+    _userCtrl.text = context.read<GameProvider>().api.cachedUsername ?? '';
     _loadUser();
   }
 
@@ -108,7 +109,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
             _passwordSet = data["password_set"] != false;
             _loading = false;
           });
-        _loadBinding();
+        if (mounted) _loadBinding();
       } else if (mounted) {
         setState(() {
           _loading = false;
@@ -574,9 +575,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
       scrollable: false,
       maxWidth: 760,
       onBack: () => Navigator.pop(context, _changed),
-      child: _loading
-          ? const AppStateView.loading(title: "正在读取个人信息")
-          : ListView(
+      child: ListView(
               children: [
                 _avatarCard(hasAvatar),
                 const SizedBox(height: 16),
@@ -653,6 +652,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
                     children: [
                       _section("用户名"),
                       TextField(
+                        enabled: !_loading,
                         controller: _userCtrl,
                         decoration: _dec("用户名"),
                         style: const TextStyle(fontSize: 15),
@@ -669,6 +669,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
                     children: [
                       _section("修改密码"),
                       TextField(
+                        enabled: !_loading,
                         controller: _currentPassCtrl,
                         decoration: _dec("当前密码"),
                         obscureText: true,
@@ -676,6 +677,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
                       ),
                       const SizedBox(height: 10),
                       TextField(
+                        enabled: !_loading,
                         controller: _newPassCtrl,
                         decoration: _dec("新密码（留空不修改）"),
                         obscureText: true,
@@ -685,12 +687,15 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                _thirdPartyCard(),
+                if (_loading)
+                  const PagePending(label: '正在读取个人信息')
+                else
+                  _thirdPartyCard(),
                 const SizedBox(height: 32),
 
                 // ── Save ──
                 FilledButton.icon(
-                  onPressed: _saving ? null : _save,
+                  onPressed: _saving || _loading ? null : _save,
                   icon: _saving
                       ? const SizedBox(
                           width: 18,
@@ -754,7 +759,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
             ],
           );
           final button = FilledButton.icon(
-            onPressed: _saving ? null : _pickAvatar,
+            onPressed: _saving || _loading ? null : _pickAvatar,
             icon: const Icon(Icons.photo_camera_outlined, size: 18),
             label: const Text("选择图片"),
             style: FilledButton.styleFrom(
@@ -860,7 +865,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
             color: Theme.of(context).colorScheme.primary,
             shape: const CircleBorder(),
             child: InkWell(
-              onTap: _saving ? null : _pickAvatar,
+              onTap: _saving || _loading ? null : _pickAvatar,
               customBorder: const CircleBorder(),
               child: Padding(
                 padding: EdgeInsets.all(radius >= 40 ? 7 : 5),

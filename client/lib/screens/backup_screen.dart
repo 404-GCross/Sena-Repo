@@ -78,6 +78,7 @@ class _BackupScreenState extends State<BackupScreen> {
   @override
   void initState() {
     super.initState();
+    _currentRole = widget.api.cachedRole ?? 'user';
     _loadAutoPref();
     _loadRole();
     _load();
@@ -850,7 +851,7 @@ class _BackupScreenState extends State<BackupScreen> {
               ),
               Switch(
                 value: _autoEnabled,
-                onChanged: _autoSaving ? null : _saveAutoEnabled,
+                onChanged: _autoSaving || !_autoLoaded ? null : _saveAutoEnabled,
               ),
               InkWell(
                 onTap: _toggleAuto,
@@ -882,7 +883,7 @@ class _BackupScreenState extends State<BackupScreen> {
                 ? (_autoLoading
                     ? const Padding(
                         padding: EdgeInsets.symmetric(vertical: 16),
-                        child: Center(child: CircularProgressIndicator()),
+                        child: PagePending(label: '正在读取自动备份设置'),
                       )
                     : _autoBody())
                 : const SizedBox(width: double.infinity),
@@ -935,6 +936,7 @@ class _BackupScreenState extends State<BackupScreen> {
       };
 
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -944,6 +946,7 @@ class _BackupScreenState extends State<BackupScreen> {
         Uri.parse("${widget.api.baseUrl}/api/backup/list"),
         headers: widget.api.headers,
       );
+      if (!mounted) return;
       if (resp.statusCode != 200) {
         setState(() {
           _loading = false;
@@ -961,6 +964,7 @@ class _BackupScreenState extends State<BackupScreen> {
         _loading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _loading = false;
         _error = "$e";
@@ -1366,9 +1370,7 @@ class _BackupScreenState extends State<BackupScreen> {
       leading: const Icon(Icons.backup_rounded, size: 24),
       scrollable: false,
       padding: EdgeInsets.zero,
-      child: _loading && _backups.isEmpty
-          ? const Center(child: CircularProgressIndicator())
-          : ListView(
+      child: ListView(
               padding: const EdgeInsets.all(16),
               children: [
                 AppSurface(
@@ -1397,7 +1399,7 @@ class _BackupScreenState extends State<BackupScreen> {
                             label: "导出备份",
                             filled: true,
                             busy: _busy,
-                            onPressed: _busy
+                            onPressed: _busy || _loading
                                 ? null
                                 : () {
                                     if (!_isAdmin) {
@@ -1411,7 +1413,7 @@ class _BackupScreenState extends State<BackupScreen> {
                             icon: Icons.upload_file_rounded,
                             label: "导入备份",
                             busy: _uploading,
-                            onPressed: _uploading
+                            onPressed: _uploading || _loading
                                 ? null
                                 : () {
                                     if (!_isAdmin) {
@@ -1460,7 +1462,9 @@ class _BackupScreenState extends State<BackupScreen> {
                     child: Text(_error!,
                         style: AppText.caption.copyWith(color: Colors.red[300])),
                   ),
-                if (_backups.isEmpty)
+                if (_loading && _backups.isEmpty)
+                  const PagePending(label: '正在读取服务端备份')
+                else if (_backups.isEmpty && _error == null)
                   AppSurface(
                     padding: const EdgeInsets.all(16),
                     child: Text("还没有备份文件，点上面的「导出备份」生成一份。",

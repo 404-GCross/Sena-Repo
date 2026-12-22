@@ -1,3 +1,4 @@
+import 'dart:async';
 import "dart:io";
 import "dart:ui";
 
@@ -6,6 +7,7 @@ import "package:provider/provider.dart";
 
 import "../providers/theme_provider.dart";
 import "../utils/theme_utils.dart";
+import 'app_motion.dart';
 
 export 'app_motion.dart' show AppMotion;
 
@@ -453,6 +455,13 @@ class AppScaffold extends StatelessWidget {
   }
 }
 
+class _BackdropScope extends InheritedWidget {
+  const _BackdropScope({required super.child});
+
+  @override
+  bool updateShouldNotify(_BackdropScope oldWidget) => false;
+}
+
 class AppBackdrop extends StatelessWidget {
   final Widget child;
 
@@ -460,6 +469,9 @@ class AppBackdrop extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (context.dependOnInheritedWidgetOfExactType<_BackdropScope>() != null) {
+      return child;
+    }
     final background = context.watch<ThemeProvider>();
     final settings = background.backgroundFor(background.isMobilePlatform);
     return Stack(
@@ -477,8 +489,8 @@ class AppBackdrop extends StatelessWidget {
             ),
           ),
         ),
-        if (settings.hasImage) _BackgroundImage(settings: settings),
-        child,
+        if (settings.hasImage) RepaintBoundary(child: _BackgroundImage(settings: settings)),
+        _BackdropScope(child: child),
       ],
     );
   }
@@ -645,6 +657,74 @@ class AppListTile extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class PagePending extends StatefulWidget {
+  const PagePending({super.key, this.label = '正在加载'});
+
+  final String label;
+
+  @override
+  State<PagePending> createState() => _PagePendingState();
+}
+
+class _PagePendingState extends State<PagePending> {
+  Timer? _timer;
+  Animation<double>? _route;
+  bool _visible = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context)?.animation;
+    if (_route == route && (_timer != null || route != null)) return;
+    _route?.removeStatusListener(_onStatus);
+    _route = route;
+    _route?.addStatusListener(_onStatus);
+    _onStatus(route?.status ?? AnimationStatus.completed);
+  }
+
+  void _onStatus(AnimationStatus status) {
+    _timer?.cancel();
+    _timer = null;
+    if (_visible || status != AnimationStatus.completed) return;
+    _timer = Timer(AppMotion.fast, () {
+      if (mounted) setState(() => _visible = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _route?.removeStatusListener(_onStatus);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 48,
+      child: Center(
+        child: _visible
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppText.label.copyWith(color: hintColor(context)),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  const SizedBox(width: 144, child: LinearProgressIndicator(minHeight: 3)),
+                ],
+              )
+            : null,
       ),
     );
   }

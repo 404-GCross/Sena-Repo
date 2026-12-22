@@ -328,7 +328,7 @@ class _LogScreenState extends State<_ScopedLogs> {
           label: "刷新",
           onPressed:
               _loading ? null : () => _load(verify: true, interactive: true),
-          busy: _loading,
+          busy: _loading && _files.isNotEmpty,
         ),
       ],
       scrollable: false,
@@ -340,7 +340,7 @@ class _LogScreenState extends State<_ScopedLogs> {
 
   Widget _buildBody() {
     if (_access == null) {
-      if (_loading) return const AppStateView.loading(title: '正在确认账号');
+      if (_loading) return const PagePending(label: '正在确认账号');
       return AppStateView(
           icon: Icons.person_outline,
           title: '尚未确认当前账号',
@@ -348,7 +348,7 @@ class _LogScreenState extends State<_ScopedLogs> {
           action: _retryButton(verify: true));
     }
     if (_loading && _files.isEmpty) {
-      return const AppStateView.loading(title: '正在读取日志');
+      return const PagePending(label: '正在读取日志');
     }
     final problem =
         _error ?? (_files.isEmpty ? _logger.storageStatus.value : null);

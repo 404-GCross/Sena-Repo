@@ -32,6 +32,7 @@ import "services/secure_store.dart";
 import "widgets/feedback_dialog.dart";
 import "widgets/app_dialog.dart";
 import "widgets/app_motion.dart";
+import 'widgets/app_shell.dart' show AppBackdrop;
 import "services/tls_policy.dart";
 import "utils/theme_utils.dart";
 
@@ -361,6 +362,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
           title: "Sena Repo",
           debugShowCheckedModeBanner: false,
           scrollBehavior: const _DesktopTouchScrollBehavior(),
+          builder: (context, navigator) => AppBackdrop(child: navigator!),
           theme: ThemeData(
             pageTransitionsTheme: AppMotion.routes,
             colorScheme: _neutralSurfaceScheme(theme.accentColor),

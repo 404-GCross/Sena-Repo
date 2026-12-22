@@ -277,6 +277,8 @@ void main() {
         expect(req.url.path, '/api/auth/profile/me');
         return response.future;
       });
+      expect(find.text('正在确认账号'), findsNothing);
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('正在确认账号'), findsOneWidget);
       await activateLogContext(
         baseUrl: origin,

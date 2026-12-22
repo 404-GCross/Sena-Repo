@@ -15,8 +15,9 @@ Future<void> _showToast(BuildContext context, String message, {bool error = fals
 
 class PlatformCategoriesScreen extends StatefulWidget {
   final ApiClient api;
+  final List<PlatformCategory> initial;
 
-  const PlatformCategoriesScreen({super.key, required this.api});
+  const PlatformCategoriesScreen({super.key, required this.api, this.initial = const []});
 
   @override
   State<PlatformCategoriesScreen> createState() =>
@@ -31,6 +32,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
   @override
   void initState() {
     super.initState();
+    _categories = widget.initial.where((category) => category.id > 0).toList();
     _load();
   }
 
@@ -223,12 +225,12 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
               subtitle: "自定义平台分类与识别规则",
               onBack: () => Navigator.pop(context),
             ),
-            Expanded(child: _buildBody()),
+            Expanded(child: AbsorbPointer(absorbing: _loading, child: _buildBody())),
           ],
         ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _addCategory,
+        onPressed: _loading ? null : _addCategory,
         icon: const Icon(Icons.add),
         label: const Text("添加分类"),
       ),
@@ -236,8 +238,8 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
   }
 
   Widget _buildBody() {
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+    if (_loading && _categories.isEmpty) {
+      return const PagePending(label: '正在读取分类');
     }
     if (_error != null) {
       return Center(
@@ -371,6 +373,7 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
   @override
   void initState() {
     super.initState();
+    _rules = List.of(widget.category.rules);
     _load();
   }
 
@@ -583,12 +586,12 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
                   ),
                 ),
               ),
-            Expanded(child: _buildBody()),
+            Expanded(child: AbsorbPointer(absorbing: _loading, child: _buildBody())),
           ],
         ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _addRule,
+        onPressed: _loading ? null : _addRule,
         icon: const Icon(Icons.add),
         label: const Text("添加规则"),
       ),
@@ -596,8 +599,8 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
   }
 
   Widget _buildBody() {
-    if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+    if (_loading && _rules.isEmpty) {
+      return const PagePending(label: '正在读取匹配规则');
     }
     if (_error != null) {
       return Center(
