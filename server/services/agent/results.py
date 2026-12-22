@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from pathlib import PureWindowsPath
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import aliased
 
 from models.agent import AgentJob, AgentResult
 from models.game import Game
@@ -14,6 +15,8 @@ REVIEW_STATUSES = {
     "validation_fallback", "config_fallback", "source_fallback", "nsfw_unknown",
 }
 PAGE_SIZE = 30
+ARTWORK = ('cover', 'background')
+ATTENTION = {'failed', 'review', 'incomplete', 'unfinished'}
 
 
 def public_result_data(row):
@@ -33,18 +36,33 @@ def _is_item(job, row):
     return row.status == "applied" or row.summary.startswith(("复用未变化条目", "条目处理失败", "分析期间条目已修改", "条目已锁定"))
 
 
-def _outcome(records, active):
+def _outcome(records, active, detailed):
     main = next((r for r in reversed(records) if not (r.ignored_status or r.status).startswith("nsfw_")), None)
     image = next((r for r in reversed(records) if (r.ignored_status or r.status).startswith("nsfw_")), None)
     if main is None:
         return "waiting" if active else "unfinished"
+    if detailed:
+        if main.status == 'ignored':
+            return 'ignored'
+        if main.outcome == 'failed' or (main.status in {'model_fallback', 'source_fallback', 'fallback'} and not main.fallback_ok):
+            return 'failed'
+        if image and image.status == 'nsfw_unknown' and image.summary.startswith('图片判断未完成'):
+            return 'failed'
+        if main.outcome == 'review' or main.status in {'review', 'unmatched', 'validation_fallback'} and not main.fallback_ok:
+            return 'failed' if main.summary.startswith('条目处理失败') else 'review'
+        if image and image.status == 'nsfw_unknown' and not image.summary.startswith('没有可分析'):
+            return 'review'
+        if (main.outcome == 'incomplete' or main.cover or main.background or main.metadata_retry
+                or (main.status in REVIEW_STATUSES and not main.fallback_ok) or image and image.status == 'nsfw_unknown'):
+            return 'incomplete'
+        return 'success'
     if (main.status in REVIEW_STATUSES and not main.fallback_ok) or (image and image.status == "nsfw_unknown"):
         return "failed"
     return "ignored" if main.status == "ignored" else "success"
 
 
 class ItemIndex:
-    def __init__(self, job, plan, rows):
+    def __init__(self, job, plan, rows, detailed):
         self.active = job.status in {"pending", "running"}
         self.current = job.current_item if self.active else None
         self.has_plan = plan is not None
@@ -62,7 +80,17 @@ class ItemIndex:
                 self.names[row.key] = name
             else:
                 self.names.setdefault(row.key, "")
-        self.states = {key: _outcome(self.logs[key], self.active) for key in self.names}
+        self.states = {key: _outcome(self.logs[key], self.active, detailed) for key in self.names}
+        self.artwork = {}
+        if detailed and job.kind == 'game':
+            for key, state in self.states.items():
+                if state not in ATTENTION or not key.isdecimal():
+                    continue
+                for row in reversed(self.logs[key]):
+                    if row.status.startswith('nsfw_') or row.status == 'ignored':
+                        continue
+                    self.artwork[key] = [k for k in ARTWORK if getattr(row, k) or k in (row.missing or [])]
+                    break
         if self.current and self.current.get("kind") in {"game", "patch"}:
             key = self.current["key"]
             self.names[key] = self.current["name"]
@@ -72,7 +100,7 @@ class ItemIndex:
         self.restart_preparation = not self.has_plan and not self.states and job.status in {"interrupted", "cancelled", "failed"}
 
 
-async def item_index(session, job):
+async def item_index(session, job, *, detailed=False):
     plan = await session.scalar(select(AgentJob.item_plan).where(AgentJob.id == job.id))
     r = AgentResult
     rows = (await session.execute(select(
@@ -81,8 +109,12 @@ async def item_index(session, job):
         r.data[("patch", "game_name")].as_string().label("patch_name"),
         r.data["fallback_completed"].as_boolean().label("fallback_ok"),
         r.data["ignored_status"].as_string().label("ignored_status"),
+        r.data['outcome'].as_string().label('outcome'),
+        r.data['missing_fields'].label('missing'),
+        r.data[('scan_state', 'metadata_retry_at')].as_float().label('metadata_retry'),
+        *(r.data[('scan_state', k, 'pending')].as_string().label(k) for k in ARTWORK),
     ).where(r.job_id == job.id).order_by(r.id))).all()
-    return ItemIndex(job, plan, rows)
+    return ItemIndex(job, plan, rows, detailed)
 
 
 def _brief(records, state):
@@ -130,13 +162,40 @@ def _brief(records, state):
     return " · ".join(parts)
 
 
-async def item_page(session, job, bucket, offset):
-    index = await item_index(session, job)
+async def _cover_evidence(session, records):
+    refs, legacy = {}, []
+    for rows in records.values():
+        for row in rows:
+            stage = row.data.get('scan_state', {}).get('cover') or {}
+            if row.data.get('cover_checks') or not stage.get('pending'):
+                continue
+            if stage.get('evidence_id'):
+                refs[row.id] = stage['evidence_id']
+            elif stage.get('input') and 'issue' not in stage:
+                legacy.append(row.id)
+    if legacy:
+        # Legacy cached results have the stage fingerprint but no link to the original checks.
+        old = aliased(AgentResult)
+        r = AgentResult
+        stage = ('scan_state', 'cover', 'input')
+        refs.update((await session.execute(select(r.id, func.max(old.id)).join(old, (
+            (old.fingerprint == r.fingerprint) & (old.key == r.key) & (old.id < r.id)
+            & (old.data[stage].as_string() == r.data[stage].as_string())
+            & (func.json_array_length(old.data, '$.cover_checks') > 0)
+        )).where(r.id.in_(legacy)).group_by(r.id))).all())
+    if not refs:
+        return {}
+    checks = {r.id: r for r in await session.scalars(select(AgentResult).where(AgentResult.id.in_(set(refs.values()))))}
+    return {key: checks[ref] for key, ref in refs.items() if ref in checks}
+
+
+async def item_page(session, job, bucket, offset, *, detailed=False):
+    index = await item_index(session, job, detailed=detailed)
     states, counts = index.states, index.counts
-    if bucket == "scanning" and not index.active:
-        bucket = "failed" if counts["failed"] else "success"
+    if bucket in ('scanning', 'waiting') and not index.active:
+        bucket = next((k for k in ('failed', 'review', 'incomplete', 'unfinished', 'success', 'ignored') if counts[k]), 'all')
         offset = 0
-    order = {"scanning": 0, "failed": 1, "unfinished": 2, "ignored": 3, "success": 4, "waiting": 5}
+    order = {k: i for i, k in enumerate(('scanning', 'failed', 'review', 'incomplete', 'unfinished', 'ignored', 'success', 'waiting'))}
     if bucket == "preparation":
         keys = [str(r.id) for r in index.preparation]
     elif bucket == "all":
@@ -155,6 +214,20 @@ async def item_page(session, job, bucket, offset):
     if unknown and bucket != "preparation" and job.kind != "patch":
         names = {str(i): n for i, n in await session.execute(select(Game.id, Game.name).where(Game.id.in_(unknown)))}
     items = []
+    evidence = await _cover_evidence(session, records) if detailed and bucket != 'preparation' else {}
+
+    def expose(row):
+        data = public_result_data(row)
+        if detailed:
+            scan = row.data.get('scan_state') or {}
+            pending = {k: scan[k]['pending'] for k in ARTWORK if scan.get(k, {}).get('pending')}
+            if pending:
+                data.setdefault('artwork_issues', pending)
+            previous = evidence.get(row.id)
+            if previous and previous.key == row.key and previous.fingerprint == row.fingerprint and not data.get('cover_checks'):
+                data['cover_checks'] = previous.data.get('cover_checks', [])
+                data['evidence_job'] = previous.job_id
+        return {'id': row.id, 'key': row.key, 'status': row.status, 'summary': row.summary, 'data': data}
     for key in page:
         rows = records[key]
         if bucket == "preparation":
@@ -174,11 +247,15 @@ async def item_page(session, job, bucket, offset):
             brief = _brief(rows, state)
             if state == "scanning" and index.current.get("stage"):
                 brief = index.current["stage"]
-        items.append({"key": key, "name": name, "state": state, "brief": brief, "records": [
-            {"id": r.id, "key": r.key, "status": r.status, "summary": r.summary, "data": public_result_data(r)} for r in rows
-        ]})
+        item = {'key': key, 'name': name, 'state': state, 'brief': brief, 'records': [expose(r) for r in rows]}
+        if detailed and bucket != 'preparation':
+            item['retry_artwork'] = index.artwork.get(key, [])
+            if item['retry_artwork']:
+                item['brief'] = '、'.join('封面' if k == 'cover' else '背景' for k in item['retry_artwork']) + '待处理'
+        items.append(item)
     prep_failed = sum(r.status in REVIEW_STATUSES and not r.fallback_ok for r in index.preparation)
     return {
+        'result_version': 2 if detailed else 1,
         "items": items,
         "bucket": bucket,
         "offset": offset,

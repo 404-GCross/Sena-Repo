@@ -31,7 +31,7 @@ from models.file_source import FileSource
 from models.game import Game, GameVersion
 from models.root_directory import RootDirectory
 from models.user import User, UserSession
-from services.file_source import adapter_from_source
+from services.file_source import adapter_from_source, matches_local_revision
 from utils.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
@@ -289,6 +289,8 @@ def _extract_openlist_sha256(file_info: dict) -> str | None:
 
 
 def _cached_version_sha256(version: GameVersion) -> str | None:
+    if not getattr(version, 'source_revision', None):
+        return None
     if (version.checksum_algo or "").lower() != "sha256":
         return None
     return _valid_sha256(version.checksum)
@@ -345,15 +347,12 @@ async def _manager_install_checksum(
     session: AsyncSession,
     target: str,
 ) -> str | None:
-    checksum = _cached_version_sha256(version)
-    if checksum:
-        return checksum
-
     source_type = version.source_type or "local"
     if source_type == "openlist":
         checksum = await _openlist_metadata_sha256(version, session)
         if checksum:
-            await _store_version_sha256(version, session, checksum)
+            if checksum != _cached_version_sha256(version):
+                await _store_version_sha256(version, session, checksum)
             logger.info(
                 "Cached OpenList SHA256 from metadata for %s install vid=%s",
                 target,
@@ -361,6 +360,9 @@ async def _manager_install_checksum(
             )
             return checksum
 
+        if version.checksum:
+            version.checksum = version.checksum_algo = version.checksum_updated_at = None
+            await session.commit()
         logger.info(
             "%s install link generated without OpenList SHA256 vid=%s",
             target,
@@ -368,6 +370,12 @@ async def _manager_install_checksum(
         )
         return None
 
+    checksum = _cached_version_sha256(version)
+    if checksum:
+        if await asyncio.to_thread(matches_local_revision, version):
+            return checksum
+        version.checksum = version.checksum_algo = version.checksum_updated_at = None
+        await session.commit()
     logger.info(
         "%s install link generated without cached SHA256 vid=%s",
         target,

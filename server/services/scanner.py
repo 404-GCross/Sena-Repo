@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.ignore_list import IgnoreList
-from services.file_source import FileEntry, FileSourceAdapter, SourceUnavailable, local_entries, local_files
+from services.file_source import FileEntry, FileSourceAdapter, SourceUnavailable, local_entries, local_files, local_revision
 from services.task_stop import checkpoint
 from utils.file_utils import is_archive
 
@@ -28,6 +28,7 @@ class ArchiveFile:
     filename: str
     filepath: str
     file_size: int
+    revision: str | None = None
 
 
 @dataclass
@@ -35,6 +36,7 @@ class GameFolder:
     name: str
     path: str
     archives: list[ArchiveFile] = field(default_factory=list)
+    verified: bool = False
 
 
 @dataclass
@@ -48,6 +50,7 @@ class CompanyFolder:
 class ScanResult:
     root_path: str
     companies: list[CompanyFolder] = field(default_factory=list)
+    complete: bool = False
 
 
 async def get_ignore_paths(session: AsyncSession) -> set[str]:
@@ -93,7 +96,7 @@ def scan_root(
       3+ = root/.../company/game/archive
     """
     ignore_paths = ignore_paths or set()
-    result = ScanResult(root_path=root_path)
+    result = ScanResult(root_path=root_path, complete=True)
     root = Path(root_path)
     depth = normalize_game_depth(structure, game_depth)
 
@@ -135,7 +138,7 @@ def scan_root(
                 GameFolder(
                     name=file_entry.stem,
                     path=file_path,
-                    archives=[ArchiveFile(file_entry.name, file_path, info.st_size)],
+                    archives=[ArchiveFile(file_entry.name, file_path, info.st_size, local_revision(info))],
                 )
             )
 
@@ -152,7 +155,7 @@ def scan_source(
 ) -> ScanResult:
     """Scan a generic file source and return the same structure as scan_root."""
     ignore_paths = ignore_paths or set()
-    result = ScanResult(root_path=root_path)
+    result = ScanResult(root_path=root_path, complete=True)
     depth = normalize_game_depth(structure, game_depth)
 
     listings: dict[str, list[FileEntry]] = {}
@@ -179,7 +182,7 @@ def scan_source(
                 if entry.is_dir:
                     stack.append(entry.path)
                 elif is_archive(entry.name):
-                    found.append(ArchiveFile(entry.name, entry.path, entry.size))
+                    found.append(ArchiveFile(entry.name, entry.path, entry.size, entry.modified))
         found.sort(key=lambda a: a.filepath.lower())
         return found
 
@@ -218,7 +221,7 @@ def scan_source(
                 GameFolder(
                     name=entry.name.rsplit(".", 1)[0],
                     path=entry.path,
-                    archives=[ArchiveFile(entry.name, entry.path, entry.size)],
+                    archives=[ArchiveFile(entry.name, entry.path, entry.size, entry.modified)],
                 )
             )
 
@@ -228,7 +231,7 @@ def scan_source(
 
 def _local_archives_recursive(path: Path, ignore_paths: set[str]) -> list[ArchiveFile]:
     archives = [
-        ArchiveFile(entry.name, str(entry), info.st_size)
+        ArchiveFile(entry.name, str(entry), info.st_size, local_revision(info))
         for entry, info in local_files(path, ignore_paths)
         if is_archive(entry.name)
     ]

@@ -26,6 +26,7 @@ ROOT_COMMANDS = {
     "update",
     "uninstall",
     "scan",
+    "repair-library",
     "clear",
     "backup",
     "restore",

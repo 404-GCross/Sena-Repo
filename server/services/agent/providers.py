@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -15,10 +17,17 @@ class ModelError(RuntimeError):
     pass
 
 
+class ModelTransportError(ModelError):
+    pass
+
+
 class ModelHTTPError(ModelError):
-    def __init__(self, status, protocol, code, reason):
+    def __init__(self, status, protocol, code, reason, retry_after=None):
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+        self.configuration_error = (status in (401, 403) or code.lower() in ('model_not_found', 'invalid_api_key')
+                                    or reason == '上游未找到指定模型')
         super().__init__(f"模型服务请求失败（HTTP {status}，协议 {protocol}，{code}）：{reason}")
 
 
@@ -42,7 +51,8 @@ async def _response_error(response, protocol):
                    "context_length_exceeded", "model_not_found", "invalid_image", "invalid_image_format",
                    "unsupported_value", "invalid_api_key", "rate_limit_exceeded", "bad_request"}
     codes = [str(error.get(key, '')) for key in ('code', 'type', 'status')] if isinstance(error, dict) else []
-    code = next((c for c in codes if c.lower() in known_codes), '未知错误码')
+    code = next((c for c in codes if c.lower() in ('model_not_found', 'invalid_api_key')), None)
+    code = code or next((c for c in codes if c.lower() in known_codes), '未知错误码')
     text = f"{code.lower()} {message}"
     categories = (
         (r"tool.call|tool.use|function.call|tool.result", "上游拒绝了工具调用或工具回复"),
@@ -52,7 +62,13 @@ async def _response_error(response, protocol):
         (r"unsupported.parameter|unknown parameter", "上游不支持请求中的参数"),
     )
     reason = next((label for pattern, label in categories if re.search(pattern, text)), "上游未提供可安全归类的原因")
-    return ModelHTTPError(response.status_code, protocol, code, reason)
+    retry_after = response.headers.get('retry-after', '')
+    try:
+        delay = int(retry_after) if retry_after.isdecimal() else parsedate_to_datetime(retry_after).timestamp() - time.time()
+        delay = min(2**31 - 1, max(1, delay))
+    except (TypeError, ValueError, OverflowError, OSError):
+        delay = None
+    return ModelHTTPError(response.status_code, protocol, code, reason, delay)
 
 
 def tool_spec(name: str, description: str, parameters: dict) -> dict:
@@ -108,6 +124,8 @@ class ModelClient:
                     if not isinstance(result, dict):
                         raise ValueError()
                     return result
+        except httpx.TransportError as exc:
+            raise ModelTransportError(f"模型连接异常（{type(exc).__name__}）") from None
         except (httpx.HTTPError, ValueError) as exc:
             raise ModelError(f"模型连接或响应异常（{type(exc).__name__}）") from None
 

@@ -318,6 +318,7 @@ async def _export_library(session, source_keys: dict[int, str] | None = None) ->
                 "file_size": version.file_size or 0,
                 "extract_password": version.extract_password,
                 "checksum_algo": version.checksum_algo,
+                "source_revision": version.source_revision,
                 "checksum": version.checksum,
                 "checksum_updated_at": _iso(version.checksum_updated_at),
             }
@@ -1434,6 +1435,7 @@ async def import_library(
             "file_size": entry.get("file_size") or 0,
             "extract_password": entry.get("extract_password"),
             "checksum_algo": entry.get("checksum_algo"),
+            "source_revision": entry.get("source_revision"),
             "checksum": entry.get("checksum"),
             "checksum_updated_at": _parse_dt(entry.get("checksum_updated_at")),
         }
@@ -2217,6 +2219,7 @@ async def apply_restore(config, archive: Path, payload: dict[str, Any], *,
                             agent = AgentConfig(id=1, revision=0)
                             session.add(agent)
                         agent.settings = agent_data
+                        agent.model_pause = None
                         agent.revision += 1
                 else:
                     account_notes = []

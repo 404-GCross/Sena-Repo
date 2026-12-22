@@ -11,6 +11,7 @@ class AgentConfig(Base):
     id = Column(Integer, primary_key=True, default=1)
     revision = Column(Integer, nullable=False, default=0)
     settings = Column(JSON, nullable=False, default=dict)
+    model_pause = Column(JSON(none_as_null=True), nullable=True)
 
 
 class AgentJob(Base):

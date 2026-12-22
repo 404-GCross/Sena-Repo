@@ -116,6 +116,7 @@ class GameVersion(Base):
     source_type = Column(String(32), nullable=False, default="local")
     source_id = Column(Integer, nullable=True)
     source_path = Column(String(1024), nullable=True)
+    source_revision = Column(String(128), nullable=True)
     file_size = Column(BigInteger, default=0)
     extract_password = Column(String(256), nullable=True)
     checksum_algo = Column(String(16), nullable=True)

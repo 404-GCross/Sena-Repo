@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import posixpath
 import stat
 from dataclasses import dataclass
@@ -92,6 +93,27 @@ def local_files(path: Path, ignored: set[str] | None = None):
                 pending.append(entry)
 
 
+def local_revision(info) -> str:
+    return f'{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}'
+
+
+def matches_local_revision(version) -> bool:
+    if not version.source_revision or version.source_type != 'local':
+        return False
+    try:
+        info = Path(version.file_path).stat()
+    except OSError:
+        return False
+    return info.st_size == version.file_size and local_revision(info) == version.source_revision
+
+
+def remote_revision(item) -> str | None:
+    values = [item.get(k) for k in ('modified', 'etag', 'hash_info', 'hashinfo', 'hash', 'sha256', 'version_id')]
+    if not any(values):
+        return None
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
 class LocalFileSource:
     def list(self, path: str) -> list[FileEntry]:
         root = Path(path)
@@ -103,7 +125,7 @@ class LocalFileSource:
                     path=str(entry),
                     is_dir=stat.S_ISDIR(info.st_mode),
                     size=info.st_size if stat.S_ISREG(info.st_mode) else 0,
-                    modified=str(info.st_mtime),
+                    modified=local_revision(info),
                 )
             )
         return entries
@@ -266,7 +288,7 @@ class OpenListFileSource:
                         path=child_path,
                         is_dir=bool(item.get("is_dir")),
                         size=int(item.get("size") or 0),
-                        modified=item.get("modified"),
+                        modified=remote_revision(item),
                     )
                 )
             if len(entries) == total:

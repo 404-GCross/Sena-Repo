@@ -48,6 +48,62 @@ Future<void> withResults(
 }
 
 void main() {
+  testWidgets(
+    'detailed results show missing artwork, evidence and scoped actions',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 820);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await withResults(
+        tester,
+        {
+          'result_version': 2,
+          'status': 'completed',
+          'item_counts': {'incomplete': 1, 'review': 1},
+          'items': [
+            {
+              'key': '18',
+              'name': '待补游戏',
+              'state': 'incomplete',
+              'retry_artwork': ['background'],
+              'records': [
+                {
+                  'id': 3,
+                  'status': 'partial',
+                  'summary': '已复用资料',
+                  'data': {
+                    'missing_fields': ['background'],
+                    'artwork_issues': {'background': '来源没有候选'},
+                    'image_retry_at': {
+                      'background': 1800000000,
+                      'cover': false,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        () async {
+          expect(find.text('待确认 1'), findsOneWidget);
+          await tester.tap(find.text('待补全 1'));
+          await tester.pumpAndSettle();
+          expect(find.text('重试该分类'), findsOneWidget);
+          await tester.tap(find.text('待补游戏'));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('背景下次补查：'), findsOneWidget);
+          expect(find.textContaining('来源没有候选'), findsOneWidget);
+          expect(find.text('仅重试封面'), findsNothing);
+          expect(find.text('仅重试背景'), findsOneWidget);
+          expect(find.text('核对游戏资料'), findsOneWidget);
+          expect(find.text('忽略此项'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    },
+  );
+
   testWidgets('cover checks expand independently during a scan', (
     tester,
   ) async {

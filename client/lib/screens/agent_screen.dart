@@ -11,6 +11,7 @@ import '../services/api_client.dart';
 import '../services/logger_service.dart';
 import '../utils/theme_utils.dart';
 import '../widgets/feedback_dialog.dart';
+import 'game_edit_screen.dart';
 
 Future<void> _showAgentMessage(BuildContext context, String text,
     {String title = '提示'}) => showFeedbackDialog(context, text, title: title);
@@ -596,7 +597,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
           'GET',
           widget.jobId == null
               ? '/jobs?offset=$offset'
-              : '/jobs/${widget.jobId}?view=items&bucket=$bucket&offset=$offset&review_only=$review');
+              : '/jobs/${widget.jobId}?view=items&bucket=$bucket&offset=$offset&review_only=$review&result_version=2');
       if (mounted && version == requestVersion) {
         setState(() {
           if (widget.jobId == null) {
@@ -644,6 +645,20 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
     }
   }
 
+  Future<void> reviewGame(int id) async {
+    if (acting) return;
+    setState(() => acting = true);
+    try {
+      final game = await widget.api.getGame(id);
+      if (!mounted) return;
+      await Navigator.push(context, MaterialPageRoute(builder: (_) => GameEditScreen(game: game)));
+    } catch (e) {
+      if (mounted) await showFeedbackDialog(context, '$e', title: '无法打开游戏资料', error: true);
+    } finally {
+      if (mounted) setState(() => acting = false);
+    }
+  }
+
   String label(dynamic value) =>
       const {
         'pending': '排队中',
@@ -654,7 +669,8 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
         'failed': '失败',
         'interrupted': '已中断',
         'invalid': '记录异常',
-        'review': '待处理',
+        'review': '待确认',
+        'incomplete': '待补全',
         'nsfw_enabled': '已自动开启 NSFW',
         'nsfw_checked': '图片检测完成',
         'nsfw_unknown': '图片尺度未确定',
@@ -751,7 +767,10 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
           setState(() => job = {...job!, ...data});
           load(replace: true);
         },
-        onRetry: () => action('/jobs/$id/retry?unfinished_only=true'),
+        onRetry: () => action('/jobs/$id/retry?unfinished_only=true&result_version=2'),
+        onRetryBucket: (category) => action('/jobs/$id/retry?bucket=$category'),
+        onArtwork: (gameId, kind) => action('/jobs/$id/retry?artwork=$kind&game_id=$gameId'),
+        onReview: reviewGame,
         onIgnore: (ids) => action('/results/ignore', {'ids': ids}),
         recordDetails: resultDetails, statusLabel: label, reviewStatuses: reviewStatuses,
       );

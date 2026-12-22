@@ -16,8 +16,8 @@ from services.scraper.base import title_search_key
 from utils.log_redaction import redact_text
 
 LEGACY_IMAGE_POLICY = "work-edition-cover-v3"
-PREVIOUS_COVER_POLICY_VERSION = "work-edition-cover-v4"
-COVER_POLICY_VERSION = "work-edition-cover-v5"
+PREVIOUS_COVER_POLICY_VERSION = "work-edition-cover-v5"
+COVER_POLICY_VERSION = "work-edition-cover-v6"
 CHINESE_LANGUAGES = {
     "zh",
     "zh-cn",
@@ -411,6 +411,30 @@ class CoverChecker:
             checks[index] = _identity_check(item, titles, batch[index].url in official_urls)
         return checks, verdicts, trace, failure
 
+    async def _review_title(self, index, asset, target, titles, official_urls, cache, first):
+        original = first['printed_titles']
+        anchors = [titles.aliases[k] for k in titles.anchors if k in titles.aliases]
+        markers = {m for text in original for m in _edition_markers(_cover_key(text))}
+        numbers = {n for text in original for n in _numbers(text)}
+        if (first.get('edition_conflict') or index in target.get('cross_listed_covers', [])
+                or numbers - {n for t in anchors for n in _numbers(t)}
+                or markers - {m for t in anchors for m in _edition_markers(_cover_key(t))}):
+            return first
+        detail = {'first_rejection': first['rejection'], 'first_titles': original}
+        try:
+            reply = await self._assess_batch({index: asset}, {**target, 'independent_transcription': True}, official_urls, cache)
+            item = reply[index]
+            check = _identity_check(item, titles, False)
+        except (ValueError, ModelError):
+            return {**first, **detail, 'rejection': '视觉复核未完成'}
+        printed = check['printed_titles']
+        if not check.get('rejection') and (item.basis != 'visible_title'
+                or numbers - {n for text in printed for n in _numbers(text)}
+                or markers - {m for text in printed for m in _edition_markers(_cover_key(text))}):
+            check['rejection'] = '单图复核未能印证原图的版本标记'
+        check['reason'] += '；单图复核：' + first['rejection']
+        return {**check, **detail}
+
     async def choose(self, urls, metadata, preferred=None, *, target, assessments=None, corroborate=None):
         decision = CoverDecision()
         settings = self.runtime.settings
@@ -482,6 +506,9 @@ class CoverChecker:
                                 check = {**verified, 'title_evidence_source': source, 'title_evidence_id': source_id}
                                 check['reason'] += f"；题名经 {source} #{source_id} 补证：" + ' / '.join(check['matched_titles'])[:240]
                                 break
+                    if (not audit and item and item.layout == 'single_cover' and item.identity == 'match'
+                            and item.basis == 'visible_title' and not check['identity_verified']):
+                        check = await self._review_title(index, asset, target, titles, official_urls, isolated_assessments, check)
                     check.update(audit)
                     if audit.get('conflict_job') and 'rejection' not in check:
                         old_text = [_cover_key(t) for t in audit['conflict_titles']]

@@ -61,6 +61,39 @@ class FakeScraper:
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_v2_and_selective_retries_are_scoped_to_the_original_items(self):
+        await self.configure()
+        async with self.sessions.begin() as s:
+            job = AgentJob(kind='game', status='completed', request={'kind': 'game', 'root_ids': [3]})
+            s.add(job)
+            await s.flush()
+            for key, status, info in [
+                (1, 'applied', {'scan_state': {'background': {'pending': 'no artwork'}}}),
+                (1, 'nsfw_unknown', {}), (2, 'partial', {'outcome': 'review', 'missing_fields': ['cover']}),
+                (3, 'model_fallback', {}), (4, 'cached', {}), (5, 'ignored', {'ignored_status':'review'}),
+            ]:
+                s.add(AgentResult(job_id=job.id, key=str(key), status=status, fingerprint='',
+                    summary='没有可分析的封面或背景' if status == 'nsfw_unknown' else 'fixture',
+                    data={'game_id': key, 'item_kind': 'game', **info}))
+            url = f'/api/agent/jobs/{job.id}'
+        page = (await self.client.get(url + '?view=items&result_version=2', headers=self.headers)).json()
+        self.assertEqual(page['item_counts'], {'success':1, 'review':1, 'incomplete':1, 'failed':1, 'ignored':1})
+        self.assertEqual(page['items'][1]['retry_artwork'], ['cover'])
+        self.assertEqual(page['items'][2]['retry_artwork'], ['background'])
+        with patch('api.agent.launch'):
+            for query in ['artwork=cover&game_id=1', 'artwork=background&game_id=9']:
+                self.assertEqual((await self.client.post(url + '/retry?' + query, headers=self.headers)).status_code, 409)
+            for query, key, art in [('artwork=cover&game_id=2', 2, 'cover'), ('bucket=incomplete', 1, None)]:
+                result = await self.client.post(url + '/retry?' + query, headers=self.headers)
+                self.assertEqual(result.status_code, 200, result.text)
+                async with self.sessions.begin() as s:
+                    retry = await s.get(AgentJob, result.json()['id'])
+                    self.assertEqual(retry.request['root_ids'], [3])
+                    self.assertEqual(retry.request['game_ids'], [key])
+                    self.assertEqual(retry.request['artwork'], art)
+                    self.assertFalse(retry.request['clear_existing'])
+                    retry.status = 'completed'
+
     async def test_item_view_groups_before_pagination_and_tracks_real_current_item(self):
         async with self.sessions.begin() as session:
             job = AgentJob(kind="game", status="running", request={"kind": "game"},
@@ -231,6 +264,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ("POST", "/test", None),
             ("GET", "/models", None),
             ("GET", "/jobs", None),
+            ('GET', '/jobs/1?view=items&result_version=2', None),
+            ('POST', '/jobs/1/retry?artwork=cover&game_id=2', None),
             ("POST", "/jobs", {"kind": "game"}),
         ]:
             response = await self.client.request(

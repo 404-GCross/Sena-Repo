@@ -24,7 +24,7 @@ from services.agent.results import REVIEW_STATUSES, item_index, item_page, publi
 from services.agent.providers import ModelClient, ModelError, tool_spec
 from services.agent.inventory import archive_inventory
 from services.agent.patch_alignment import PatchInventories, copy_candidate, file_digest
-from services.agent.runtime import object_schema
+from services.agent.runtime import set_model_pause, object_schema
 from services.agent.settings import load_settings, public_settings, save_settings
 from services.task_stop import signal_stop
 from utils.process_lock import process_lock
@@ -64,6 +64,10 @@ async def update_settings(
 
 async def configured(session, require_model=True):
     settings, _ = await load_settings(session)
+    return _validate_configuration(settings, require_model)
+
+
+def _validate_configuration(settings, require_model=True):
     if not settings.enabled:
         raise HTTPException(409, "智能体已关闭，不会发出模型请求")
     if require_model and not settings.model.strip():
@@ -251,7 +255,8 @@ async def list_models(session: AsyncSession = Depends(get_session)):
 @router.post("/test")
 async def test_model(session: AsyncSession = Depends(get_session)):
     try:
-        client = ModelClient(await configured(session))
+        settings, revision = await load_settings(session)
+        client = ModelClient(_validate_configuration(settings))
         result, usage = await client.turn(
             [
                 {
@@ -274,6 +279,7 @@ async def test_model(session: AsyncSession = Depends(get_session)):
         )
         if not valid:
             raise HTTPException(422, "服务可连接，但模型未通过工具调用测试")
+        await set_model_pause(session, revision)
         return {
             "message": "连接与工具调用测试通过；图片输入需选择支持视觉的模型后开启",
             "tokens": usage,
@@ -377,13 +383,14 @@ async def job_detail(
     review_only: bool = False,
     session: AsyncSession = Depends(get_session),
     view: Literal["records", "items"] = "records",
-    bucket: Literal["all", "scanning", "success", "failed", "preparation"] = "all",
+    bucket: Literal['all', 'scanning', 'waiting', 'success', 'incomplete', 'review', 'failed', 'ignored', 'unfinished', 'preparation'] = 'all',
+    result_version: Annotated[int, Query(ge=1, le=2)] = 1,
 ):
     job = await session.get(AgentJob, job_id)
     if job is None:
         raise HTTPException(404, "任务不存在")
     if view == "items":
-        return {**job_out(job), **await item_page(session, job, bucket, offset)}
+        return {**job_out(job), **await item_page(session, job, bucket, offset, detailed=result_version == 2)}
     query = select(AgentResult).where(AgentResult.job_id == job_id)
     if review_only:
         query = query.where(AgentResult.status.in_(REVIEW_STATUSES))
@@ -448,6 +455,10 @@ async def retry_job(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
     unfinished_only: bool = False,
+    bucket: Literal['failed', 'incomplete', 'review', 'unfinished'] | None = None,
+    artwork: Literal['cover', 'background'] | None = None,
+    game_id: int | None = None,
+    result_version: int = 1,
 ):
     job = await session.get(AgentJob, job_id)
     if job is None:
@@ -457,20 +468,29 @@ async def retry_job(
     body = AgentRequest.model_validate(job.request)
     # Reuse completed fingerprints; failed items have no successful cache entry.
     body.retry = False
-    if unfinished_only:
-        index = await item_index(session, job)
-        keys = index.unfinished
+    if game_id is not None and not artwork:
+        raise HTTPException(422, '单项重试需要指定图片类型')
+    if unfinished_only or bucket or artwork:
+        index = await item_index(session, job, detailed=bool(bucket or artwork or result_version == 2))
+        keys = [key for key, state in index.states.items() if state == bucket] if bucket else index.unfinished
+        if artwork:
+            keys = [key for key, kinds in index.artwork.items() if artwork in kinds
+                    and (not bucket or index.states[key] == bucket) and (game_id is None or key == str(game_id))]
+            body.artwork = artwork
         body.clear_existing = False
         if keys:
+            if len(keys) > 10000:
+                raise HTTPException(422, '待重试条目超过单次上限')
             if job.kind == "patch":
                 body.patch_keys = keys
             else:
                 body.game_ids = [int(k) for k in keys]
             body.retry = True
-        elif not index.restart_preparation:
+        elif bucket or artwork or not index.restart_preparation:
             raise HTTPException(409, "没有待重试的条目")
     new_job = await create_job(body, user.id, session)
-    logger.info("Agent job retried: original=%s new=%s unfinished_only=%s", job_id, new_job["id"], unfinished_only)
+    logger.info('Agent job retried: original=%s new=%s unfinished_only=%s bucket=%s artwork=%s game=%s',
+                job_id, new_job['id'], unfinished_only, bucket, artwork, game_id)
     return new_job
 
 

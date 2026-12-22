@@ -329,14 +329,14 @@ class Catalog:
                         return None
                     self.selection = Selection(candidate=self.results.index(row), evidence='按已核实的作品 ID 补查图片')
                     return row
+        if not self.primary_lookup_issue:
+            enabled = any(s.source_name == source for s in self.scrapers)
+            self.primary_lookup_issue = '主来源没有返回该作品 ID 的记录' if enabled else '主来源未启用'
         if cover_title:
             # The prior metadata result proves the primary identity, not any artwork.
             original = ScraperResult(title=cover_title, source_name=source, source_id=saved)
             self.selection = Selection(candidate=len(self.results), evidence='主来源未返回条目，以已核验的版本补查封面')
             self.results.append(original)
-            if not self.primary_lookup_issue:
-                enabled = any(s.source_name == source for s in self.scrapers)
-                self.primary_lookup_issue = '主来源没有返回该作品 ID 的记录' if enabled else '主来源未启用'
             self.cover_checks.append({'source': source, 'source_id': saved, 'reason': self.primary_lookup_issue})
             return original
         return None

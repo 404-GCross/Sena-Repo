@@ -27,6 +27,7 @@ from models.tag import Tag
 from schemas.common import MessageResponse
 from schemas.game import GameDetail, GameSummary
 from services.importer import cleanup_empty_companies
+from services.file_source import matches_local_revision
 from services.scraper.base import ScrapedTag, ScraperResult
 from services.scraper.orchestrator import _apply_result
 
@@ -284,6 +285,9 @@ async def get_game(
         if game is None:
             raise HTTPException(404, "Game not found")
     root = await session.get(RootDirectory, game.root_id) if game.root_id else None
+    valid_checksums = await asyncio.to_thread(
+        lambda: {v.id for v in game.versions if v.checksum and matches_local_revision(v)}
+    )
     return GameDetail(
         id=game.id,
         name=game.name,
@@ -323,8 +327,8 @@ async def get_game(
                 "source_path": v.source_path,
                 "library_relative_path": _library_relative_path(root, v),
                 "extract_password": v.extract_password,
-                "checksum_algo": v.checksum_algo,
-                "checksum": v.checksum,
+                "checksum_algo": v.checksum_algo if v.id in valid_checksums else None,
+                "checksum": v.checksum if v.id in valid_checksums else None,
             }
             for v in game.versions
         ],

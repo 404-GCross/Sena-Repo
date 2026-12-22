@@ -9,12 +9,17 @@ from utils.secrets import decrypt_secret, encrypt_secret
 
 
 async def load_settings(session: AsyncSession) -> tuple[AgentSettings, int]:
+    settings, revision, _ = await load_runtime_settings(session)
+    return settings, revision
+
+
+async def load_runtime_settings(session: AsyncSession):
     row = await session.get(AgentConfig, 1, populate_existing=True)
     values = dict(row.settings) if row else {}
     for key in ("api_key", "proxy_password"):
         if values.get(key):
             values[key] = decrypt_secret(values[key])
-    return AgentSettings.model_validate(values), row.revision if row else 0
+    return AgentSettings.model_validate(values), row.revision if row else 0, row.model_pause if row else None
 
 
 async def save_settings(session: AsyncSession, value: AgentSettings) -> int:
@@ -40,6 +45,7 @@ async def save_settings(session: AsyncSession, value: AgentSettings) -> int:
         row = AgentConfig(id=1, revision=0)
         session.add(row)
     row.settings = data
+    row.model_pause = None
     row.revision += 1
     await session.commit()
     return row.revision

@@ -20,6 +20,7 @@ from utils.regex_patterns import DEFAULT_PLATFORM, match_platform_rule
 
 
 RECHECK_SECONDS = 24 * 60 * 60
+RECHECK_DAYS = (1, 3, 7, 30)
 
 PLATFORM_SCHEMA = {
     'type': 'object', 'required': ['platforms'],
@@ -75,7 +76,7 @@ class ModelAttempts:
         key = digest(stage, self.runtime.revision, self.evidence, context,
                      [hashlib.sha256(image.encode()).hexdigest() for image in images or []])
         until = self.failures.get(key, {}).get('until', 0)
-        if not self.runtime.job.request.get('retry') and until > time.time():
+        if not (self.runtime.job.request.get('retry') or self.runtime.job.request.get('artwork')) and until > time.time():
             self.runtime.scan_counts['cooldowns'] += 1
             self.failed_stages.add(stage)
             self.deferred[stage] = until
@@ -86,7 +87,7 @@ class ModelAttempts:
         if error is not None:
             self.failed_stages.add(stage)
         previous = self.failures.pop(key, {})
-        if isinstance(error, ModelHTTPError) and error.status == 400:
+        if isinstance(error, ModelHTTPError) and error.status == 400 and not error.configuration_error:
             count = previous.get('count', 0) + 1
             self.failures[key] = {'stage': stage, 'count': count, 'until': time.time() + RECHECK_SECONDS if count >= 2 else 0}
             if count >= 2:
@@ -111,7 +112,7 @@ class GameScanState:
 
     @property
     def forced(self):
-        return bool(self.runtime.job.request.get('retry'))
+        return bool(self.runtime.job.request.get('retry') or self.runtime.job.request.get('artwork'))
 
     def metadata_key(self):
         game, settings = self.game, self.runtime.settings
@@ -142,10 +143,12 @@ class GameScanState:
 
     async def load(self, legacy_digest):
         session = self.runtime.session
-        latest = await session.scalar(select(AgentResult.data).where(AgentResult.fingerprint == self.key)
-                                      .order_by(AgentResult.id.desc()).limit(1))
+        latest = (await session.execute(select(AgentResult.id, AgentResult.data).where(AgentResult.fingerprint == self.key)
+                                        .order_by(AgentResult.id.desc()).limit(1))).first()
         if latest is not None:
-            self.data = copy.deepcopy(latest.get('scan_state') or {})
+            self.data = copy.deepcopy(latest.data.get('scan_state') or {})
+            if latest.data.get('cover_checks') and self.data.get('cover'):
+                self.data['cover']['evidence_id'] = latest.id
             return
         # Legacy partial records also prove the work selection when only artwork failed.
         previous = (await session.execute(select(AgentResult, AgentJob.created_at).join(AgentJob, AgentJob.id == AgentResult.job_id).where(
@@ -185,16 +188,52 @@ class GameScanState:
     def image_error(self):
         return 'cover_quality' in self.runtime.model_attempts.failed_stages
 
-    def completed_image(self, kind, pending='', *, retry_soon=False):
-        self.data[kind] = {'input': self.image_key(kind), 'pending': pending,
-                           'retry_at': time.time() + RECHECK_SECONDS if pending and not retry_soon else 0}
+    def completed_image(self, kind, pending='', *, retry_soon=False, review=False, candidates=None):
+        old = self.data.get(kind, {})
+        current = self.image_key(kind)
+        stamp = digest(candidates) if candidates is not None else None
+        same = old.get('input') == current and old.get('candidates') == stamp
+        misses = 0
+        if pending and not retry_soon:
+            misses = min(len(RECHECK_DAYS), 1 + (old.get('misses', 0) if same and not self.forced else 0))
+        self.data[kind] = {
+            'input': current, 'pending': pending, 'candidates': stamp, 'misses': misses,
+            'issue': ('failed' if retry_soon else 'review' if review else 'incomplete') if pending else None,
+            'retry_at': time.time() + RECHECK_SECONDS * RECHECK_DAYS[misses - 1] if misses else 0,
+        }
+        if pending and old.get('evidence_id') and same:
+            self.data[kind]['evidence_id'] = old['evidence_id']
+
+    def complete_cover(self, catalog, pending, *, write_failed=False):
+        checks = catalog.cover_checks
+        images = sorted({c['sha256'] for c in checks if c.get('sha256')})
+        ambiguous = any(c.get('edition_conflict') or c.get('identity') in ('mismatch', 'unknown')
+                        or (c.get('layout') == 'single_cover' and c.get('rejection') and not c.get('identity_verified'))
+                        for c in checks)
+        self.completed_image('cover', pending, candidates=images, review=ambiguous,
+                             retry_soon=write_failed or self.image_error or catalog.cover_checker.unavailable
+                             or catalog.source_unavailable or any(c.get('rejection') == '视觉复核未完成' for c in checks))
+
+    def complete_background(self, policy, catalog):
+        if not policy.saved and not self.image_reference('background'):
+            if catalog.source_unavailable:
+                policy.note('背景资料源请求异常', transient=True)
+            enabled = {'vndb' if s.source_name == 'vndb_kana' else s.source_name for s in catalog.scrapers}
+            disabled = [f.removesuffix('_id') for f in ID_FIELDS if getattr(self.game, f) and f.removesuffix('_id') not in enabled]
+            if disabled:
+                policy.note('其他已绑定来源未启用：' + '、'.join(disabled))
+        pending = not policy.saved and (not self.image_reference('background') or bool(policy.attempted))
+        self.completed_image('background', policy.pending_reason() if pending else '',
+                             retry_soon=policy.transient, review=policy.conflict,
+                             candidates=sorted(policy.attempted))
+        self.data['background']['checks'] = policy.checks
 
     def image_due(self, kind):
         old = self.data.get(kind, {})
         current = self.image_key(kind)
         if old.get('input') != current:
             if (kind == 'cover' and self.image_reference(kind)
-                    and any(old.get('input') == self.image_key(kind, policy=p) for p in (PREVIOUS_COVER_POLICY_VERSION, LEGACY_IMAGE_POLICY))):
+                    and any(old.get('input') == self.image_key(kind, policy=p) for p in (PREVIOUS_COVER_POLICY_VERSION, 'work-edition-cover-v4', LEGACY_IMAGE_POLICY))):
                 old['input'] = current
                 return bool(old.get('pending')) and (self.forced or time.time() >= old.get('retry_at', 0))
             if self.image_reference(kind) and self.runtime.settings.update_mode != 'overwrite':
@@ -218,7 +257,7 @@ class GameScanState:
         for v in self.versions:
             if not v.platform_is_fallback:
                 continue
-            stamp = digest(policy, v.filename, v.file_path, v.file_size, v.checksum, v.source_id, v.source_path)
+            stamp = digest(policy, v.filename, v.file_path, v.file_size, v.checksum, v.source_id, v.source_path, v.source_revision)
             key = str(v.id)
             category = match_platform_rule(v.filename, rules)
             if category:
@@ -255,6 +294,7 @@ class GameScanState:
             GameVersion.id == version.id, GameVersion.game_id == self.game.id, GameVersion.platform_is_fallback.is_(True),
             GameVersion.filename == version.filename, GameVersion.file_path == version.file_path,
             GameVersion.file_size == version.file_size, GameVersion.checksum == version.checksum,
+            GameVersion.source_revision == version.source_revision,
             GameVersion.source_id == version.source_id, GameVersion.source_path == version.source_path,
             GameVersion.game_id.in_(select(Game.id).where(Game.metadata_locked.is_(False), Game.is_deleted.is_(False))),
             select(PlatformCategory.id).where(PlatformCategory.name == platform).exists(),

@@ -53,6 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument("--sources", help="刮削源白名单，逗号分隔，例如 hikarinagi,vndb_kana")
 
+    repair = sub.add_parser('repair-library', help='预览并修复重复的无版本目录条目')
+    repair.add_argument('--apply', metavar='预览编号', help='确认预览，先备份再合并可确认项')
+
     clear = sub.add_parser("clear", help="清空游戏条目后重新扫描")
     clear.add_argument("-f", "--force", action="store_true", help="跳过确认")
     clear.add_argument(
@@ -156,6 +159,9 @@ async def dispatch(args: argparse.Namespace) -> int:
         return _run_title_easter_egg()
     if args.command in ROOT_COMMANDS:
         ensure_root(args.command)
+    if args.command == 'repair-library':
+        from cli.library_repair import cmd_repair
+        return await cmd_repair(args)
     if args.command in {"backup", "restore"}:
         from cli import backup
 

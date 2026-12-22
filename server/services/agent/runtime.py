@@ -3,15 +3,25 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections import Counter
 from pathlib import Path
 
+from sqlalchemy import update
+
+from models.agent import AgentConfig
 from models.user import User
-from services.agent.providers import ModelClient, ModelError, ModelHTTPError, tool_spec
-from services.agent.settings import load_settings
+from services.agent.providers import ModelClient, ModelError, ModelHTTPError, ModelTransportError, tool_spec
+from services.agent.settings import load_runtime_settings
 from services.task_stop import checkpoint, stoppable_request
 
 logger = logging.getLogger(__name__)
+
+async def set_model_pause(session, revision, pause=None):
+    await session.execute(update(AgentConfig).where(
+        AgentConfig.id == 1, AgentConfig.revision == revision,
+    ).values(model_pause=pause))
+    await session.commit()
 
 
 class AgentStopped(Exception):
@@ -38,6 +48,15 @@ class Runtime:
         self.game_scan = None
         self.model_attempts = None
         self.scan_counts = Counter()
+        self.model_pause = ''
+
+    async def pause_model(self, reason, seconds=None):
+        self.model_pause = reason
+        await set_model_pause(self.session, self.revision, {
+            'reason': reason, 'job_id': self.job.id,
+            'until': time.time() + seconds if seconds is not None else None,
+        })
+        logger.warning('Agent model paused: job=%s reason=%s seconds=%s', self.job.id, reason, seconds)
 
     async def check(self, *, model=False):
         checkpoint()
@@ -50,7 +69,7 @@ class Runtime:
             )
             if actor is None or actor.role != "admin" or actor.status != "active":
                 raise AgentStopped()
-        settings, revision = await load_settings(self.session)
+        settings, revision, pause = await load_runtime_settings(self.session)
         if not settings.enabled:
             raise AgentStopped()
         if model and revision != self.revision:
@@ -66,6 +85,11 @@ class Runtime:
                 exclude=excluded
             ):
                 raise AgentConfigurationChanged("模型配置已变化，剩余项目使用常规处理")
+        if model:
+            self.model_pause = ''
+            if pause and (pause['job_id'] == self.job.id or pause['until'] is None or pause['until'] > time.time()):
+                self.model_pause = pause['reason']
+                raise ModelError(self.model_pause)
         if (
             model
             and self.settings.max_calls > 0
@@ -122,8 +146,6 @@ class Runtime:
             tool_spec("submit", "Submit verified result or unresolved items", schema)
         ]
         for round_index in range(self.settings.rounds):
-            await self.check(model=True)
-            self.job.calls += 1
             stage = {
                 "discovery": "游戏识别",
                 "metadata": "作品资料" if self.game_scan else "资料与分类",
@@ -132,18 +154,31 @@ class Runtime:
                 "image_nsfw": "封面与背景 NSFW 检测",
                 "cover_quality": "单张正封面校验",
             }.get(skill, "分析")
-            if self.job.current_item:
-                self.job.current_item = {**self.job.current_item, "stage": stage}
-            self.job.message = f"正在调用模型：{stage}（第 {self.job.calls} 次请求）"
-            await self.session.commit()
-            try:
-                result, tokens = await stoppable_request(self.client.turn(messages, specs))
-            except ModelHTTPError as exc:
-                logger.warning('Agent model request failed: job=%s stage=%s round=%d protocol=%s '
-                               'has_images=%s tool_replies=%d error=%s', self.job.id, skill, round_index + 1,
-                               self.settings.protocol, any(m.get('images') for m in messages),
-                               sum(m['role'] == 'tool' for m in messages), exc)
-                raise
+            for attempt in range(3):
+                await self.check(model=True)
+                self.job.calls += 1
+                if self.job.current_item:
+                    self.job.current_item = {**self.job.current_item, "stage": stage}
+                self.job.message = f"正在调用模型：{stage}（第 {self.job.calls} 次请求）"
+                await self.session.commit()
+                try:
+                    result, tokens = await stoppable_request(self.client.turn(messages, specs))
+                    break
+                except (ModelHTTPError, ModelTransportError, asyncio.TimeoutError) as exc:
+                    status = getattr(exc, 'status', None)
+                    logger.warning('Agent model request failed: job=%s stage=%s round=%d attempt=%d error=%s',
+                                   self.job.id, skill, round_index + 1, attempt + 1,
+                                   exc if isinstance(exc, ModelError) else 'timeout')
+                    if getattr(exc, 'configuration_error', False):
+                        await self.pause_model(f'模型配置或访问权限异常，已暂停请求，请检查模型与凭据（HTTP {status}）')
+                        raise
+                    if status not in (None, 429, 502, 503, 504):
+                        raise
+                    delay = getattr(exc, 'retry_after', None) or (60 if status == 429 else 2 ** attempt)
+                    if attempt == 2 or delay > 5:
+                        await self.pause_model('模型限流或连接连续失败，本轮暂停请求', getattr(exc, 'retry_after', None) or 0)
+                        raise ModelError(self.model_pause) from None
+                    await stoppable_request(asyncio.sleep(delay))
             self.job.tokens += max(
                 tokens,
                 (len(messages[-1].get("content", "")) + len(result.get("content", "")))

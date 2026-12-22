@@ -171,6 +171,9 @@ async def create_tables():
 
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        config_columns = {row[1] for row in await conn.exec_driver_sql('PRAGMA table_info(agent_config)')}
+        if 'model_pause' not in config_columns:
+            await conn.exec_driver_sql('ALTER TABLE agent_config ADD COLUMN model_pause JSON')
         agent_columns = {row[1] for row in await conn.exec_driver_sql("PRAGMA table_info(agent_jobs)")}
         for column in ("item_plan", "current_item"):
             if column not in agent_columns:
@@ -277,6 +280,8 @@ async def create_tables():
             await conn.exec_driver_sql("ALTER TABLE game_versions ADD COLUMN source_id INTEGER")
         if "source_path" not in version_columns:
             await conn.exec_driver_sql("ALTER TABLE game_versions ADD COLUMN source_path VARCHAR(1024)")
+        if "source_revision" not in version_columns:
+            await conn.exec_driver_sql("ALTER TABLE game_versions ADD COLUMN source_revision VARCHAR(128)")
         if "checksum_algo" not in version_columns:
             await conn.exec_driver_sql("ALTER TABLE game_versions ADD COLUMN checksum_algo VARCHAR(16)")
         if "checksum" not in version_columns:

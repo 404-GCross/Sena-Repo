@@ -85,9 +85,12 @@ class AgentRequest(BaseModel):
     patch_keys: list[str] = Field(default_factory=list, max_length=10000)
     retry: bool = False
     clear_existing: bool = False
+    artwork: Literal['cover', 'background'] | None = None
 
     @model_validator(mode="after")
     def validate_clear_scope(self):
+        if self.artwork and (self.kind != 'game' or not self.game_ids or self.clear_existing or self.patch_keys):
+            raise ValueError('仅补图需要明确指定游戏条目')
         if self.clear_existing and (
             self.kind != "game" or self.game_ids or self.patch_keys
         ):

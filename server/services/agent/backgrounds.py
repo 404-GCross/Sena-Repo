@@ -24,6 +24,21 @@ class AgentBackgroundPolicy:
     selected: ScraperResult | None = None
     attempted: set[str] = field(default_factory=set, init=False, repr=False)
     saved: bool = field(default=False, init=False)
+    checks: list[dict] = field(default_factory=list, init=False)
+    transient: bool = field(default=False, init=False)
+    conflict: bool = field(default=False, init=False)
+
+    def note(self, reason, *, transient=False, conflict=False):
+        self.transient |= transient
+        self.conflict |= conflict
+        row = {'reason': reason}
+        if row not in self.checks:
+            self.checks.append(row)
+
+    def pending_reason(self):
+        if self.saved:
+            return ''
+        return '；'.join(row['reason'] for row in self.checks) or '未找到可写入的匹配背景'
 
     async def apply(self, results, game, client, session, config):
         if self.saved or game.metadata_locked or (game.bg_path and not self.overwrite) or config is None:
@@ -34,7 +49,13 @@ class AgentBackgroundPolicy:
         }
         saved_ids["vndb"] = saved_ids["vndb"].removeprefix("v")
         saved_ids = {key: val for key, val in saved_ids.items() if val}
+        results = list(results)
         urls = ranked_backgrounds(self.preference, results, selected=self.selected, saved_ids=saved_ids)
+        if not urls:
+            if any(r.background_media or r.screenshot_urls for r in results):
+                self.note('背景来源不能印证当前作品或版本', conflict=True)
+            else:
+                self.note('当前来源未提供背景图或截图')
         for url in urls:
             checkpoint()
             if url in self.attempted:
@@ -43,7 +64,15 @@ class AgentBackgroundPolicy:
             try:
                 data = await stoppable_request(asyncio.wait_for(remote_image_bytes(client, url), timeout=45))
                 await asyncio.to_thread(_verify_background, data)
-            except (OSError, httpx.HTTPError, asyncio.TimeoutError, ValueError, SyntaxError, Image.DecompressionBombError):
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                self.note(f'背景下载失败（HTTP {code}）', transient=code != 404)
+                continue
+            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+                self.note(f'背景请求失败（{type(exc).__name__}）', transient=True)
+                continue
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                self.note('背景图片无效、地址不可用或超出大小限制')
                 continue
             await session.refresh(game, attribute_names=["metadata_locked", "bg_path"])
             if game.metadata_locked or (game.bg_path and not self.overwrite):
@@ -51,16 +80,18 @@ class AgentBackgroundPolicy:
             path = config.backgrounds_path / f"{game.id}_hero.jpg"
             try:
                 await asyncio.to_thread(_save_verified_image, path, data)
-            except OSError:
-                logger.warning('Failed to save agent background for game %s', game.id)
+            except OSError as exc:
+                self.note(f'背景保存失败（{type(exc).__name__}，errno={exc.errno}）', transient=True)
+                logger.warning('Failed to save agent background for game %s errno=%s', game.id, exc.errno)
                 return
             game.bg_path = str(path)
             self.saved = True
+            self.note('已保存背景图')
             session.add(game)
             logger.info('Saved agent background for game %s (preference=%s)', game.id, self.preference)
             return
         if urls:
-            logger.info('No usable agent background for game %s', game.id)
+            logger.info('No usable agent background for game %s: %s', game.id, self.pending_reason())
 
 
 def _verify_background(data: bytes) -> None:

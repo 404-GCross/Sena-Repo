@@ -162,10 +162,28 @@ async def record(runtime, key, digest, status, summary, data=None):
     data = dict(data or {})
     scan = getattr(runtime, 'game_scan', None)
     if scan is not None and str(key) == str(scan.game.id) and not status.startswith('nsfw_'):
-        if status in ('applied', 'cached') and not scan.platform_error and not any(
-            scan.data.get(kind, {}).get('pending') for kind in ('cover', 'background')
-        ):
+        stages = {kind: scan.data.get(kind, {}) for kind in ('cover', 'background')}
+        missing = [kind for kind in stages if not scan.image_reference(kind)]
+        missing.extend(field for field in ('description', 'developer') if not getattr(scan.game, field))
+        issues = {kind: stage['pending'] for kind, stage in stages.items() if stage.get('pending')}
+        if missing:
+            data['missing_fields'] = missing
+        if issues:
+            data['artwork_issues'] = issues
+        if stages['background'].get('checks'):
+            data['background_checks'] = stages['background']['checks']
+        if status in ('applied', 'cached') and (missing or issues):
+            status = 'partial'
+        if scan.platform_error or any(stage.get('issue') == 'failed' for stage in stages.values()):
+            data['outcome'] = 'failed'
+        elif status == 'partial':
+            data['outcome'] = 'review' if any(stage.get('issue') == 'review' for stage in stages.values()) else 'incomplete'
+        if scan.data.get('metadata_retry_at'):
+            data['metadata_retry_at'] = scan.data['metadata_retry_at']
+        if status in ('applied', 'cached') and not scan.platform_error and not runtime.job.request.get('artwork'):
             scan.data['applied_digest'] = legacy_game_digest(scan.game, scan.versions, runtime.settings)
+        elif status not in ('applied', 'cached'):
+            scan.data.pop('applied_digest', None)
         data['scan_state'] = scan.data
         data['game_id'] = scan.game.id
         uncertain = len(scan.data.get('platforms', {}))
@@ -245,6 +263,26 @@ async def inspect_tool(root, source, batch, settings, args):
     return await inspect_file(root, source, item, settings)
 
 
+def discovery_batches(files):
+    batches = defaultdict(list)
+    for item in files:
+        batches[posixpath.dirname(item['relative'])].append(item)
+    for parent, siblings in batches.items():
+        # Tool IDs are local to one prompt, not the traversal order of the entire library.
+        siblings.sort(key=lambda entry: entry['relative'])
+        yield parent, [dict(entry, id=index) for index, entry in enumerate(siblings)]
+
+
+def discovery_digest(root, source_path, snapshot, settings, scrapers):
+    inputs = settings.model_dump(include={'provider', 'protocol', 'base_url', 'model', 'preferences', 'vision',
+                                          'remote_archive_mb', 'rounds'})
+    return hashlib.sha256(json.dumps([
+        'directory-v2', root.id, root.source_type, root.source_id, source_path,
+        [[item[k] for k in ('relative', 'size', 'modified', 'archive')] for item in snapshot],
+        inputs, [s.source_name for s in scrapers],
+    ], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 async def discover_root(runtime, root, preflight=None):
     session, config = runtime.session, load_config()
     source = await session.get(FileSource, root.source_id) if root.source_id else None
@@ -262,7 +300,7 @@ async def discover_root(runtime, root, preflight=None):
     }
     for saved in (
         await session.execute(
-            select(Game).where(Game.root_id == root.id, Game.is_deleted.is_(False))
+            select(Game).where(Game.root_id == root.id, Game.is_deleted.is_(False), Game.versions.any())
         )
     ).scalars():
         for provider, field in id_fields.items():
@@ -282,21 +320,22 @@ async def discover_root(runtime, root, preflight=None):
     )
     for version in known:
         existing[version.source_path or version.file_path] = version.game_id
+    loose_paths = set(await session.scalars(select(Game.folder_path).where(
+        Game.root_id == root.id, Game.is_deleted.is_(False), ~Game.versions.any())))
     catalog = Catalog(config, runtime.job.actor_id, runtime)
+    inventory_complete = True
     try:
         try:
             files = preflight[0] if preflight is not None else await collect_inventory(runtime, root, source, ignored)
         except AgentStopped:
             raise
         except Exception:
+            inventory_complete = False
             files = []
             await record(
                 runtime, root.id, "", "fallback", "目录无法进行智能分析，使用常规扫描"
             )
-        batches = defaultdict(list)
-        for item in files:
-            batches[posixpath.dirname(item["relative"])].append(item)
-        for parent, siblings in batches.items():
+        for parent, siblings in discovery_batches(files):
             if not any(
                 f["archive"] or f["relative"].lower().endswith(".exe") for f in siblings
             ):
@@ -308,9 +347,7 @@ async def discover_root(runtime, root, preflight=None):
                     {k: f[k] for k in ("id", "relative", "size", "modified", "archive")}
                     for f in batch
                 ]
-                digest = fingerprint(
-                    [root.id, source_path, root.source_id, snapshot], runtime.settings
-                )
+                digest = discovery_digest(root, source_path, snapshot, runtime.settings, catalog.scrapers)
                 old = (
                     await session.execute(
                         select(AgentResult)
@@ -324,10 +361,13 @@ async def discover_root(runtime, root, preflight=None):
                 ).scalar_one_or_none()
                 if old is not None and not runtime.job.request.get("retry"):
                     batch_archives = [f for f in batch if f["archive"]]
-                    if batch_archives and all(
-                        f["path"] in existing for f in batch_archives
+                    executables = [f for f in batch if f['relative'].lower().endswith('.exe')]
+                    if (batch_archives or executables) and all(f['path'] in existing for f in batch_archives) and all(
+                        canonical_source_path(root.source_type, root.source_id, posixpath.dirname(f['path'])) in loose_paths
+                        for f in executables
                     ):
                         assigned.update(f["path"] for f in batch_archives)
+                        assigned.update(f['path'] for f in executables)
                         await record(
                             runtime,
                             parent or str(root.id),
@@ -388,14 +428,15 @@ async def discover_root(runtime, root, preflight=None):
                             continue
                         result = catalog.results[proposal.candidate]
                         identity = (result.source_name, result.source_id)
-                        if not owners and (known_identities.get(identity) or identity in identity_groups):
-                            if not matches_source_titles(selected, result):
+                        new_archives = [f for f in selected if f['archive'] and f['path'] not in existing]
+                        if new_archives and (owners or known_identities.get(identity) or identity in identity_groups):
+                            if not matches_source_titles(new_archives, result):
                                 await record(runtime, parent, digest, 'review', '文件与目录名不能核实该作品版本，未自动并入已有游戏')
                                 continue
-                        if not owners and known_identities.get(identity):
+                        if not owners and new_archives and known_identities.get(identity):
                             owners.add(known_identities[identity])
                         archives = [
-                            ArchiveFile(Path(f["path"]).name, f["path"], f["size"])
+                            ArchiveFile(Path(f["path"]).name, f["path"], f["size"], f['modified'])
                             for f in selected
                             if f["archive"]
                         ]
@@ -417,13 +458,18 @@ async def discover_root(runtime, root, preflight=None):
                                 assigned.update(f['path'] for f in selected if f['path'] in existing)
                                 await record(runtime, parent, digest, 'review', '候选作品与文件已有的作品 ID 冲突，保留归属待核实')
                                 continue
-                            if owner.metadata_locked or owner.name_locked:
-                                assigned.update(f["path"] for f in selected)
+                            if (owner.metadata_locked or owner.name_locked or owner.nsfw_manual or owner.is_deleted or owner.entry_source != 'library'
+                                    or (new_archives and owner.release_date and result.release_date and owner.release_date != result.release_date)):
+                                assigned.update(f['path'] for f in selected if f['path'] in existing)
+                                if new_archives:
+                                    await record(runtime, parent, digest, 'review', '已有条目锁定或发行版本不符，新增文件交给常规扫描')
                                 continue
                             path = owner.folder_path
                             prefix = f"openlist://{root.source_id or 0}"
-                            if path.startswith(prefix):
+                            if path.startswith(prefix + '/'):
                                 path = path[len(prefix) :]
+                        if not archives:
+                            identity = ('directory', path)
                         if identity in identity_groups:
                             target = identity_groups[identity]
                             if owners and target.path != path:
@@ -437,7 +483,7 @@ async def discover_root(runtime, root, preflight=None):
                                 continue
                             target.archives.extend(archives)
                         else:
-                            target = GameFolder(result.title, path, archives)
+                            target = GameFolder(result.title, path, archives, verified=True)
                             identity_groups[identity] = target
                             groups.append(
                                 CompanyFolder(
@@ -552,7 +598,8 @@ async def discover_root(runtime, root, preflight=None):
             session,
         )
         await import_from_root(
-            root.id, config, session, scan_override=regular, preserve_unseen=True
+            root.id, config, session, scan_override=regular, preserve_unseen=True,
+            inventory=files if inventory_complete else None,
         )
         return files
     finally:
@@ -642,6 +689,9 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
         await session.refresh(game)
         if game.metadata_locked or game.is_deleted:
             await record(runtime, game.id, digest, 'skipped', '已锁定或已移除，保留原资料')
+            return
+        if runtime.job.request.get('artwork'):
+            await _reuse_game(runtime, game, client, config, scan)
             return
         retry_text = scan.data.get('metadata_retry_at')
         # A missing cover cannot be retried by ID before the work is bound.
@@ -778,10 +828,8 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
                 scan.data.update(metadata=scan.metadata_key(), source=result.source_name)
                 scan.data['metadata_retry_at'] = 0 if game.description and game.developer else time.time() + RECHECK_SECONDS
                 cover_pending = catalog.cover_review or ('' if scan.image_reference('cover') else '缺少封面，稍后补查')
-                scan.completed_image('cover', cover_pending, retry_soon=scan.image_error or catalog.cover_checker.unavailable
-                                     or catalog.source_unavailable or bool(decision and decision.asset and not cover_saved))
-                bg_pending = '背景未写入，稍后补查' if background_failed or not scan.image_reference('background') else ''
-                scan.completed_image('background', bg_pending, retry_soon=background_failed)
+                scan.complete_cover(catalog, cover_pending, write_failed=bool(decision and decision.asset and not cover_saved))
+                scan.complete_background(background_policy, catalog)
             await record(
                 runtime,
                 game.id,
@@ -829,7 +877,7 @@ async def _scrape_game_stages(runtime, game, versions, client, config, digest, s
                 digest,
                 outcome,
                 summary,
-                {"game_id": game.id, "fallback_completed": bool(fallback and game.cover_path and game.description and game.developer)},
+                {"game_id": game.id, "fallback_completed": bool(fallback and game.cover_path and game.bg_path and game.description and game.developer)},
             )
     finally:
         await catalog.close()
@@ -855,23 +903,34 @@ def _cover_audit(job_id, game_id, work, decision, recommended, written, reason):
 
 async def _reuse_game(runtime, game, client, config, scan):
     info = {'source': scan.data.get('source')}
-    due = [kind for kind in ('cover', 'background') if scan.image_due(kind)]
+    target = runtime.job.request.get('artwork')
+    due = [target] if target else [kind for kind in ('cover', 'background') if scan.image_due(kind)]
+    if target and scan.image_reference(target) and runtime.settings.update_mode != 'overwrite':
+        scan.completed_image(target)
+        await record(runtime, game.id, scan.key, 'cached', '图片已经存在，按仅补缺设置保留', info)
+        return
     if due:
         runtime.scan_counts['artwork_rechecks'] += 1
         catalog = Catalog(config, runtime.job.actor_id, runtime)
         before = game.updated_at
         ids = {field: getattr(game, field) for field in ID_FIELDS}
         try:
+            if not info['source']:
+                info['source'] = next((s.source_name for s in catalog.scrapers if ids.get(
+                    'vndb_id' if s.source_name == 'vndb_kana' else f'{s.source_name}_id')), None)
+            if not info['source']:
+                await record(runtime, game.id, scan.key, 'review', '缺少可用的作品绑定，请先核对资料来源', info)
+                return
             work = await catalog.bound_artwork(info['source'], ids, cover_title=game.name if 'cover' in due and runtime.settings.portrait else None)
             if work is None:
                 info['cover_checks'] = catalog.cover_checks
                 if catalog.artwork_conflict:
                     for kind in due:
-                        scan.completed_image(kind, catalog.artwork_conflict)
+                        scan.completed_image(kind, catalog.artwork_conflict, review=True)
                     await record(runtime, game.id, scan.key, 'review', catalog.artwork_conflict, info)
                     return
                 for kind in due:
-                    scan.completed_image(kind, '已绑定的来源未返回可核实的作品图片', retry_soon=catalog.source_unavailable)
+                    scan.completed_image(kind, catalog.primary_lookup_issue or '已绑定的来源未返回可核实的作品图片', retry_soon=catalog.source_unavailable)
             else:
                 decision = None
                 if 'cover' in due and runtime.settings.portrait:
@@ -888,8 +947,7 @@ async def _reuse_game(runtime, game, client, config, scan):
                         runtime.session, config, 'images', allow_background=False,
                         allow_cover=bool(work.cover_url), cover_data=decision.asset.data if decision and decision.asset else None)
                     pending = '' if saved else (decision.reason if decision else '') or '未能写入已核实的封面'
-                    scan.completed_image('cover', pending, retry_soon=bool(work.cover_url) or scan.image_error
-                                         or catalog.cover_checker.unavailable or catalog.source_unavailable)
+                    scan.complete_cover(catalog, pending, write_failed=bool(work.cover_url) and not saved)
                     if decision:
                         info['cover_decision'] = _cover_audit(runtime.job.id, game.id, work, decision, catalog.selection.cover, saved, pending or decision.selection_reason)
                 if 'background' in due:
@@ -901,16 +959,17 @@ async def _reuse_game(runtime, game, client, config, scan):
                             await policy.apply([alternate], game, client, runtime.session, config)
                             if policy.saved:
                                 break
-                    scan.completed_image('background', '' if policy.saved else '未找到可写入的匹配背景',
-                                         retry_soon=bool(policy.attempted) or catalog.source_unavailable)
+                    scan.complete_background(policy, catalog)
                 await runtime.session.commit()
         except (httpx.HTTPError, OSError, ValueError, asyncio.TimeoutError, ModelError) as exc:
             for kind in due:
                 scan.completed_image(kind, f'图片补查未完成（{type(exc).__name__}）', retry_soon=True)
         finally:
             await catalog.close()
-    pending = '；'.join(dict.fromkeys(scan.data[k]['pending'] for k in ('cover', 'background') if scan.data[k]['pending']))
-    await check_game_nsfw(runtime, game, client, config)
+    pending = '；'.join(dict.fromkeys(stage['pending'] for k in ('cover', 'background')
+                                   if (stage := scan.data.get(k, {})).get('pending')))
+    if not target or scan.image_reference(target):
+        await check_game_nsfw(runtime, game, client, config)
     await record(runtime, game.id, scan.key, 'partial' if pending else 'cached',
                  '复用已核验资料；' + (pending or '版本与图片检查完成'), info)
 
@@ -1398,10 +1457,11 @@ async def _run_job(job_id):
                                     runtime,
                                     game_id,
                                     "",
-                                    "review",
+                                    "source_fallback",
                                     f"条目处理失败（{type(exc).__name__}），可单独重试",
                                 )
-                    await reconcile_library(session, {row.root_id for row in selected})
+                    if not job.request.get('artwork'):
+                        await reconcile_library(session, {row.root_id for row in selected})
                 job.message = "任务完成，明确结果已自动应用，请查看待处理项"
                 budget_fallbacks = (
                     await session.execute(
@@ -1415,6 +1475,8 @@ async def _run_job(job_id):
                 ).scalar_one()
                 if budget_fallbacks:
                     job.message = f"任务完成；{budget_fallbacks} 项因预算限制转入常规流程，不代表资料无法识别"
+                if runtime.model_pause:
+                    job.message = f'任务已结束；{runtime.model_pause}，未核实的条目保留待处理'
                 finished = await session.execute(
                     update(AgentJob)
                     .where(AgentJob.id == job_id, AgentJob.cancel_requested.is_(False))

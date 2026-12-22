@@ -53,8 +53,7 @@ def _same_edition(first, second):
     if first.release_date and second.release_date and first.release_date != second.release_date:
         return False
     if first.nsfw_manual or second.nsfw_manual:
-        if first.is_nsfw != second.is_nsfw:
-            return False
+        return False
     titles = _titles(first) & _titles(second)
     if _key(first.name) not in titles or _key(second.name) not in titles:
         return False
@@ -105,7 +104,7 @@ async def reconcile_library(session, root_ids):
                 target.tags.append(known[tag.tag_id])
             elif tag.source == 'user':
                 existing.source = 'user'
-        for field in ('cover_path', 'bg_path', *ID_FIELDS):
+        for field in ('cover_path', 'bg_path', 'description', 'developer', 'alias', 'length', 'length_minutes', 'release_date', *ID_FIELDS):
             if not getattr(target, field):
                 setattr(target, field, getattr(game, field))
         target.is_nsfw = bool(target.is_nsfw or game.is_nsfw)
@@ -123,7 +122,7 @@ def directory_owner(folder, owners_by_file):
     if len(owners) != 1:
         return None
     owner = owners.pop()
-    if owner.name_locked or owner.metadata_locked or owner.entry_source != 'library':
+    if owner.name_locked or owner.metadata_locked or owner.nsfw_manual or owner.entry_source != 'library':
         return None
     title = _key(folder.name)
     if title not in _titles(owner) or any(archive_title(a.filename) != title for a in folder.archives):

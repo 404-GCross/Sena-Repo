@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+import sqlite3
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,14 +10,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import database
-from api.download import _get_game_and_version
+from api.download import _get_game_and_version, _manager_install_checksum
 from api.games import _library_relative_path, get_game, merge_games
-from cli import backup
+from cli import backup, library_repair
+from cli.common import CliError
 from config import Config
 from models.game import Game, GameVersion
+from models.agent import AgentJob, AgentResult
 from models.root_directory import RootDirectory
 from services.importer import import_from_root
 from services.library_identity import matches_source_titles, reconcile_library
+from services.library_repair import repair_plan, preview_id, apply_plan
 from services.scraper.base import ScraperResult
 from services.scanner import ArchiveFile, CompanyFolder, GameFolder, ScanResult
 
@@ -100,6 +106,136 @@ class LibraryIdentityTests(unittest.IsolatedAsyncioTestCase):
             await import_from_root(1, self.cfg, s, scan_override=ScanResult('/lib', [CompanyFolder('会社', '/lib/会社', [group])]))
             self.assertEqual((await s.scalars(select(Game.id))).all(), [1])
             self.assertEqual(len((await get_game(1, session=s)).versions), 2)
+
+    async def test_owned_mismatched_locked_and_split_archives_never_create_directory_cards(self):
+        path = '/lib/会社/unknown'
+        async with self.sessions.begin() as s:
+            s.add_all([self.row(1, path+'/unrelated.rar', 'unrelated.rar', name_locked=True),
+                       self.row(2, path+'/another.zip', 'another.zip', nextmoe_id='124')])
+        group = GameFolder('unknown', path, [ArchiveFile(name, f'{path}/{name}', 12)
+                                            for name in ('unrelated.rar', 'another.zip')])
+        snapshot = ScanResult('/lib', [CompanyFolder('会社', '/lib/会社', [group])])
+        async with self.sessions() as s:
+            for _ in range(2):
+                stats = await import_from_root(1, self.cfg, s, scan_override=snapshot)
+                self.assertEqual((stats['total_games'], stats['new_games']), (2, 0))
+            group.archives.append(ArchiveFile('new.zip', path+'/new.zip', 10))
+            for _ in range(2):
+                stats = await import_from_root(1, self.cfg, s, scan_override=snapshot)
+                self.assertEqual(stats['total_games'], 3)
+                self.assertIsNone(await s.scalar(select(Game.id).where(Game.folder_path == path)))
+            self.assertEqual((await s.get(GameVersion, 101)).game_id, 1)
+            self.assertEqual((await s.get(GameVersion, 102)).game_id, 2)
+            self.assertEqual(len((await s.scalars(select(GameVersion))).all()), 3)
+
+    async def test_complete_scan_expires_only_removed_versions_and_same_size_checksums(self):
+        directory = Path(self.cfg.data_path) / 'library'
+        game = directory / 'Studio' / 'Game'
+        game.mkdir(parents=True)
+        archive = game / 'Game.zip'
+        archive.write_bytes(b'old')
+        other = game / 'Game.rar'
+        other.touch()
+        async with self.sessions() as s:
+            root = RootDirectory(path=str(directory))
+            s.add(root)
+            await s.commit()
+            await import_from_root(root.id, self.cfg, s)
+            first = await s.scalar(select(GameVersion).where(GameVersion.filename == 'Game.zip'))
+            first.checksum, first.checksum_algo = 'a' * 64, 'sha256'
+            await s.commit()
+            self.assertEqual(await _manager_install_checksum(first, s, 'test'), 'a' * 64)
+            replacement = directory / 'replacement'
+            replacement.write_bytes(b'new')
+            replacement.replace(archive)
+            detail = await get_game(first.game_id, session=s)
+            self.assertIsNone(next(v for v in detail.versions if v.id == first.id).checksum)
+            self.assertIsNone(await _manager_install_checksum(first, s, 'test'))
+            first.checksum, first.checksum_algo = 'b' * 64, 'sha256'
+            await s.commit()
+            other.unlink()
+            await import_from_root(root.id, self.cfg, s, scan_override=ScanResult(str(directory)), preserve_unseen=True)
+            self.assertEqual(len((await s.scalars(select(GameVersion))).all()), 2)
+            stats = await import_from_root(root.id, self.cfg, s)
+            self.assertEqual(stats['removed_versions'], 1)
+            self.assertEqual((await s.scalars(select(GameVersion.id))).all(), [first.id])
+            self.assertIsNone(first.checksum)
+            self.assertEqual(archive.read_bytes(), b'new')
+
+    async def test_cached_openlist_inventory_retains_assigned_files_and_uses_live_hash(self):
+        async with self.sessions() as s:
+            root = RootDirectory(path='openlist://7/lib', source_id=7, source_type='openlist', source_path='/lib')
+            s.add(root)
+            await s.flush()
+            game = Game(root_id=root.id, folder_path=root.path + '/title', name='title')
+            s.add(game)
+            await s.flush()
+            for name in ('a.zip', 'b.zip'):
+                s.add(GameVersion(game_id=game.id, filename=name, platform='PC', file_size=1024,
+                    source_type='openlist', source_id=7, file_path=f'{game.folder_path}/{name}',
+                    source_path='/lib/title/' + name, source_revision='old', checksum='a' * 64, checksum_algo='sha256'))
+            await s.commit()
+            a = await s.scalar(select(GameVersion).where(GameVersion.filename == 'a.zip'))
+            with patch('api.download._openlist_file_info', return_value={'sha256':'b' * 64}):
+                self.assertEqual(await _manager_install_checksum(a, s, 'fixture'), 'b' * 64)
+            files = [dict(archive=True, path=a.source_path, size=1024, modified='replaced')]
+            stats = await import_from_root(root.id, self.cfg, s, scan_override=ScanResult('/lib'),
+                                           inventory=files, preserve_unseen=True)
+            self.assertEqual(stats['removed_versions'], 1)
+            self.assertEqual((await s.scalars(select(GameVersion.id))).all(), [a.id])
+            self.assertIsNone(a.checksum)
+            self.assertFalse(game.is_deleted)
+
+    async def test_cli_preview_requires_unchanged_evidence_and_backups_before_atomic_merge(self):
+        path = '/lib/会社/作品2'
+        cover = self.cfg.covers_path / 'fixture.jpg'
+        cover.write_bytes(b'original')
+        async with self.sessions.begin() as s:
+            owner = self.row(1, path+'/作品2.zip', '作品2.zip')
+            duplicate = self.row(2, path, 'unused', cover_path=str(cover), description='saved')
+            duplicate.versions = []
+            loose = self.row(3, '/lib/会社/loose', 'unused', name='Other')
+            loose.versions = []
+            s.add_all([owner, duplicate, loose, self.row(4, '/lib/会社/loose/作品2.rar', '作品2.rar', name_locked=True),
+                       AgentJob(id=1, kind='game', calls=7, status='completed'),
+                       AgentResult(job_id=1, key='会社/作品2', status='identified', summary='Archive', fingerprint='',
+                                   data={'root_id':'1', 'groups': [{'directory_only': False}]}),
+                       AgentResult(job_id=1, key='会社/loose', status='identified', summary='EXE', fingerprint='',
+                                   data={'groups': [{'directory_only': True}]})])
+        async with self.sessions() as s:
+            plan = await repair_plan(s)
+            self.assertEqual([item.row.id for item in plan if item.safe], [2])
+            stamp = preview_id(plan)
+        async def abort_after_merge(session, rows):
+            await apply_plan(session, rows)
+            raise RuntimeError('rollback')
+        with patch.object(library_repair, 'load_config', return_value=self.cfg), \
+             patch.object(library_repair, 'load_environment_file'), patch.object(library_repair, 'echo') as output, \
+             patch.object(database, 'init_database'), patch.object(database, '_session_factory', self.sessions):
+            await library_repair.cmd_repair(SimpleNamespace(apply=None))
+            self.assertIn(stamp, output.call_args.args[0])
+            with self.assertRaises(CliError):
+                await library_repair.cmd_repair(SimpleNamespace(apply='stale'))
+            with patch.object(backup, '_snapshot_database', side_effect=OSError()), self.assertRaises(CliError):
+                await library_repair.cmd_repair(SimpleNamespace(apply=stamp))
+            with patch.object(library_repair, 'apply_plan', side_effect=abort_after_merge), self.assertRaises(RuntimeError):
+                await library_repair.cmd_repair(SimpleNamespace(apply=stamp))
+            async with self.sessions() as s:
+                self.assertIsNone((await s.get(Game, 2)).merged_into_id)
+            await library_repair.cmd_repair(SimpleNamespace(apply=stamp))
+            with self.assertRaises(CliError):
+                await library_repair.cmd_repair(SimpleNamespace(apply=stamp))
+        archive = next((backup.backups_root(self.cfg) / 'library-repair').glob('*.zip'))
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read('covers/fixture.jpg'), b'original')
+            with sqlite3.connect(z.extract('sena_repo.db', archive.parent)) as snapshot:
+                self.assertIsNone(snapshot.execute('select merged_into_id from games where id=2').fetchone()[0])
+        async with self.sessions() as s:
+            self.assertEqual((await get_game(2, session=s)).description, 'saved')
+            self.assertEqual((await _get_game_and_version(2, 101, s))[0].id, 1)
+            self.assertEqual((await s.get(AgentJob, 1)).calls, 7)
+            self.assertFalse((await s.get(Game, 3)).is_deleted)
+            self.assertEqual(await repair_plan(s), [])
 
     async def test_admin_confirmed_merge_preserves_both_source_locations_on_next_scan(self):
         first = '/lib/Studio/Game.rar'

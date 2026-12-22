@@ -108,6 +108,20 @@ class AgentCoverTests(unittest.IsolatedAsyncioTestCase):
     async def choose(self, urls, metadata, preferred=None):
         return await self.checker.choose(urls, metadata, preferred, target=self.target)
 
+    async def test_independent_read_must_confirm_title_without_dropping_edition(self):
+        url = self.candidate('poster')
+        first = assessments((0, 'single_cover', 'zh'))
+        first['covers'][0]['visible_title'] = 'OriginaI Game'
+        self.runtime.reason.side_effect = [first, assessments((0, 'single_cover', 'zh'))]
+        decision = await self.choose([url], {})
+        self.assertEqual(decision.asset.url, url)
+        self.assertEqual(decision.checks[0]['first_titles'], ['OriginaI Game'])
+        self.assertTrue(self.runtime.reason.await_args.args[1]['target']['independent_transcription'])
+        for suffix in ('2', 'Remake', 'Collection'):
+            first['covers'][0]['visible_title'] = 'Original Game ' + suffix
+            self.runtime.reason.side_effect = [first]
+            self.assertIsNone((await self.choose([url], {})).asset)
+
     async def test_tall_stacked_primary_is_rejected_and_single_poster_is_selected(self):
         stacked = self.candidate("primary", 800, 900, stacked=True)
         poster = self.candidate("poster")

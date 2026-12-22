@@ -18,14 +18,14 @@ from models.agent import AgentJob, AgentResult
 from models.game import Game, GameVersion, PlatformCategory, PlatformCategoryRule
 from models.root_directory import RootDirectory
 from schemas.agent import AgentSettings
-from services.agent.jobs import legacy_game_digest, scrape_game, start_item
+from services.agent.jobs import discovery_batches, discovery_digest, legacy_game_digest, scrape_game, start_item
 from services.agent.covers import CoverAsset, CoverDecision, PREVIOUS_COVER_POLICY_VERSION
 from services.agent.cover_history import CoverHistory
 from services.agent.game_scan import GameScanState
 from services.agent.images import image_preview
 from services.agent.providers import ModelClient, ModelHTTPError
 from services.agent.results import item_index, public_result_data
-from services.agent.runtime import Runtime
+from services.agent.runtime import Runtime, set_model_pause
 from services.agent.settings import save_settings
 from services.scraper.base import ScraperResult
 
@@ -93,8 +93,8 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
                 name, args = 'submit', {'candidate': 0, 'evidence': 'validated edition'}
         return {'role': 'assistant', 'content': '', 'calls': [{'id': 't', 'name': name, 'arguments': args}]}, 10
 
-    async def scan(self, *, retry=False):
-        job = AgentJob(kind='game', status='running', request={'game_ids': [self.game.id], 'retry': retry},
+    async def scan(self, *, retry=False, artwork=None):
+        job = AgentJob(kind='game', status='running', request={'game_ids': [self.game.id], 'retry': retry, 'artwork': artwork},
                        item_plan={str(self.game.id): self.game.name})
         self.session.add(job)
         await self.session.commit()
@@ -103,6 +103,68 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
         await scrape_game(runtime, self.game, None)
         result = await self.session.scalar(select(AgentResult).where(AgentResult.job_id == job.id).order_by(AgentResult.id.desc()))
         return runtime, result
+
+    async def test_directory_keys_are_independent_of_sibling_traversal_order(self):
+        root = await self.session.get(RootDirectory, self.game.root_id)
+        def fingerprints(paths):
+            files = [dict(relative=p, id=i, size=1, modified=rev, archive=True) for i, (p, rev) in enumerate(paths)]
+            return {folder: discovery_digest(root, root.path, batch, self.settings, [self.source])
+                    for folder, batch in discovery_batches(files)}
+        old = [('a/two.zip', '1'), ('a/one.zip', '2'), ('b/other.zip', '1')]
+        before = fingerprints(old)
+        after = fingerprints([('new/game.zip', '1'), *reversed(old)])
+        self.assertEqual(before, {k: after[k] for k in before})
+        self.assertNotEqual(before['a'], fingerprints([('a/two.zip', '2'), *old[1:]])['a'])
+
+    async def test_configuration_pause_blocks_all_stages_until_probe_or_revision(self):
+        self.error = ModelHTTPError(400, 'chat', 'model_not_found', 'fixture')
+        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+            first, row = await self.scan()
+            self.assertEqual(first.job.calls, 1)
+            self.assertFalse(row.data['scan_state']['bad_requests'])
+            self.assertEqual((await self.scan(retry=True))[0].job.calls, 0)
+            await set_model_pause(self.session, self.revision)
+            self.error = ModelHTTPError(403, 'chat', 'fixture', 'fixture')
+            self.assertEqual((await self.scan())[0].job.calls, 1)
+            self.assertEqual((await self.scan())[0].job.calls, 0)
+            self.revision = await save_settings(self.session, self.settings)
+            self.error = None
+            self.assertGreater((await self.scan())[0].job.calls, 0)
+
+    async def test_temporary_failures_obey_retry_after_and_count_only_real_attempts(self):
+        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+            self.error = ModelHTTPError(429, 'chat', 'rate_limit_exceeded', 'fixture', 120)
+            self.assertEqual((await self.scan())[0].job.calls, 1)
+            self.assertEqual((await self.scan())[0].job.calls, 0)
+            await set_model_pause(self.session, self.revision)
+            self.error = ModelHTTPError(502, 'chat', 'fixture', 'fixture')
+            runtime, _ = await self.scan()
+            self.assertEqual(runtime.job.calls, 3)
+            self.assertEqual(self.calls, {'metadata': 4})
+
+    async def test_background_backoff_and_forced_stage_do_not_touch_platform_or_metadata(self):
+        self.game.bg_path = None
+        await self.session.commit()
+        now = int(time.time())
+        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+            for days in [1, 3, 7, 30, 30]:
+                with patch('services.agent.game_scan.time.time', return_value=now):
+                    runtime, row = await self.scan()
+                    self.assertEqual(row.status, 'partial')
+                    self.assertEqual(row.data['missing_fields'], ['background'])
+                    self.assertEqual(row.data['image_retry_at']['background'], now + days * 86400)
+                    self.assertEqual((await item_index(self.session, runtime.job, detailed=True)).counts, {'incomplete': 1})
+                    self.source.search.reset_mock()
+                    await self.scan()
+                    self.source.search.assert_not_awaited()
+                now += days * 86400
+            before = self.calls.copy()
+            self.source.search.reset_mock()
+            _, row = await self.scan(artwork='background')
+            self.source.search.assert_awaited_once_with('42')
+            self.assertEqual(self.calls, before)
+            self.assertEqual(row.data['scan_state']['background']['misses'], 1)
+            self.assertIn('未提供背景', row.data['artwork_issues']['background'])
 
     async def test_unchanged_legacy_game_and_new_versions_only_recheck_platform(self):
         job = AgentJob(kind='game', status='completed', request={})
