@@ -410,7 +410,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
       return;
     }
     var selected = "merge";
-    final mode = await showDialog<String>(
+    final mode = await showAppDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AppDialog(
@@ -564,7 +564,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
       return null;
     }
     final availability = check();
-    final mode = await showDialog<PatchConfigurationMode>(context: context, builder: (_) =>
+    final mode = await showAppDialog<PatchConfigurationMode>(context: context, builder: (_) =>
       PatchConfigurationDialog(game: m.gameName, appId: m.appId, filename: m.patchFilename ?? '', unavailableReason: availability, remote: m.sourceType == 'openlist'));
     if (!mounted || mode == null) return;
     if (mode == PatchConfigurationMode.manual) { await _showEditDialog(m, rulesOnly: true); return; }
@@ -580,7 +580,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
         await showFeedbackDialog(context, '${m.gameName}\n${result['patch_dir'] == '' ? '补丁根目录' : result['patch_dir']} → ${result['target_dir'] == '' ? '游戏根目录' : result['target_dir']}', title: '补丁规则已保存', icon: Icons.check_circle_outline);
         if (mounted) { await _loadServerPatches(); if (mounted) await _scanAndCheck(); }
       } else {
-        final edit = await showDialog<bool>(context: context, builder: (ctx) => AppDialog(section: 'Steam 补丁　/　智能配置',
+        final edit = await showAppDialog<bool>(context: context, builder: (ctx) => AppDialog(section: 'Steam 补丁　/　智能配置',
           title: '需要手动确认', child: Text(result['message']?.toString() ?? '未能确定唯一的复制规则。'),
           actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('关闭')),
             FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('转手动配置'))]));
@@ -1624,7 +1624,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
       try { installPath = await _checkedGamePath(_matches.firstWhere((game) => game.appId == m.appId)); } catch (_) {}
     }
     if (!mounted) return;
-    final saved = await showDialog<bool>(
+    final saved = await showAppDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (_) =>
@@ -1639,7 +1639,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
 
   Future<void> _showKeywordsDialog() async {
     final api = context.read<GameProvider>().api;
-    final updated = await showDialog<Map<String, dynamic>>(
+    final updated = await showAppDialog<Map<String, dynamic>>(
         context: context,
         builder: (ctx) => _KeywordMatchDialog(
               loadKeywords: () => SteamService.getTypeKeywords(api),
@@ -1811,7 +1811,7 @@ class _PatchEditDialogState extends State<_PatchEditDialog> {
   void _showLoadingDialog(String requestKey) {
     if (_loadingDialogOpen) return;
     _loadingDialogOpen = true;
-    showDialog<void>(
+    showAppDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (_) => PopScope(
@@ -2283,7 +2283,7 @@ class _PatchTreeDialogState extends State<_PatchTreeDialog> {
   Future<void> _pickTargetDir() async {
     final installPath = widget.installPath;
     if (installPath == null || installPath.isEmpty) return;
-    final selected = await showDialog<String>(
+    final selected = await showAppDialog<String>(
       context: context,
       builder: (context) => _TargetDirectoryPickerDialog(
         rootPath: installPath,

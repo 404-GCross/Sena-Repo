@@ -1350,7 +1350,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   }
 
   Future<void> _saveOpenListSource({Map<String, dynamic>? initial}) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _OpenListSourceDialog(initial: initial),
     );
@@ -1419,7 +1419,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   }
 
   Future<void> _addDirectory({required bool patchRoot}) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _SourceDirectoryDialog(
         fileSources: _fileSources,
@@ -1454,7 +1454,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
     Map<String, dynamic> item, {
     required bool patchRoot,
   }) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _SourceDirectoryDialog(
         fileSources: _fileSources,
@@ -3514,7 +3514,7 @@ class _UserManagePageState extends State<_UserManagePage> {
         actionLabel = "取消管理员";
         confirmMsg = "确定取消「${u["username"]}」的管理员权限吗？";
     }
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(actionLabel),
@@ -3562,7 +3562,7 @@ class _UserManagePageState extends State<_UserManagePage> {
     final nextmoeIdCtrl = TextEditingController(
       text: u["oauth_user_id"]?.toString() ?? "",
     );
-    final result = await showDialog<bool>(
+    final result = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("编辑用户"),
@@ -3699,7 +3699,7 @@ class _UserManagePageState extends State<_UserManagePage> {
     final passCtrl = TextEditingController();
     final nextmoeIdCtrl = TextEditingController();
     final hikarinagiIdCtrl = TextEditingController();
-    final result = await showDialog<bool>(
+    final result = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("创建用户"),

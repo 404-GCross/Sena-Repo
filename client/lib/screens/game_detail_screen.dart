@@ -128,6 +128,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
     try {
       final game = await _api.getGame(widget.gameId);
@@ -145,13 +146,18 @@ class _GameDetailScreenState extends State<GameDetailScreen>
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading)
-      return const AppScaffold(
+    if (_isLoading) {
+      return AppScaffold(
         title: "加载中",
         subtitle: "正在读取游戏详情",
-        leading: Icon(Icons.videogame_asset_outlined, size: 24),
-        child: AppStateView.loading(title: "正在加载游戏详情"),
+        leading: const Icon(Icons.videogame_asset_outlined, size: 24),
+        child: AppMotion.reveal(
+          context,
+          const AppStateView.loading(title: "正在加载游戏详情"),
+          loading: true,
+        ),
       );
+    }
     final game = _game;
     if (game == null)
       return const AppScaffold(
@@ -196,7 +202,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
           },
         ),
       ],
-      child: SingleChildScrollView(
+      child: AppMotion.reveal(context, SingleChildScrollView(
         padding: const EdgeInsets.only(bottom: 32),
         child: Center(
           child: ConstrainedBox(
@@ -831,7 +837,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
             ),
           ),
         ),
-      ),
+      )),
     );
   }
 
@@ -1871,7 +1877,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     var targetDir = defaultDir;
     if (!mounted) return;
 
-    final v = await showDialog<GameVersion>(
+    final v = await showAppDialog<GameVersion>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) {
@@ -1994,7 +2000,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     String? runningTarget;
     String? errorText;
 
-    await showDialog<void>(
+    await showAppDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => StatefulBuilder(
@@ -2498,7 +2504,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
       expectedBytes: v.fileSize,
     );
     if (mounted) {
-      showDialog(
+      showAppDialog(
         context: context,
         barrierDismissible: false,
         builder: (_) => _DownloadProgressDialog(task: task),
@@ -2507,7 +2513,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
   }
 
   Future<void> _showStoragePermissionDialog() async {
-    await showDialog(
+    await showAppDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(

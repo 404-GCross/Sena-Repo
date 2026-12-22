@@ -932,6 +932,7 @@ class _LogScreenState extends State<_ScopedLogs> {
     if (!_current || _access?.canRead(record) != true) return;
     await showModalBottomSheet<void>(
       context: context,
+      sheetAnimationStyle: AppMotion.sheet(context),
       showDragHandle: true,
       isScrollControlled: true,
       builder: (sheetContext) => ValueListenableBuilder<int>(

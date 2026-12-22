@@ -2,6 +2,7 @@
 
 import "package:file_picker/file_picker.dart";
 import "package:flutter/material.dart";
+import "../widgets/app_dialog.dart";
 import "package:shared_preferences/shared_preferences.dart";
 
 import "../services/download_service.dart";
@@ -54,7 +55,7 @@ class LocalDirs {
     required String title,
     required String message,
   }) {
-    return showDialog<bool>(
+    return showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),

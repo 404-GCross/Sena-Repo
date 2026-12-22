@@ -30,6 +30,8 @@ import "services/notification_service.dart";
 import "services/download_service.dart";
 import "services/secure_store.dart";
 import "widgets/feedback_dialog.dart";
+import "widgets/app_dialog.dart";
+import "widgets/app_motion.dart";
 import "services/tls_policy.dart";
 import "utils/theme_utils.dart";
 
@@ -160,7 +162,7 @@ Future<bool?> _showDisclaimer() async {
     home: Builder(
       builder: (context) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          showDialog<bool>(
+          showAppDialog<bool>(
             context: context,
             barrierDismissible: false,
             builder: (ctx) => AlertDialog(
@@ -360,6 +362,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
           debugShowCheckedModeBanner: false,
           scrollBehavior: const _DesktopTouchScrollBehavior(),
           theme: ThemeData(
+            pageTransitionsTheme: AppMotion.routes,
             colorScheme: _neutralSurfaceScheme(theme.accentColor),
             useMaterial3: true,
             visualDensity: VisualDensity.standard,

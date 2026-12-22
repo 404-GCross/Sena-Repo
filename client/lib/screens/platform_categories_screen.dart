@@ -90,7 +90,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
     int? reassignTo;
     if (category.versionCount > 0) {
       final targets = _categories.where((c) => c.id != category.id).toList();
-      reassignTo = await showDialog<int>(
+      reassignTo = await showAppDialog<int>(
         context: context,
         builder: (ctx) {
           int? selected = targets.isEmpty ? null : targets.first.id;
@@ -180,7 +180,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
   }
 
   Future<void> _reidentify() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("重新识别分类"),
@@ -408,7 +408,7 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
   Future<(String, String)?> _ruleDialog({PlatformCategoryRule? rule}) {
     var kind = rule?.kind ?? "keyword";
     var input = rule?.pattern ?? '';
-    return showDialog<(String, String)>(
+    return showAppDialog<(String, String)>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AppDialog(section: '平台分类　/　匹配规则',

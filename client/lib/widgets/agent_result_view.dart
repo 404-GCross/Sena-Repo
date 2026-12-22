@@ -65,7 +65,7 @@ class AgentResultView extends StatelessWidget {
 
   Future<void> taskDetails(BuildContext context) async {
     final preparation = _number(job['preparation_count']);
-    final showRecords = await showDialog<bool>(
+    final showRecords = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AppDialog(
         section: '智能体 · ${statusLabel(job['kind'])}',

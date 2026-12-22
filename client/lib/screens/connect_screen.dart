@@ -143,7 +143,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   Future<void> _showClientSetupDialog() async {
     if (!mounted) return;
-    await showDialog(
+    await showAppDialog(
       context: context,
       barrierDismissible: true,
       builder: (ctx) => _ClientSetupDialog(onDone: () => Navigator.pop(ctx)),
@@ -408,7 +408,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   void _showConnectingDialog(UserProfile profile, VoidCallback onCancel) {
     if (!mounted) return;
-    showDialog(
+    showAppDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => PopScope(canPop: false, child: AppDialog(section: '服务器连接', title: '正在连接服务器', showClose: false, width: 420,
@@ -474,7 +474,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     );
     final oauthProviders = await _oauthProvidersFor(api);
     String? oauthBusyProvider;
-    final result = await showDialog<Map<String, dynamic>>(
+    final result = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) => AlertDialog(
@@ -629,7 +629,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     final oauthProviders = await _oauthProvidersFor(api);
     String? oauthBusyProvider;
 
-    final result = await showDialog<bool>(
+    final result = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) => AlertDialog(
@@ -1215,7 +1215,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
       }
     }
 
-    await showDialog(
+    await showAppDialog(
       context: context,
       barrierDismissible: !loading,
       builder: (ctx) => StatefulBuilder(

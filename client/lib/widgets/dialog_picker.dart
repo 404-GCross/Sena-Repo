@@ -19,7 +19,7 @@ Future<String?> showStringPicker(
         : normalized;
   }
 
-  return showDialog<String>(
+  return showAppDialog<String>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (_, update) {

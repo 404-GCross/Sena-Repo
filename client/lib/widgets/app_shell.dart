@@ -7,6 +7,8 @@ import "package:provider/provider.dart";
 import "../providers/theme_provider.dart";
 import "../utils/theme_utils.dart";
 
+export 'app_motion.dart' show AppMotion;
+
 class AppRadius {
   AppRadius._();
 
@@ -14,14 +16,6 @@ class AppRadius {
   static const double md = 12;
   static const double lg = 16;
   static const double xl = 20;
-}
-
-class AppMotion {
-  AppMotion._();
-
-  static const Duration fast = Duration(milliseconds: 180);
-  static const Duration normal = Duration(milliseconds: 280);
-  static const Curve curve = Curves.easeOutCubic;
 }
 
 class AppSurface extends StatelessWidget {

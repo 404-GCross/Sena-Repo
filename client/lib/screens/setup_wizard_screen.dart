@@ -16,6 +16,7 @@ import "agent_screen.dart";
 import "../utils/source_icons.dart";
 import "../utils/theme_utils.dart";
 import "../widgets/app_shell.dart";
+import "../widgets/app_dialog.dart";
 import "../widgets/feedback_dialog.dart";
 
 class SetupWizardScreen extends StatefulWidget {
@@ -148,7 +149,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     String label, {
       bool patchRoot = false,
     }) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _SetupDirectoryDialog(
         label: label,
@@ -166,7 +167,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     String label, {
       bool patchRoot = false,
     }) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => _SetupDirectoryDialog(
         label: label,
@@ -180,7 +181,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   }
 
   Future<void> _addOpenListSource() async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) => const _SetupOpenListSourceDialog(),
     );
@@ -189,7 +190,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   }
 
   Future<void> _editOpenListSource(int index) async {
-    final payload = await showDialog<Map<String, dynamic>>(
+    final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) =>
           _SetupOpenListSourceDialog(initial: _openListSources[index]),

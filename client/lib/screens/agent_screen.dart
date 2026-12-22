@@ -487,7 +487,7 @@ Future<String?> chooseScanMode(
   }
   if (config['${kind}_ask'] == false) return mode;
   var remember = false;
-  final result = await showDialog<String>(
+  final result = await showAppDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
            builder: (ctx, update) => AppDialog(

@@ -23,7 +23,7 @@ Future<void> showFeedbackDialog(
       split < text.trimRight().length - 1;
   final summary = separate ? text.substring(0, split) : text;
   final extra = details ?? (separate ? text.substring(split + 1).trim() : null);
-  await showDialog<void>(
+  await showAppDialog<void>(
     context: context,
     builder: (dialogContext) => AppDialog(
       section: '操作结果',

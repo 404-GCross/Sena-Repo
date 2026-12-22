@@ -969,7 +969,7 @@ class _BackupScreenState extends State<BackupScreen> {
   }
 
   Future<void> _export() async {
-    final options = await showDialog<Map<String, dynamic>>(
+    final options = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (dialogContext) => const _ExportOptionsDialog(),
     );
@@ -1198,7 +1198,7 @@ class _BackupScreenState extends State<BackupScreen> {
     final fileName = picked!.files.single.name;
 
     if (!mounted) return;
-    final options = await showDialog<Map<String, String>>(
+    final options = await showAppDialog<Map<String, String>>(
       context: context,
       builder: (dialogContext) => const _ImportOptionsDialog(),
     );
@@ -1264,7 +1264,7 @@ class _BackupScreenState extends State<BackupScreen> {
       );
       await _load();
       if (!mounted) return;
-      await showDialog<void>(
+      await showAppDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: Text(data["message"]?.toString() ?? "备份已导入"),
@@ -1306,7 +1306,7 @@ class _BackupScreenState extends State<BackupScreen> {
         // A replaced account set invalidates the token; the relogin prompt handles it.
       }
       if (!mounted || !relogin) return;
-      final reloginNow = await showDialog<bool>(
+    final reloginNow = await showAppDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: const Text("重新登录"),

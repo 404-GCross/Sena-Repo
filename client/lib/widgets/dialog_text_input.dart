@@ -18,7 +18,7 @@ Future<String?> showDialogTextInput(
   String? Function(String)? validate,
 }) {
   var value = initial;
-  return showDialog<String>(
+  return showAppDialog<String>(
     context: context,
     builder: (ctx) => StatefulBuilder(
       builder: (_, update) {

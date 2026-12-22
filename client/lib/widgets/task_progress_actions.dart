@@ -182,7 +182,7 @@ Future<void> showTaskDetails(
   String title,
   TaskControl control,
   Map<String, dynamic> initial,
-) => showDialog<void>(
+) => showAppDialog<void>(
   context: context,
   builder: (_) => _TaskDetails(title, control, initial),
 );

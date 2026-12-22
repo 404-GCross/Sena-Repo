@@ -20,6 +20,8 @@ import "../models/scraper_sources.dart";
 import "../utils/theme_utils.dart";
 import "../services/download_service.dart";
 import "../widgets/app_shell.dart";
+import "../widgets/app_motion.dart" show MotionTabStack;
+import "../widgets/library_motion.dart";
 import "../widgets/feedback_dialog.dart";
 import "../widgets/empty_state.dart";
 import "../widgets/game_grid.dart";
@@ -151,13 +153,16 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildGameLibrary(GameProvider gameProvider) {
+    final games = gameProvider.games;
     return Column(
       children: [
         _buildLibraryToolbar(gameProvider),
         Expanded(
-          child: gameProvider.isLoading
-              ? const Center(child: CircularProgressIndicator())
-              : gameProvider.games.isEmpty
+          child: LibraryEntrance(
+            ready: !gameProvider.isLoading && games.isNotEmpty,
+            child: gameProvider.isLoading
+              ? AppMotion.reveal(context, const Center(child: CircularProgressIndicator()), loading: true)
+              : games.isEmpty
                   ? Center(
                       child: gameProvider.error != null
                           ? EmptyState(
@@ -180,7 +185,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       onRefresh: gameProvider.loadGames,
                       child: _isGridView
                           ? GameGrid(
-                              games: gameProvider.games,
+                              games: games,
                               coverBaseUrl: gameProvider.api.baseUrl,
                               onTap: (game) => _openDetail(game),
                               selectedIds: _selectedIds,
@@ -189,7 +194,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               controller: _scrollController,
                             )
                           : GameList(
-                              games: gameProvider.games,
+                              games: games,
                               coverBaseUrl: gameProvider.api.baseUrl,
                               onTap: (game) => _openDetail(game),
                               selectedIds: _selectedIds,
@@ -198,6 +203,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               controller: _scrollController,
                             ),
                     ),
+          ),
         ),
       ],
     );
@@ -210,8 +216,8 @@ class _HomeScreenState extends State<HomeScreen> {
     final cs = Theme.of(context).colorScheme;
 
     return AnimatedSize(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
+      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
+      curve: AppMotion.curve,
       child: _toolbarVisible
           ? Container(
               height: 62,
@@ -395,10 +401,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _animateFilterSheet(double target) {
     if (!_filterSheetAttached) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _setFilterSheetSize(target);
+      return;
+    }
     _filterSheetController!.animateTo(
       target.clamp(_filterSheetMinSize, _filterSheetMaxSize),
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
+      duration: AppMotion.normal,
+      curve: AppMotion.settle,
     );
   }
 
@@ -508,6 +518,10 @@ class _HomeScreenState extends State<HomeScreen> {
     final target = (position.pixels - velocity * 0.18)
         .clamp(position.minScrollExtent, position.maxScrollExtent);
     if ((target - position.pixels).abs() < 1) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      position.jumpTo(target);
+      return;
+    }
     position.animateTo(
       target,
       duration: const Duration(milliseconds: 360),
@@ -561,6 +575,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _filterSheetDrag = null;
     return showModalBottomSheet<void>(
       context: context,
+      sheetAnimationStyle: AppMotion.sheet(context),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       constraints: const BoxConstraints(maxWidth: 560),
@@ -904,8 +919,8 @@ class _HomeScreenState extends State<HomeScreen> {
         },
         borderRadius: BorderRadius.circular(12),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
+          duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
+          curve: AppMotion.curve,
           width: 56,
           height: 48,
           decoration: BoxDecoration(
@@ -995,7 +1010,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final lockedCount = selected.where((game) => game.metadataLocked).length;
     final target = selected.isEmpty || lockedCount < selected.length;
     final count = _selectedIds.length;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(target ? "锁定元数据" : "解锁元数据"),
@@ -1057,7 +1072,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final sel = Set<String>.from(config.enabled);
     String mode = "missing";
 
-    final result = await showDialog<Map<String, dynamic>>(
+    final result = await showAppDialog<Map<String, dynamic>>(
         context: context,
         builder: (ctx) {
           return StatefulBuilder(
@@ -1257,6 +1272,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     if (_isWide(context)) return null;
     return NavigationBar(
+      animationDuration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.normal,
       selectedIndex: _currentTab,
       onDestinationSelected: (i) {
         setState(() => _currentTab = i);
@@ -1370,7 +1386,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _filterChipShell({required bool active, required Widget child}) {
     final cs = Theme.of(context).colorScheme;
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
+      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
       decoration: BoxDecoration(
         color: active
@@ -1512,20 +1528,10 @@ class _HomeScreenState extends State<HomeScreen> {
               child: Column(children: [
                 if (_scrapeProgress >= 0)
                   _homeScrapeProgress(),
-                Expanded(
-                    child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 300),
-                  switchInCurve: Curves.easeOut,
-                  switchOutCurve: Curves.easeIn,
-                  transitionBuilder: (child, animation) => SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0.04, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(
-                        parent: animation, curve: Curves.easeOut)),
-                    child: FadeTransition(opacity: animation, child: child),
-                  ),
-                  child: IndexedStack(index: _currentTab, children: pages),
+                Expanded(child: MotionTabStack(
+                  index: _currentTab,
+                  desktop: !_isHandheldPlatform,
+                  children: pages,
                 )),
               ]),
             ),
@@ -1534,8 +1540,8 @@ class _HomeScreenState extends State<HomeScreen> {
           floatingActionButton: _multiSelect || !_isAdmin
               ? null
               : AnimatedScale(
-                  duration: const Duration(milliseconds: 250),
-                  curve: Curves.easeInOut,
+                  duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.normal,
+                  curve: _currentTab == 0 ? AppMotion.settle : AppMotion.curve,
                   scale: _currentTab == 0 ? 1.0 : 0.0,
                   child: FloatingActionButton.extended(
                     onPressed: _currentTab == 0

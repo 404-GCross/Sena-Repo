@@ -8,6 +8,7 @@ import "../utils/description_markdown.dart";
 import "../utils/source_icons.dart";
 import "../utils/theme_utils.dart";
 import "app_shell.dart";
+import "app_dialog.dart";
 import "read_scraper_sources.dart";
 
 Future<int?> showNewGameDialog(
@@ -16,7 +17,7 @@ Future<int?> showNewGameDialog(
   String? initialQuery,
   String title = "新建条目",
 }) {
-  return showDialog<int>(
+  return showAppDialog<int>(
     context: context,
     builder: (_) => NewGameDialog(
       api: api,

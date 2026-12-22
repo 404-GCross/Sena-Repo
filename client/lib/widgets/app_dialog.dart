@@ -1,6 +1,74 @@
 import 'package:flutter/material.dart';
 
 import '../utils/theme_utils.dart';
+import 'app_motion.dart';
+
+Future<T?> showAppDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  bool barrierDismissible = true,
+}) {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  return navigator.push(_AppDialogRoute<T>(
+    context: context,
+    builder: builder,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+    barrierColor: DialogTheme.of(context).barrierColor ?? Colors.black54,
+    barrierDismissible: barrierDismissible,
+    reduced: MediaQuery.disableAnimationsOf(context),
+  ));
+}
+
+class _AppDialogRoute<T> extends DialogRoute<T> {
+  _AppDialogRoute({
+    required super.context,
+    required super.builder,
+    required super.themes,
+    required super.barrierColor,
+    required super.barrierDismissible,
+    required this.reduced,
+  }) : super(traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop);
+
+  final bool reduced;
+  CurvedAnimation? _surface;
+
+  @override
+  Duration get transitionDuration => reduced ? Duration.zero : AppMotion.pop;
+
+  @override
+  Duration get reverseTransitionDuration => reduced ? Duration.zero : AppMotion.fast;
+
+  @override
+  Widget buildTransitions(BuildContext context, Animation<double> animation,
+      Animation<double> secondaryAnimation, Widget child) {
+    if (reduced || MediaQuery.disableAnimationsOf(context)) return child;
+    final surface = _surface ??= CurvedAnimation(
+      parent: animation,
+      curve: AppMotion.settle,
+      reverseCurve: AppMotion.curve,
+    );
+    return AnimatedBuilder(
+      animation: surface,
+      child: child,
+      builder: (context, child) {
+        final t = surface.value;
+        return Transform.translate(
+          offset: Offset(0, 13 * (1 - t)),
+          child: Transform.scale(
+            scale: .91 + .09 * t,
+            child: Opacity(opacity: t.clamp(0.0, 1.0), child: child),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _surface?.dispose();
+    super.dispose();
+  }
+}
 
 /// Short dialogs size to their content; the action bar stays outside the scroll area.
 class AppDialog extends StatelessWidget {
@@ -411,7 +479,7 @@ Future<bool?> confirmAppAction(
   bool destructive = false,
 }) {
   final cs = Theme.of(context).colorScheme;
-  return showDialog<bool>(
+  return showAppDialog<bool>(
     context: context,
     builder: (ctx) => AppDialog(
       section: section,

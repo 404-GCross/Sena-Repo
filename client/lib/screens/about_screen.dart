@@ -15,6 +15,7 @@ import "../utils/source_icons.dart";
 import "../utils/theme_utils.dart";
 import "../utils/version.dart";
 import "../widgets/app_shell.dart";
+import "../widgets/app_dialog.dart";
 import "../widgets/feedback_dialog.dart";
 import "../widgets/server_address_text.dart";
 
@@ -247,7 +248,7 @@ class _AboutScreenState extends State<AboutScreen> {
     required List<Widget> rows,
     Widget? footer,
   }) {
-    return showDialog<void>(
+    return showAppDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(
@@ -418,7 +419,7 @@ class _AboutScreenState extends State<AboutScreen> {
       await _openUrl(fallbackUrl);
       return;
     }
-    await showDialog<void>(
+    await showAppDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(
@@ -455,7 +456,7 @@ class _AboutScreenState extends State<AboutScreen> {
   }
 
   void _showDisclaimer() {
-    showDialog<void>(
+    showAppDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(

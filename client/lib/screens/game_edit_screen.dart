@@ -271,7 +271,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
   }
 
   void _showLoadingDialog() {
-    showDialog(
+    showAppDialog(
       context: context,
       barrierDismissible: false,
       builder: (_) => const PopScope(
@@ -298,7 +298,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
   Future<void> _moveVersionDialog(version) async {
     final searchCtrl = TextEditingController();
     var results = <Map<String, dynamic>>[];
-    final targetId = await showDialog<int>(
+    final targetId = await showAppDialog<int>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) => AlertDialog(
@@ -435,7 +435,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
         .platforms
         .map((category) => {"label": category.name, "value": category.name})
         .toList();
-    final selected = await showDialog<String>(
+    final selected = await showAppDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("修改平台"),
@@ -468,7 +468,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
 
   Future<void> _changeVersionPassword(GameVersion version) async {
     final ctrl = TextEditingController(text: version.extractPassword ?? "");
-    final password = await showDialog<String>(
+    final password = await showAppDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("预填解压密码"),
@@ -535,7 +535,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
   Future<void> _mergeGameDialog() async {
     final searchCtrl = TextEditingController();
     var results = <Map<String, dynamic>>[];
-    final targetId = await showDialog<int>(
+    final targetId = await showAppDialog<int>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) => AlertDialog(
@@ -674,7 +674,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
   Future<void> _toggleLock() async {
     final target = !_locked;
     if (target) {
-      final confirmed = await showDialog<bool>(
+      final confirmed = await showAppDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text("锁定元数据"),
@@ -709,7 +709,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
 
   Future<void> _toggleNameLock() async {
     final target = !_nameLocked;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(target ? "锁定名称" : "恢复自动命名"),
@@ -2708,7 +2708,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
 
   Future<void> _promptImageUrl({required bool cover}) async {
     final ctrl = TextEditingController();
-    final url = await showDialog<String>(
+    final url = await showAppDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(cover ? "封面 URL" : "背景 URL"),
@@ -2878,7 +2878,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
   }
 
   Future<void> _promptNextmoeBinding() async {
-    final goBind = await showDialog<bool>(
+    final goBind = await showAppDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(
@@ -2982,7 +2982,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
     final sources = mode.choices;
     final src = sources.length == 1
         ? sources.keys.first
-        : await showDialog<String>(
+        : await showAppDialog<String>(
             context: context,
             builder: (ctx) => _MetadataSourceDialog(sources: sources),
           );
@@ -2990,7 +2990,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
 
     // Step 2: Search with inline loading + results. The NextMoe token is
     // checked inside the search call so a refresh never delays the dialog.
-    final picked = await showDialog<Object?>(
+    final picked = await showAppDialog<Object?>(
       context: context,
       builder: (ctx) => _MetadataSearchDialog(
         sourceKey: src,
@@ -3123,7 +3123,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
             ? _bgUrl.text
             : "$_baseUrl/api/files/backgrounds/${_bgUrl.text.split("/").last}?v=$_bgVersion";
 
-    final confirmed = await showDialog<Map<String, bool>?>(
+    final confirmed = await showAppDialog<Map<String, bool>?>(
       context: context,
       builder: (ctx) => _MetadataApplyDialog(
         sourceName: sources[src] ?? src,
@@ -3265,6 +3265,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
     if (isCompact) {
       return showModalBottomSheet<String>(
         context: context,
+        sheetAnimationStyle: AppMotion.sheet(context),
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
         builder: (ctx) => _HeroBackgroundPickerSheet(
@@ -3273,7 +3274,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
         ),
       );
     }
-    return showDialog<String>(
+    return showAppDialog<String>(
       context: context,
       builder: (ctx) => _HeroBackgroundPickerDialog(
         screenshots: screenshots,
@@ -3290,6 +3291,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
     if (isCompact) {
       return showModalBottomSheet<String>(
         context: context,
+        sheetAnimationStyle: AppMotion.sheet(context),
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
         builder: (ctx) => _CoverPickerSheet(
@@ -3298,7 +3300,7 @@ class _GameEditScreenState extends State<GameEditScreen> {
         ),
       );
     }
-    return showDialog<String>(
+    return showAppDialog<String>(
       context: context,
       builder: (ctx) => _CoverPickerDialog(
         covers: covers,
@@ -4481,6 +4483,7 @@ class _MetadataApplyDialogState extends State<_MetadataApplyDialog> {
     if (compact) {
       return showModalBottomSheet<void>(
         context: context,
+        sheetAnimationStyle: AppMotion.sheet(context),
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
         builder: (ctx) => _MetadataDescriptionSheet(
@@ -4489,7 +4492,7 @@ class _MetadataApplyDialogState extends State<_MetadataApplyDialog> {
         ),
       );
     }
-    return showDialog<void>(
+    return showAppDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
         backgroundColor: Colors.transparent,
