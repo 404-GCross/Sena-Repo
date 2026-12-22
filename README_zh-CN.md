@@ -4,6 +4,8 @@
 
 # Sena Repo
 
+**自托管的跨平台视觉小说游戏库**
+
 [English](README.md) | [简体中文](README_zh-CN.md)
 
 ![Release](https://img.shields.io/github/v/release/404-GCross/Sena-Repo)
@@ -11,24 +13,24 @@
 ![License](https://img.shields.io/github/license/404-GCross/Sena-Repo)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-blue)
 
-项目名称中的**Sena**来源于游戏[想要传达给你的爱恋](https://www.kungal.com/galgame/31)中的女主角[姬野星奏](https://www.kungal.com/galgame/character/38022)
+项目名中的 **Sena** 取自《[想要传达给你的爱恋](https://www.kungal.com/galgame/31)》的女主角[姬野星奏](https://www.kungal.com/galgame/character/38022)。
 
 </div>
 
----
 ## 简介
-**Sena Repo** 是一款自托管、跨平台、功能丰富的视觉小说服务端管理器，支持游戏一键安装与 Steam 补丁注入。
 
-Sena-Repo并非本地游戏管理器，而是一套服务端视觉小说管理解决方案。
+**Sena Repo** 让你在自己的服务器或 NAS 上集中管理收藏的 Galgame。无论使用 Windows、Linux 还是 Android，你都可以浏览同一个游戏库，选择适合当前设备的版本下载安装。
+
+服务端负责扫描游戏和补丁，整理作品资料。客户端负责下载和解压游戏，还能为本机已安装的 Steam 游戏应用补丁。
 
 ## 主要功能
 
-- 🖼️ **更直接美观的资源库** — 扫描刮削分类您的视觉小说游戏文件，并在客户端排列显示
-- 🌐 **方便的下载安装** — 客户端能自动下载并解压到指定目录，并提供导入为steam第三方游戏与生成快捷方式的功能
-- 🎮**Steam补丁注入** — 扫描刮削匹配补丁文件，为您在steam上购买的视觉小说游戏注入补丁
-
-
----
+- 🖼️ **游戏库管理** — 自动扫描游戏，获取封面、背景、简介和标签，支持按会社、标签和平台筛选。
+- 📦 **多版本管理** — 在同一作品的详情页查看不同平台和语言的版本，按需选择下载。
+- 🌐 **一键下载安装** — 自动下载并解压到指定目录。在 Windows 和 Linux 上，你可以将游戏作为「非 Steam 游戏」添加到 Steam 库；在 Windows 上还可以创建桌面快捷方式。
+- 🎮 **Steam 补丁管理** — 按 Steam AppID 为已安装的游戏匹配汉化、音声等补丁，选好后一键应用。
+- ✨ **智能体辅助** — 启用后，AI 可以帮你识别游戏、匹配作品资料、筛选封面，并判断补丁的安装目录。
+- ☁️ **多种存储方式** — 游戏库和补丁库都可接入服务器本地目录或 OpenList，无需重新搬运已有收藏。
 
 ## 截图
 
@@ -36,60 +38,51 @@ Sena-Repo并非本地游戏管理器，而是一套服务端视觉小说管理�
   <tr valign="top">
     <td align="center" width="50%">
       <b>游戏库</b><br>
-      <i>网格 / 列表双视图，按会社、标签、平台筛选</i><br>
-      <img src="Documentation/gallery/library.png" width="95%">
+      <i>切换网格或列表视图，按会社、标签和平台筛选</i><br>
+      <img src="Documentation/gallery/library.png" width="95%" alt="游戏库">
     </td>
     <td align="center" width="50%">
       <b>Steam 补丁管理</b><br>
-      <i>客户端 / 服务端双 Tab，自动匹配与注入</i><br>
-      <img src="Documentation/gallery/steam-patch.png" width="95%">
+      <i>配置补丁规则，查看匹配结果并应用补丁</i><br>
+      <img src="Documentation/gallery/steam-patch.png" width="95%" alt="Steam 补丁管理">
     </td>
   </tr>
   <tr valign="top">
     <td align="center" width="50%">
-      <b>游戏详情页</b><br>
-      <i>封面、背景、简介、标签、版本列表与下载</i><br>
-      <img src="Documentation/gallery/detail-1.png" width="95%">
+      <b>游戏详情</b><br>
+      <i>阅读作品简介，查看标签和可下载的版本</i><br>
+      <img src="Documentation/gallery/detail-1.png" width="95%" alt="游戏详情">
     </td>
     <td align="center" width="50%">
-      <b>元数据编辑</b><br>
-      <i>多源刮削结果逐字段对比勾选</i><br>
-      <img src="Documentation/gallery/edit.png" width="95%">
+      <b>资料编辑</b><br>
+      <i>对比不同来源的资料，逐项选择要保留的内容</i><br>
+      <img src="Documentation/gallery/edit.png" width="95%" alt="游戏资料编辑">
     </td>
   </tr>
   <tr valign="top">
     <td align="center" width="50%">
       <b>我的</b><br>
-      <i>个人信息、用户管理与设置</i><br>
-      <img src="Documentation/gallery/profile.png" width="95%">
+      <i>编辑个人资料、管理用户和调整设置</i><br>
+      <img src="Documentation/gallery/profile.png" width="95%" alt="个人资料与设置">
     </td>
-    <td align="center" width="50%">
-    </td>
+    <td width="50%"></td>
   </tr>
-
-  
 </table>
-
-
-
-
----
 
 ## 快速开始
 
-安装与使用教程请查看文档：**[https://sena-repo.github.io](https://sena-repo.github.io/)**
+先按照[快速开始指南](https://sena-repo.github.io/guide/quick-start)部署服务端，再[下载客户端](https://sena-repo.github.io/download)并连接到服务器。在客户端添加游戏目录，完成初始化后，服务端就会自动扫描你的收藏。
 
----
+更多功能和配置说明见 [Sena Repo 官方文档](https://sena-repo.github.io/)。
 
 ## 贡献
 
-欢迎任何形式的贡献！请查看 [CONTRIBUTING_zh-CN.md](./CONTRIBUTING_zh-CN.md) 了解如何开始。
-
----
+欢迎反馈问题、提出建议、完善文档或提交代码。参与方式见[贡献指南](./CONTRIBUTING_zh-CN.md)。
 
 ## 特别鸣谢
 
-本项目在开发过程中参考与学习了以下优秀开源项目（排名不分先后）：
+Sena Repo 在开发过程中借鉴了以下开源项目。感谢各位作者和贡献者！
+
 - [mcmilk/7-Zip-zstd](https://github.com/mcmilk/7-Zip-zstd)
 - [OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList)
 - [KunMoe/kun-galgame-forum](https://github.com/KunMoe/kun-galgame-forum)
@@ -102,38 +95,21 @@ Sena-Repo并非本地游戏管理器，而是一套服务端视觉小说管理�
 - [bggRGjQaUbCoE/PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus)
 - [moraroy/NonSteamLaunchers-On-Steam-Deck](https://github.com/moraroy/NonSteamLaunchers-On-Steam-Deck)
 
-感谢以上项目作者以及贡献者的付出。
-
----
-
 ## 数据来源
 
-- Galgame 元数据来自 **NextMoe·未萌 开放 API**（`https://api.nextmoe.dev/v2`）。按其署名要求，Galgame 数据标注为 **「鲲 Galgame 论坛」**。
-
----
+Sena Repo 支持从 NextMoe、VNDB、Bangumi、Steam 和 Hikarinagi 获取游戏资料。通过 **NextMoe·未萌开放 API**（`https://api.nextmoe.dev/v2`）获取的 Galgame 数据，按要求署名为 **「鲲 Galgame 论坛」**。
 
 ## 免责声明
 
-- 本项目为开源项目，仅用于合法用途，管理您有权使用的游戏/应用，如有侵权请告知。
-- 您需要自行确认资源与第三方组件的合法性。
-- 本项目不提供游戏本体、破解资源、绕过授权的能力或任何违规用途的支持。
-- 本项目由 AI 辅助开发，安全性未经审计，服务端部署至公网前请自行加固。
-- 本项目在后续更新中可能涉及服务端变动，可能存在无法保留数据更新的可能。
-
+- 请仅使用 Sena Repo 管理你有权使用的游戏和应用，并自行确认所用资源及第三方组件符合法律和授权要求。如有侵权，请联系我们。
+- 本项目不提供游戏本体、破解资源或绕过授权的功能，也不支持任何违法用途。
+- 本项目使用 AI 辅助开发，尚未经过安全审计。将服务端开放到公网前，请先做好安全加固。
+- 服务端更新可能影响已有数据的兼容性，请在升级前备份数据。
 
 ## 开源协议
 
-本项目采用 **GNU Affero General Public License v3.0 (AGPL-3.0)**。
+Sena Repo 采用 [GNU Affero General Public License v3.0（AGPL-3.0）](./LICENSE)。你可以使用、复制、修改和分发本项目，也可以将其用于商业用途。
 
-**您可以：**
-- 自由使用、复制、修改、分发本项目
-- 将本项目用于商业或非商业用途
-- 将修改后的版本作为网络服务运行
+分发时，请保留版权和许可声明，并按协议要求提供相应的源代码。分发修改版时须沿用 AGPL-3.0。
 
-**您需要：**
-- 分发或公开部署修改后的版本时，开源你的修改
-- 即使只通过网络提供服务（不分发二进制），也要提供源代码
-- 保留原始版权声明和许可声明
-- 使用相同的 AGPL-3.0 许可证
-
-**简单来说：** 自己用随便改；如果把修改版给别人用或部署成公共服务，代码也要开源。
+如果你将修改版作为网络服务提供给用户，即使没有分发程序，也须在显著位置告知用户如何免费获取该版本的相应源代码。
