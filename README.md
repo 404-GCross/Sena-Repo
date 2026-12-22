@@ -34,40 +34,59 @@ The server scans your games and patches and organizes game metadata. The client 
 
 ## Screenshots
 
+<details>
+<summary><strong>Windows / Linux · Desktop</strong> (4 screenshots)</summary>
+
+These desktop views use sample data. Click any image to view it at full size.
+
 <table align="center">
   <tr valign="top">
     <td align="center" width="50%">
       <b>Library</b><br>
-      <i>Switch between grid and list views and filter by studio, tag, or platform</i><br>
-      <img src="Documentation/gallery/library.png" width="95%" alt="Game library">
+      <a href="Documentation/gallery/desktop-library.webp"><img src="Documentation/gallery/desktop-library.webp" width="100%" alt="Grid of game covers in the desktop library"></a>
     </td>
-    <td align="center" width="50%">
-      <b>Steam Patch Management</b><br>
-      <i>Configure patch rules, review matches, and apply patches</i><br>
-      <img src="Documentation/gallery/steam-patch.png" width="95%" alt="Steam patch management">
-    </td>
-  </tr>
-  <tr valign="top">
     <td align="center" width="50%">
       <b>Game Details</b><br>
-      <i>Read the synopsis, browse tags, and see available downloads</i><br>
-      <img src="Documentation/gallery/detail-1.png" width="95%" alt="Game details">
-    </td>
-    <td align="center" width="50%">
-      <b>Metadata Editing</b><br>
-      <i>Compare sources and choose what to keep for each field</i><br>
-      <img src="Documentation/gallery/edit.png" width="95%" alt="Game metadata editor">
+      <a href="Documentation/gallery/desktop-details.webp"><img src="Documentation/gallery/desktop-details.webp" width="100%" alt="Game synopsis, tags, and download options on desktop"></a>
     </td>
   </tr>
   <tr valign="top">
     <td align="center" width="50%">
-      <b>Profile</b><br>
-      <i>Edit your profile, manage users, and adjust settings</i><br>
-      <img src="Documentation/gallery/profile.png" width="95%" alt="Profile and settings">
+      <b>Downloads</b><br>
+      <a href="Documentation/gallery/desktop-downloads.webp"><img src="Documentation/gallery/desktop-downloads.webp" width="100%" alt="Active and completed downloads on desktop"></a>
     </td>
-    <td width="50%"></td>
+    <td align="center" width="50%">
+      <b>Steam Patches</b><br>
+      <a href="Documentation/gallery/desktop-steam-patches.webp"><img src="Documentation/gallery/desktop-steam-patches.webp" width="100%" alt="Patches matched to locally installed Steam games"></a>
+    </td>
   </tr>
 </table>
+
+</details>
+
+<details>
+<summary><strong>Android · Mobile</strong> (3 screenshots)</summary>
+
+These Android views use sample data. Tap any image to view it at full size.
+
+<table align="center">
+  <tr valign="top">
+    <td align="center" width="33%">
+      <b>Library</b><br>
+      <a href="Documentation/gallery/android-library.webp"><img src="Documentation/gallery/android-library.webp" width="100%" alt="Two-column grid of game covers on Android"></a>
+    </td>
+    <td align="center" width="33%">
+      <b>Game Details</b><br>
+      <a href="Documentation/gallery/android-details.webp"><img src="Documentation/gallery/android-details.webp" width="100%" alt="Game synopsis and metadata on Android"></a>
+    </td>
+    <td align="center" width="33%">
+      <b>Version Selection</b><br>
+      <a href="Documentation/gallery/android-versions.webp"><img src="Documentation/gallery/android-versions.webp" width="100%" alt="Choosing a game version and install folder on Android"></a>
+    </td>
+  </tr>
+</table>
+
+</details>
 
 ## Quick Start
 

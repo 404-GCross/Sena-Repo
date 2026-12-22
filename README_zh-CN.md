@@ -34,40 +34,59 @@
 
 ## 截图
 
+<details>
+<summary><strong>Windows / Linux · 桌面端</strong>（4 张）</summary>
+
+以下为桌面客户端使用示例数据渲染的界面，点击图片可查看原图。
+
 <table align="center">
   <tr valign="top">
     <td align="center" width="50%">
       <b>游戏库</b><br>
-      <i>切换网格或列表视图，按会社、标签和平台筛选</i><br>
-      <img src="Documentation/gallery/library.png" width="95%" alt="游戏库">
+      <a href="Documentation/gallery/desktop-library.webp"><img src="Documentation/gallery/desktop-library.webp" width="100%" alt="桌面端游戏库的封面网格"></a>
+    </td>
+    <td align="center" width="50%">
+      <b>游戏详情</b><br>
+      <a href="Documentation/gallery/desktop-details.webp"><img src="Documentation/gallery/desktop-details.webp" width="100%" alt="桌面端的作品简介、标签和下载入口"></a>
+    </td>
+  </tr>
+  <tr valign="top">
+    <td align="center" width="50%">
+      <b>下载管理</b><br>
+      <a href="Documentation/gallery/desktop-downloads.webp"><img src="Documentation/gallery/desktop-downloads.webp" width="100%" alt="桌面端的下载进度和已完成任务"></a>
     </td>
     <td align="center" width="50%">
       <b>Steam 补丁管理</b><br>
-      <i>配置补丁规则，查看匹配结果并应用补丁</i><br>
-      <img src="Documentation/gallery/steam-patch.png" width="95%" alt="Steam 补丁管理">
+      <a href="Documentation/gallery/desktop-steam-patches.webp"><img src="Documentation/gallery/desktop-steam-patches.webp" width="100%" alt="本机 Steam 游戏与补丁的匹配结果"></a>
     </td>
-  </tr>
-  <tr valign="top">
-    <td align="center" width="50%">
-      <b>游戏详情</b><br>
-      <i>阅读作品简介，查看标签和可下载的版本</i><br>
-      <img src="Documentation/gallery/detail-1.png" width="95%" alt="游戏详情">
-    </td>
-    <td align="center" width="50%">
-      <b>资料编辑</b><br>
-      <i>对比不同来源的资料，逐项选择要保留的内容</i><br>
-      <img src="Documentation/gallery/edit.png" width="95%" alt="游戏资料编辑">
-    </td>
-  </tr>
-  <tr valign="top">
-    <td align="center" width="50%">
-      <b>我的</b><br>
-      <i>编辑个人资料、管理用户和调整设置</i><br>
-      <img src="Documentation/gallery/profile.png" width="95%" alt="个人资料与设置">
-    </td>
-    <td width="50%"></td>
   </tr>
 </table>
+
+</details>
+
+<details>
+<summary><strong>Android · 移动端</strong>（3 张）</summary>
+
+以下为 Android 客户端使用示例数据渲染的界面，点击图片可查看原图。
+
+<table align="center">
+  <tr valign="top">
+    <td align="center" width="33%">
+      <b>游戏库</b><br>
+      <a href="Documentation/gallery/android-library.webp"><img src="Documentation/gallery/android-library.webp" width="100%" alt="Android 游戏库的双列封面网格"></a>
+    </td>
+    <td align="center" width="33%">
+      <b>游戏详情</b><br>
+      <a href="Documentation/gallery/android-details.webp"><img src="Documentation/gallery/android-details.webp" width="100%" alt="Android 上的作品简介和游戏资料"></a>
+    </td>
+    <td align="center" width="33%">
+      <b>版本选择</b><br>
+      <a href="Documentation/gallery/android-versions.webp"><img src="Documentation/gallery/android-versions.webp" width="100%" alt="Android 上的下载版本和安装目录选择框"></a>
+    </td>
+  </tr>
+</table>
+
+</details>
 
 ## 快速开始
 
