@@ -27,6 +27,7 @@ from utils.process_lock import process_lock, scan_lock_path
 from schemas.agent import AgentSettings
 from services.agent.inventory import (
     archive_evidence,
+    game_discovery_files,
     inventory,
     relative_path,
     InventoryStopped,
@@ -674,6 +675,67 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 (await session.execute(select(AgentResult.status))).scalars().all()
             )
             self.assertIn("model_fallback", statuses)
+
+    def test_backup_detection_needs_a_matching_parent_executable(self):
+        paths = [
+            'Studio/Game/Backup/GAME_v1.02.exe',
+            'Studio/Game/Game.exe',
+            'Studio/Game/Backup/Game2.exe',
+            'Studio/Game/Backup/Other.exe',
+            'Studio/Game/Backup/Game.7z',
+            'Studio/Game/Backup/Readme.txt',
+            'Studio/Game/Edition/Game.exe',
+            'Studio/Other/Backup/Game.exe',
+            'Studio/Backup/Game.exe',
+        ]
+        files = [dict(relative=path, archive=path.endswith('.7z')) for path in paths]
+        self.assertEqual(game_discovery_files(files), files[1:])
+
+    async def test_loose_game_backup_exes_never_become_cards_or_unresolved_files(self):
+        await self.configure()
+        library = Path(self.tmp.name) / 'library'
+        game_dir = library / 'Studio' / 'Game'
+        for name in ('Game3.exe', '原版备份/Game3.exe', '官方修正补丁备份/Game3_ver101.exe'):
+            path = game_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        async with self.sessions.begin() as s:
+            root = RootDirectory(path=str(library), enable_batch_scrape=False)
+            s.add(root)
+            await s.flush()
+
+        seen = []
+
+        async def turn(messages, tools):
+            if not any(m['role'] == 'tool' for m in messages):
+                seen.extend(f['relative'] for f in json.loads(messages[1]['content'])['files'])
+                name, args = 'search', {'query': 'Test Game'}
+            else:
+                name = 'submit'
+                args = {'groups': [{'candidate': 0, 'files': [0], 'evidence': 'Game3.exe'}]}
+            return {'role': 'assistant', 'content': '', 'calls': [
+                {'id': 'task', 'name': name, 'arguments': args},
+            ]}, 1
+
+        with patch.object(ModelClient, 'turn', side_effect=turn), \
+             patch('services.agent.metadata._build_scrapers', return_value=[FakeScraper()]):
+            for clear in (True, False):
+                async with self.sessions.begin() as s:
+                    job = AgentJob(kind='game', actor_id=self.user_id,
+                                   request={'root_ids': [root.id], 'clear_existing': clear})
+                    s.add(job)
+                with self.assertLogs('services.agent.jobs', level='INFO') as logs:
+                    self.assertEqual(await run_job(job.id), 'completed')
+                self.assertTrue(any('skipped nested EXE backups' in line and 'count=2' in line for line in logs.output))
+                async with self.sessions() as s:
+                    self.assertEqual(list(await s.scalars(select(Game.folder_path))), [str(game_dir)])
+                    self.assertIsNone(await s.scalar(select(GameVersion.id)))
+                    records = list(await s.scalars(select(AgentResult).where(
+                        AgentResult.job_id == job.id, AgentResult.data['item_kind'].as_string() == 'directory',
+                    )))
+                    self.assertEqual([(r.key, r.status) for r in records],
+                                     [('Studio/Game', 'identified' if clear else 'cached')])
+        self.assertEqual(seen, ['Studio/Game/Game3.exe'])
 
     async def test_job_single_flight_and_recovery(self):
         await self.configure()

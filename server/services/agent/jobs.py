@@ -22,7 +22,7 @@ from models.agent import AgentJob, AgentResult
 from models.file_source import FileSource
 from models.game import Game, GameVersion, PlatformCategory
 from models.root_directory import RootDirectory
-from services.agent.inventory import inventory, inspect_file, relative_path
+from services.agent.inventory import game_discovery_files, inventory, inspect_file, relative_path
 from services.agent.game_scan import GameScanState, ModelAttempts, ModelCooldown, RECHECK_SECONDS
 from services.agent.metadata import Catalog, SelectionError, select_metadata, _anchor_matches, anchor_conflict_reason
 from services.library_identity import ID_FIELDS, matches_source_titles, reconcile_library
@@ -335,7 +335,11 @@ async def discover_root(runtime, root, preflight=None):
             await record(
                 runtime, root.id, "", "fallback", "目录无法进行智能分析，使用常规扫描"
             )
-        for parent, siblings in discovery_batches(files):
+        candidates = game_discovery_files(files)
+        if len(candidates) != len(files):
+            logger.info('Agent discovery skipped nested EXE backups: job=%s root=%s count=%d',
+                        runtime.job.id, root.id, len(files) - len(candidates))
+        for parent, siblings in discovery_batches(candidates):
             if not any(
                 f["archive"] or f["relative"].lower().endswith(".exe") for f in siblings
             ):
@@ -577,7 +581,7 @@ async def discover_root(runtime, root, preflight=None):
         }
         unresolved = [
             f["relative"]
-            for f in files
+            for f in candidates
             if f["path"] not in accounted
             and (f["archive"] or f["relative"].lower().endswith(".exe"))
         ]

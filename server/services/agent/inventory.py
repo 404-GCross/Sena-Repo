@@ -33,6 +33,35 @@ class InventoryStopped(RuntimeError):
     pass
 
 
+_BACKUP_FOLDERS = {
+    'backup', 'backups', 'original backup', 'patch backup',
+    '备份', '原版备份', '补丁备份', '修正补丁备份', '官方修正补丁备份',
+    '備份', '原版備份', '補丁備份', '修正補丁備份', '官方修正補丁備份',
+    'バックアップ',
+}
+_EXE_VERSION = re.compile(r'[ ._-]+(?:v|ver|version)[ ._-]*[0-9]+(?:[._-][0-9]+)*$')
+
+
+def game_discovery_files(files):
+    executables = set()
+    for item in files:
+        folder, name = posixpath.split(item['relative'])
+        if not item['archive'] and name.casefold().endswith('.exe'):
+            executables.add((folder, name[:-4].casefold()))
+
+    candidates = []
+    for item in files:
+        folder, name = posixpath.split(item['relative'])
+        parent, leaf = posixpath.split(folder)
+        if not item['archive'] and name.casefold().endswith('.exe') and leaf.casefold() in _BACKUP_FOLDERS:
+            # A backup may add a version suffix, but a sequel number is part of the game name.
+            stem = name[:-4].casefold()
+            if (parent, stem) in executables or (parent, _EXE_VERSION.sub('', stem)) in executables:
+                continue
+        candidates.append(item)
+    return candidates
+
+
 def inventory(
     root,
     source,
