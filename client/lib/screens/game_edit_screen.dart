@@ -5495,23 +5495,22 @@ class _CoverCandidateTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return InkWell(
-      borderRadius: BorderRadius.circular(AppRadius.md),
-      onTap: onTap,
+    final radius = BorderRadius.circular(AppRadius.md);
+    return MergeSemantics(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Expanded(
             child: Container(
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(AppRadius.md),
+                borderRadius: radius,
                 border: Border.all(
                   color: selected ? cs.primary : cardBorder(context),
                   width: selected ? 2 : 1,
                 ),
               ),
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppRadius.md),
+                borderRadius: radius,
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
@@ -5543,6 +5542,11 @@ class _CoverCandidateTile extends StatelessWidget {
                           ),
                         ),
                       ),
+                    Material(
+                      type: MaterialType.transparency,
+                      borderRadius: radius,
+                      child: InkWell(borderRadius: radius, onTap: onTap),
+                    ),
                   ],
                 ),
               ),

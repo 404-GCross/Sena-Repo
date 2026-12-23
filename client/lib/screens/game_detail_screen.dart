@@ -2309,42 +2309,55 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     required VoidCallback onChanged,
   }) {
     final hasDir = directory.trim().isNotEmpty;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        onTap: onChanged,
-        child: InputDecorator(
-          decoration: InputDecoration(
-            labelText: "安装目录",
-            prefixIcon: const Icon(Icons.folder_outlined, size: 20),
-            suffixIcon: TextButton(
-              onPressed: onChanged,
-              child: const Text("更改"),
-            ),
-            helperText: isDefault ? "默认使用设置中的游戏下载目录" : "仅本次下载",
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppRadius.md),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(AppRadius.md),
-              borderSide: BorderSide(color: cardBorder(context)),
-            ),
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 12,
-            ),
-          ),
-          child: Text(
-            hasDir ? directory : "未设置，点击「更改」选择目录",
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: AppText.label.copyWith(
-              color: hasDir ? subTextColor(context) : hintColor(context),
+    final theme = Theme.of(context);
+    final radius = BorderRadius.circular(AppRadius.md);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Clip the ink, not the floating label above the outline.
+        Material(
+          color: theme.inputDecorationTheme.fillColor ?? theme.colorScheme.surface,
+          borderRadius: radius,
+          child: InkWell(
+            borderRadius: radius,
+            onTap: onChanged,
+            child: InputDecorator(
+              decoration: InputDecoration(
+                filled: false,
+                labelText: "安装目录",
+                prefixIcon: const Icon(Icons.folder_outlined, size: 20),
+                suffixIcon: TextButton(
+                  onPressed: onChanged,
+                  child: const Text("更改"),
+                ),
+                border: OutlineInputBorder(borderRadius: radius),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: radius,
+                  borderSide: BorderSide(color: cardBorder(context)),
+                ),
+                contentPadding: const EdgeInsets.all(12),
+              ),
+              child: Text(
+                hasDir ? directory : "未设置，点击「更改」选择目录",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppText.label.copyWith(
+                  color: hasDir ? subTextColor(context) : hintColor(context),
+                ),
+              ),
             ),
           ),
         ),
-      ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+          child: Text(
+            isDefault ? "默认使用设置中的游戏下载目录" : "仅本次下载",
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ],
     );
   }
 

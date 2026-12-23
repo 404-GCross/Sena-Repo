@@ -2181,12 +2181,7 @@ class _SetupDirectoryDialogState extends State<_SetupDirectoryDialog> {
   }
 
   Widget _openListPatchStorageSelector() {
-    return Container(
-      decoration: BoxDecoration(
-        color: cardBg(context),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: cardBorder(context)),
-      ),
+    return AppTileGroup(
       child: Column(
         children: [
           RadioListTile<String>(

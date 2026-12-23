@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
@@ -50,6 +51,10 @@ Future<void> _mount(
         theme: ThemeData(
           platform: narrow ? TargetPlatform.android : TargetPlatform.linux,
           pageTransitionsTheme: AppMotion.routes,
+          inputDecorationTheme: const InputDecorationTheme(
+            filled: true,
+            fillColor: Colors.white,
+          ),
         ),
         builder: (_, child) => AppBackdrop(child: child!),
         home: Builder(
@@ -219,6 +224,80 @@ void main() {
       },
     );
   }
+
+  testWidgets('download hover stays inside the directory outline', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'local_download_dir': '/games'});
+    await http.runWithClient(
+      () async {
+        await _mount(tester);
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('下载游戏'));
+        await tester.tap(find.text('下载游戏'));
+        await tester.pumpAndSettle();
+
+        final path = find.text('/games');
+        final help = find.text('默认使用设置中的游戏下载目录');
+        final field = tester.getRect(
+          find.ancestor(of: path, matching: find.byType(InputDecorator)),
+        );
+        final boundary = tester
+            .element(path)
+            .findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+        Future<(int, int)> colors() async {
+          return (await tester.runAsync(() async {
+            final image = await boundary.toImage();
+            try {
+              final data = (await image.toByteData())!;
+              int pixel(Offset point) {
+                final p = boundary.globalToLocal(point);
+                return data.getUint32(
+                  (p.dy.floor() * image.width + p.dx.floor()) * 4,
+                );
+              }
+
+              return (
+                pixel(field.bottomCenter - const Offset(0, 5)),
+                pixel(Offset(field.right - 24, tester.getCenter(help).dy)),
+              );
+            } finally {
+              image.dispose();
+            }
+          }))!;
+        }
+
+        final idle = await colors();
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: tester.getCenter(path));
+        await tester.pumpAndSettle();
+        final hover = await colors();
+        expect(hover.$1, isNot(idle.$1));
+        expect(hover.$2, idle.$2);
+        await mouse.moveTo(tester.getCenter(help));
+        await tester.pumpAndSettle();
+        expect(await colors(), idle);
+        await tester.tap(help);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('开始下载'), findsOneWidget);
+        await mouse.removePointer();
+      },
+      () => MockClient(
+        (_) async => _reply({
+          ..._game,
+          'versions': [
+            {
+              'id': 1,
+              'platform': 'PC',
+              'filename': 'Summer.zip',
+              'file_size': 1024,
+            },
+          ],
+        }),
+      ),
+    );
+  });
 
   testWidgets('returning from an edit refreshes details in place', (
     tester,

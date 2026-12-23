@@ -1,9 +1,101 @@
+import 'dart:ui' show PointerDeviceKind;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sena_repo/widgets/app_shell.dart';
 import 'package:sena_repo/widgets/patch_configuration_dialog.dart';
+import 'package:sena_repo/widgets/steam_library_path.dart';
 import 'package:sena_repo/widgets/steam_patch_layout.dart';
 
 void main() {
+  testWidgets(
+    'Steam path popup fits both edges and stays open across the gap',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(280, 210);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final path = '/library/${'long-directory/' * 40}steamapps';
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      for (final bottom in [false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                alignment: bottom ? Alignment.bottomRight : Alignment.topRight,
+                child: SizedBox(
+                  width: 100,
+                  child: SteamLibraryPath(path: path, enabled: true),
+                ),
+              ),
+            ),
+          ),
+        );
+        final target = tester.getRect(find.byType(SteamLibraryPath));
+        await mouse.moveTo(target.center);
+        await tester.pumpAndSettle();
+        final popup = tester.getRect(find.byType(AppSurface));
+        expect(popup.left, greaterThanOrEqualTo(0));
+        expect(popup.right, lessThanOrEqualTo(280));
+        expect(popup.top, greaterThanOrEqualTo(0));
+        expect(popup.bottom, lessThanOrEqualTo(210));
+        if (bottom) {
+          expect(popup.bottom, lessThan(target.top));
+        } else {
+          expect(popup.top, greaterThan(target.bottom));
+        }
+        final copy = find.byTooltip('复制路径');
+        await mouse.moveTo(tester.getCenter(copy));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(copy.hitTestable(), findsOneWidget);
+        expect(
+          tester.widget<SelectableText>(find.byType(SelectableText)).data,
+          path,
+        );
+        await mouse.moveTo(Offset.zero);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byType(SelectableText), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
+      await mouse.removePointer();
+    },
+  );
+
+  testWidgets(
+    'open Steam popup repositions on resize and closes on path change',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(900, 600);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      Widget library(String path) => MaterialApp(
+        home: Scaffold(
+          body: Padding(
+            padding: const EdgeInsets.only(left: 100, top: 160),
+            child: SteamLibraryPath(path: path, enabled: true),
+          ),
+        ),
+      );
+      await tester.pumpWidget(library('/games'));
+      final target = tester.getRect(find.byType(SteamLibraryPath));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: target.center);
+      await tester.pumpAndSettle();
+      final panel = find.byType(AppSurface);
+      expect(tester.getRect(panel).top, greaterThan(target.bottom));
+      tester.view.physicalSize = const Size(320, 210);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(panel).bottom, lessThan(target.top));
+      expect(tester.getRect(panel).right, lessThanOrEqualTo(320));
+      await tester.pumpWidget(library('/other'));
+      await tester.pumpAndSettle();
+      expect(panel, findsNothing);
+      expect(find.text('/other'), findsOneWidget);
+      await mouse.removePointer();
+    },
+  );
+
   testWidgets('short narrow window scrolls from library to last patch', (
     tester,
   ) async {

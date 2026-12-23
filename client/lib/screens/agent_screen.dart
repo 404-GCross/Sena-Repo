@@ -848,6 +848,7 @@ class _AgentJobsScreenState extends State<AgentJobsScreen> {
         ],
         for (final row in rows)
           Card(
+              clipBehavior: Clip.antiAlias,
               child: widget.jobId == null
                   ? ListTile(
                       title: Text(

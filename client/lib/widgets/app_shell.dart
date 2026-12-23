@@ -83,6 +83,26 @@ class AppSurface extends StatelessWidget {
   }
 }
 
+class AppTileGroup extends StatelessWidget {
+  final Widget child;
+  final double radius;
+
+  const AppTileGroup({super.key, required this.child, this.radius = AppRadius.md});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: cardBg(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(radius),
+        side: BorderSide(color: cardBorder(context)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(padding: const EdgeInsets.all(1), child: child),
+    );
+  }
+}
+
 class AppPageHeader extends StatelessWidget {
   final Widget? leading;
   final String title;

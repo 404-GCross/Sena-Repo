@@ -905,6 +905,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }) {
     final selected = _currentTab == index;
     final cs = Theme.of(context).colorScheme;
+    final radius = BorderRadius.circular(AppRadius.lg);
     final iconColor = selected ? Colors.white : hintColor(context);
     final tabIcon = selected
         ? selectedIconBuilder?.call(iconColor) ??
@@ -913,37 +914,42 @@ class _HomeScreenState extends State<HomeScreen> {
             Icon(outlined, size: 22, color: iconColor);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: InkWell(
-        onTap: () {
-          setState(() => _currentTab = index);
-          if (index == 0) context.read<GameProvider>().refreshGames();
-        },
-        borderRadius: BorderRadius.circular(12),
-        child: AnimatedContainer(
-          duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
-          curve: AppMotion.curve,
-          width: 56,
-          height: 48,
-          decoration: BoxDecoration(
-            color: selected ? cs.primary : Colors.transparent,
-            borderRadius: BorderRadius.circular(16),
-            boxShadow: selected
-                ? [
-                    BoxShadow(
-                      color: cs.primary.withValues(alpha: 0.24),
-                      blurRadius: 18,
-                      offset: const Offset(0, 8),
-                    )
-                  ]
-                : null,
+      child: AnimatedContainer(
+        duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
+        curve: AppMotion.curve,
+        width: 56,
+        height: 48,
+        decoration: BoxDecoration(
+          color: selected ? cs.primary : Colors.transparent,
+          borderRadius: radius,
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: cs.primary.withValues(alpha: 0.24),
+                    blurRadius: 18,
+                    offset: const Offset(0, 8),
+                  )
+                ]
+              : null,
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          borderRadius: radius,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () {
+              setState(() => _currentTab = index);
+              if (index == 0) context.read<GameProvider>().refreshGames();
+            },
+            borderRadius: radius,
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              tabIcon,
+              Text(label,
+                  style: AppText.tabLabel.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: selected ? Colors.white : hintColor(context))),
+            ]),
           ),
-          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-            tabIcon,
-            Text(label,
-                style: AppText.tabLabel.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: selected ? Colors.white : hintColor(context))),
-          ]),
         ),
       ),
     );

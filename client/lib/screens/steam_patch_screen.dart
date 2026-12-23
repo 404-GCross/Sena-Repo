@@ -5,7 +5,6 @@ import "agent_screen.dart";
 import "dart:io" show Directory, Platform;
 
 import "package:flutter/material.dart";
-import "package:flutter/services.dart";
 import "package:provider/provider.dart";
 import "package:shared_preferences/shared_preferences.dart";
 import "package:font_awesome_flutter/font_awesome_flutter.dart";
@@ -18,6 +17,7 @@ import "../services/steam_service.dart";
 import '../services/agent_service.dart';
 import '../services/archive_safety.dart';
 import '../widgets/steam_patch_layout.dart';
+import '../widgets/steam_library_path.dart';
 import '../widgets/patch_configuration_dialog.dart';
 import '../widgets/patch_progress_bar.dart';
 import '../models/patch_progress.dart';
@@ -918,7 +918,7 @@ class _SteamPatchScreenState extends State<SteamPatchScreen> {
                 size: 22, color: hasDir ? Colors.blue[300] : Colors.grey[500])),
         const SizedBox(width: 12),
         Expanded(
-          child: _HoverPathText(
+          child: SteamLibraryPath(
             path: label,
             enabled: hasDir,
             style: textStyle,
@@ -3640,170 +3640,6 @@ class _KeywordPreviewChip extends StatelessWidget {
         style: AppText.bodySmall.copyWith(
           color: color,
           fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
-  }
-}
-
-class _HoverPathText extends StatefulWidget {
-  final String path;
-  final bool enabled;
-  final TextStyle? style;
-
-  const _HoverPathText({
-    required this.path,
-    required this.enabled,
-    this.style,
-  });
-
-  @override
-  State<_HoverPathText> createState() => _HoverPathTextState();
-}
-
-class _HoverPathTextState extends State<_HoverPathText> {
-  final LayerLink _layerLink = LayerLink();
-  OverlayEntry? _entry;
-  Timer? _hideTimer;
-  bool _targetHovered = false;
-  bool _overlayHovered = false;
-
-  @override
-  void didUpdateWidget(covariant _HoverPathText oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!widget.enabled || widget.path != oldWidget.path) {
-      _hideOverlay();
-    } else {
-      _entry?.markNeedsBuild();
-    }
-  }
-
-  @override
-  void dispose() {
-    _hideTimer?.cancel();
-    _hideOverlay();
-    super.dispose();
-  }
-
-  void _showOverlay() {
-    if (!widget.enabled || _entry != null) return;
-    final overlay = Overlay.of(context, rootOverlay: true);
-    _entry = OverlayEntry(
-      builder: (overlayContext) => Positioned.fill(
-        child: Stack(
-          children: [
-            CompositedTransformFollower(
-              link: _layerLink,
-              showWhenUnlinked: false,
-              targetAnchor: Alignment.bottomLeft,
-              followerAnchor: Alignment.topLeft,
-              offset: const Offset(0, 8),
-              child: MouseRegion(
-                onEnter: (_) {
-                  _overlayHovered = true;
-                  _hideTimer?.cancel();
-                },
-                onExit: (_) {
-                  _overlayHovered = false;
-                  _scheduleHide();
-                },
-                child: Material(
-                  color: Colors.transparent,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      minWidth: 320,
-                      maxWidth: 560,
-                    ),
-                    child: AppSurface(
-                      radius: AppRadius.lg,
-                      padding: const EdgeInsets.all(14),
-                      color: Theme.of(overlayContext)
-                          .colorScheme
-                          .surface
-                          .withValues(alpha: 0.96),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            Icons.folder_open_rounded,
-                            size: 18,
-                            color: Theme.of(overlayContext).colorScheme.primary,
-                          ),
-                          const SizedBox(width: AppGap.sm),
-                          Expanded(
-                            child: SelectableText(
-                              widget.path,
-                              style: AppText.bodySmall.copyWith(
-                                color: sectionTextColor(overlayContext),
-                                height: 1.35,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: AppGap.sm),
-                          IconButton.filledTonal(
-                            tooltip: "复制路径",
-                            icon: const Icon(Icons.copy_rounded, size: 17),
-                            onPressed: _copyPath,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    overlay.insert(_entry!);
-  }
-
-  void _scheduleHide() {
-    _hideTimer?.cancel();
-    _hideTimer = Timer(const Duration(milliseconds: 160), () {
-      if (!_targetHovered && !_overlayHovered) {
-        _hideOverlay();
-      }
-    });
-  }
-
-  void _hideOverlay() {
-    _hideTimer?.cancel();
-    _hideTimer = null;
-    _entry?.remove();
-    _entry = null;
-  }
-
-  Future<void> _copyPath() async {
-    await Clipboard.setData(ClipboardData(text: widget.path));
-    _hideOverlay();
-    if (!mounted) return;
-    await showFeedbackDialog(context, "路径已复制");
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return CompositedTransformTarget(
-      link: _layerLink,
-      child: MouseRegion(
-        cursor: widget.enabled
-            ? SystemMouseCursors.click
-            : SystemMouseCursors.basic,
-        onEnter: (_) {
-          _targetHovered = true;
-          _hideTimer?.cancel();
-          _showOverlay();
-        },
-        onExit: (_) {
-          _targetHovered = false;
-          _scheduleHide();
-        },
-        child: Text(
-          widget.path,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: widget.style,
         ),
       ),
     );

@@ -306,6 +306,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
       {required Key key}) {
     return Card(
       key: key,
+      clipBehavior: Clip.antiAlias,
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
         leading: ReorderableDragStartListener(
@@ -646,6 +647,7 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
   Widget _ruleCard(PlatformCategoryRule rule, int index, {required Key key}) {
     return Card(
       key: key,
+      clipBehavior: Clip.antiAlias,
       margin: const EdgeInsets.only(bottom: 8),
       child: ListTile(
         leading: ReorderableDragStartListener(

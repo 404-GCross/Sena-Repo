@@ -493,6 +493,8 @@ class AgentResultView extends StatelessWidget {
             AppSurface(
               child: Material(
                 type: MaterialType.transparency,
+                borderRadius: BorderRadius.circular(AppRadius.lg),
+                clipBehavior: Clip.antiAlias,
                 child: Column(
                   children: [
                     if (items.isEmpty && loading)

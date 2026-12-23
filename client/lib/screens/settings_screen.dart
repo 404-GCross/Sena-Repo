@@ -478,31 +478,34 @@ class _SettingsMenuItemState extends State<_SettingsMenuItem> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final active = _pressed || _hovered;
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: AnimatedContainer(
-        duration: AppMotion.fast,
-        curve: AppMotion.curve,
-        transform: Matrix4.translationValues(0, _hovered ? -1 : 0, 0),
-        decoration: BoxDecoration(
-          color: active
-              ? cs.primary.withValues(alpha: _pressed ? 0.12 : 0.06)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(
-            color: _hovered
-                ? cs.primary.withValues(alpha: 0.20)
+    final radius = BorderRadius.circular(AppRadius.lg);
+    return Material(
+      type: MaterialType.transparency,
+      borderRadius: radius,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        borderRadius: radius,
+        onTap: widget.onTap,
+        onHover: (value) => setState(() => _hovered = value),
+        onHighlightChanged: (value) => setState(() => _pressed = value),
+        child: AnimatedContainer(
+          duration: AppMotion.fast,
+          curve: AppMotion.curve,
+          decoration: BoxDecoration(
+            color: active
+                ? cs.primary.withValues(alpha: _pressed ? 0.12 : 0.06)
                 : Colors.transparent,
+            borderRadius: radius,
+            border: Border.all(
+              color: _hovered
+                  ? cs.primary.withValues(alpha: 0.20)
+                  : Colors.transparent,
+            ),
           ),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          child: InkWell(
-            onTap: widget.onTap,
-            onHighlightChanged: (value) => setState(() => _pressed = value),
-            borderRadius: BorderRadius.circular(AppRadius.md),
+          child: AnimatedContainer(
+            duration: AppMotion.fast,
+            curve: AppMotion.curve,
+            transform: Matrix4.translationValues(0, _hovered ? -1 : 0, 0),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
               child: Row(
@@ -845,14 +848,7 @@ class _SourceDirectoryDialogState extends State<_SourceDirectoryDialog> {
       children: [
         Text(title, style: AppText.bodySmall.copyWith(color: Colors.grey)),
         const SizedBox(height: 8),
-        Container(
-          decoration: BoxDecoration(
-            color: cardBg(context),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: cardBorder(context)),
-          ),
-          child: Column(children: children),
-        ),
+        AppTileGroup(child: Column(children: children)),
       ],
     );
   }
@@ -2097,12 +2093,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                   if (_optionsPending)
                     const PagePending(label: '正在读取扫描选项')
                   else
-                  Container(
-                    decoration: BoxDecoration(
-                      color: cardBg(context),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: cardBorder(context)),
-                    ),
+                  AppTileGroup(
                     child: Column(
                       children: [
                         ListTile(
@@ -3089,25 +3080,22 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   }
 
   Widget _patchNameSourceCard() {
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      decoration: BoxDecoration(
-        color: cardBg(context),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: cardBorder(context)),
-      ),
-      child: SwitchListTile(
-        title: const Text("补丁名称用 Steam 名称", style: TextStyle(fontSize: 14)),
-        subtitle: Text(
-          "开启：先刮出 AppID，再用 Steam 商店名称；关闭：直接用 NextMoe 名称",
-          style: AppText.bodySmall.copyWith(color: hintColor(context)),
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: AppTileGroup(
+        child: SwitchListTile(
+          title: const Text("补丁名称用 Steam 名称", style: TextStyle(fontSize: 14)),
+          subtitle: Text(
+            "开启：先刮出 AppID，再用 Steam 商店名称；关闭：直接用 NextMoe 名称",
+            style: AppText.bodySmall.copyWith(color: hintColor(context)),
+          ),
+          value: _patchNameSource == "steam",
+          onChanged: (value) {
+            setState(() => _patchNameSource = value ? "steam" : "nextmoe");
+            _scheduleScraperSave(immediate: true);
+          },
+          dense: true,
         ),
-        value: _patchNameSource == "steam",
-        onChanged: (value) {
-          setState(() => _patchNameSource = value ? "steam" : "nextmoe");
-          _scheduleScraperSave(immediate: true);
-        },
-        dense: true,
       ),
     );
   }
@@ -3390,12 +3378,8 @@ class _WindowBehaviorPageState extends State<_WindowBehaviorPage> {
         children: [
           _sectionTitle("窗口行为"),
           const SizedBox(height: 8),
-          Container(
-            decoration: BoxDecoration(
-              color: cardBg(context),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: cardBorder(context)),
-            ),
+          AppTileGroup(
+            radius: 14,
             child: SwitchListTile(
               secondary: const Icon(Icons.window_outlined),
               title: const Text("关闭时最小化到托盘", style: TextStyle(fontSize: 14)),
