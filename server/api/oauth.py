@@ -23,6 +23,7 @@ from api.auth import _issue_session_token, get_current_user
 from config import load_config
 from database import get_session
 from models.user import User, UserOAuthBinding
+from services.hikarinagi_api import HIKARINAGI_BASE, response_data
 from services.oauth_providers import OAuthProvider, provider, providers
 from services.oauth_tokens import OAuthTokenError, save_binding_tokens, validate_token_response
 from services.oidc import OIDCKeySetError, verify_id_token
@@ -351,7 +352,7 @@ async def _fetch_identity(
     try:
         async with httpx.AsyncClient(**_http_client_kwargs()) as client:
             response = await client.get(
-                "https://api.hikarinagi.org/v3/user/me",
+                f"{HIKARINAGI_BASE}/me",
                 headers={
                     "Authorization": f"Bearer {tokens['access_token']}",
                     "Accept": "application/json",
@@ -363,13 +364,13 @@ async def _fetch_identity(
                     detail="Hikarinagi 公开资料授权不足，请启用 user:read 并重新授权",
                 )
             response.raise_for_status()
-            profile = response.json()
+            profile = response_data(response)
     except (httpx.HTTPError, ValueError):
         logger.warning("OAuth public profile lookup failed: provider=%s", spec.key)
         raise HTTPException(
             status_code=502, detail="无法读取 Hikarinagi 公开资料，请稍后重新授权"
         ) from None
-    user_id = profile.get("id") if isinstance(profile, dict) else None
+    user_id = profile.get("id")
     if type(user_id) is not int or not 0 < user_id <= 9223372036854775807:
         raise HTTPException(status_code=502, detail="Hikarinagi 返回了无效的用户 ID")
     return {**claims, "id": user_id}

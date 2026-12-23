@@ -1,14 +1,15 @@
-"""Hikarinagi scraper using client credentials."""
+"""Hikarinagi v4 Galgame catalog, using user or application tokens."""
 
 from __future__ import annotations
 
 import logging
+import re
 import time
-from datetime import datetime
 from typing import Awaitable, Callable
 
 import httpx
 
+from services.hikarinagi_api import HIKARINAGI_BASE, response_data
 from services.oauth_tokens import OAuthTokenError
 
 from .base import (
@@ -16,15 +17,13 @@ from .base import (
     BaseScraper,
     ScrapedTag,
     ScraperResult,
+    _parse_retry_after,
     clean_title,
-    cover_candidates,
-    pick_best_scraper_result,
+    title_match_score,
 )
 
 logger = logging.getLogger(__name__)
 
-HIKARINAGI_BASE = "https://www.hikarinagi.org/api/v3/open"
-HIKARINAGI_CDN_BASE = "https://images.yurari.moe/"
 HIKARINAGI_TOKEN_URL = "https://id.hikarinagi.org/oidc/token"
 
 
@@ -52,33 +51,24 @@ class HikarinagiScraper(BaseScraper):
         self._scope = scope or "catalog:full"
         self._access_token = access_token
         self._token_provider = token_provider
-        self._force_token_refresh = False
         self._token = ""
         self._token_expires = 0.0
 
-    async def _ensure_token(self, client: httpx.AsyncClient) -> str:
-        if self._token_provider is not None:
-            force = self._force_token_refresh
-            self._force_token_refresh = False
-            token = await self._token_provider(force)
-            if token:
-                self._access_token = token
-                return token
-        if self._access_token:
-            return self._access_token
+    async def _app_token(self, client: httpx.AsyncClient, *, refresh: bool) -> str:
         if not self._client_id or not self._client_secret:
             raise OAuthTokenError(
                 "Hikarinagi 用户授权或客户端凭据未配置，请先绑定 Hikarinagi 账号"
             )
 
         now = time.monotonic()
-        if self._token and now < self._token_expires:
+        if not refresh and self._token and now < self._token_expires:
             return self._token
 
         resp = await self._request_with_retry(
             client,
             "POST",
             HIKARINAGI_TOKEN_URL,
+            timeout=15.0,
             data={
                 "grant_type": "client_credentials",
                 "scope": self._scope,
@@ -89,8 +79,8 @@ class HikarinagiScraper(BaseScraper):
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )
-        data = resp.json()
-        token = data.get("access_token", "")
+        data = _object(resp.json())
+        token = _text(data.get("access_token"))
         if not token:
             raise RuntimeError("Hikarinagi Token 响应为空")
         expires_in = int(data.get("expires_in") or 3600)
@@ -99,21 +89,29 @@ class HikarinagiScraper(BaseScraper):
         self._token_expires = now + max(0, expires_in - refresh_before)
         return token
 
+    def _backoff_delay(self, attempt: int, resp: httpx.Response | None = None) -> float:
+        delay = super()._backoff_delay(attempt, resp)
+        if resp is not None and resp.status_code == 429:
+            # The shared retry jitter must not shorten the application's rate-limit window.
+            return max(delay, _parse_retry_after(resp.headers.get("Retry-After")) or 0)
+        return delay
+
     async def _api_get(
         self,
         client: httpx.AsyncClient,
         path: str,
-        params: dict | list[tuple[str, str]] | None = None,
-        use_auth: bool = False,
+        params: dict | None = None,
     ) -> dict:
         headers = {
             "Accept": "application/json",
             "User-Agent": "SenaRepo/0.1 (https://github.com/404-GCross/Sena-Repo)",
         }
-        if use_auth:
-            token = await self._ensure_token(client)
+        user_token = self._access_token
+        if self._token_provider is not None:
+            user_token = await self._token_provider(False) or user_token
+        for refresh in (False, True):
+            token = user_token or await self._app_token(client, refresh=refresh)
             headers["Authorization"] = f"Bearer {token}"
-        for attempt in range(2):
             try:
                 resp = await self._request_with_retry(
                     client,
@@ -121,39 +119,21 @@ class HikarinagiScraper(BaseScraper):
                     f"{HIKARINAGI_BASE}{path}",
                     params=params,
                     headers=headers,
+                    timeout=15.0,
                 )
             except httpx.HTTPStatusError as e:
-                if use_auth and e.response.status_code in (401, 403):
-                    if attempt == 0:
-                        self._token = ""
-                        if self._token_provider is not None:
-                            self._force_token_refresh = True
-                        else:
-                            self._access_token = ""
-                        token = await self._ensure_token(client)
-                        headers["Authorization"] = f"Bearer {token}"
+                if e.response.status_code == 401 and not refresh:
+                    if not user_token:
                         continue
-                    raise OAuthTokenError(
-                        "Hikarinagi 授权不足或已失效，请重新绑定并授权目录读取"
-                    )
+                    if self._token_provider is not None:
+                        user_token = await self._token_provider(True)
+                        if user_token:
+                            continue
+                if e.response.status_code in (401, 403):
+                    break
                 raise
-            payload = resp.json()
-            if not isinstance(payload, dict):
-                return {}
-            if payload.get("success") is False:
-                request_id = payload.get("request_id")
-                error = payload.get("error")
-                if isinstance(error, dict):
-                    message = error.get("message") or error.get("code")
-                else:
-                    message = payload.get("message") or error
-                message = message or "Hikarinagi API 调用失败"
-                if request_id:
-                    message = f"{message} (request_id: {request_id})"
-                raise RuntimeError(str(message))
-            data = payload.get("data")
-            return data if isinstance(data, dict) else {}
-        return {}
+            return response_data(resp)
+        raise OAuthTokenError("Hikarinagi 授权不足或已失效，请检查目录读取权限")
 
     async def search(
         self,
@@ -161,45 +141,7 @@ class HikarinagiScraper(BaseScraper):
         company_hint: str | None = None,
         refs_hint: str | None = None,
     ) -> list[ScraperResult]:
-        keyword = clean_title(name)
-        if not keyword:
-            return []
-
-        client_kwargs = {"timeout": httpx.Timeout(15.0)}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            try:
-                normalized_id = _normalize_hikarinagi_id(keyword)
-                if normalized_id:
-                    detail = await self._get_detail(client, normalized_id)
-                    return [detail] if detail else []
-
-                hits = await self._search_hits(client, keyword, page_size=5)
-                results: list[ScraperResult] = []
-                for hit in hits:
-                    fallback = self._parse_hit(hit)
-                    if not fallback:
-                        continue
-                    try:
-                        detail = await self._get_detail(client, fallback.source_id, fallback)
-                    except OAuthTokenError:
-                        raise
-                    except Exception as e:
-                        logger.debug(
-                            "Hikarinagi detail failed for '%s': %s",
-                            fallback.source_id,
-                            e,
-                        )
-                        detail = fallback
-                    if detail:
-                        results.append(detail)
-                return results
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.warning("Hikarinagi search failed for '%s': %s", name, e)
-                return []
+        return await self._search(name, best_only=False)
 
     async def search_best(
         self,
@@ -207,33 +149,60 @@ class HikarinagiScraper(BaseScraper):
         company_hint: str | None = None,
         refs_hint: str | None = None,
     ) -> ScraperResult | None:
-        keyword = clean_title(name)
+        matches = await self._search(name, best_only=True)
+        return matches[0] if matches else None
+
+    async def _search(self, name: str, *, best_only: bool) -> list[ScraperResult]:
+        # Title cleaning strips bare VNDB identifiers (v17) as version suffixes.
+        external = re.fullmatch(r"(v|bgm|steam)([1-9][0-9]*)", name.strip().lower())
+        keyword = name.strip() if external else clean_title(name)
         if not keyword:
-            return None
+            return []
 
-        client_kwargs = {"timeout": httpx.Timeout(15.0)}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            try:
-                normalized_id = _normalize_hikarinagi_id(keyword)
-                if normalized_id:
-                    return await self._get_detail(client, normalized_id)
+        try:
+            client = await self._get_client()
+            game_id = _normalize_hikarinagi_id(keyword.lower().removeprefix("hn"))
+            if game_id:
+                detail = await self._get_detail(client, game_id)
+                return [detail] if detail else []
 
-                fallbacks = [
-                    fallback
-                    for hit in await self._search_hits(client, keyword, page_size=5)
-                    if (fallback := self._parse_hit(hit))
-                ]
-                fallback = pick_best_scraper_result(keyword, fallbacks)
-                if not fallback:
-                    return None
-                return await self._get_detail(client, fallback.source_id, fallback)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.warning("Hikarinagi search_best failed for '%s': %s", name, e)
-                return None
+            if external:
+                prefix, number = external.groups()
+                site = {"v": "VNDB", "bgm": "BANGUMI", "steam": "STEAM"}[prefix]
+                value = f"v{number}" if prefix == "v" else number
+                ids = await self._lookup_games(client, site, value)
+                if best_only and len(ids) > 1:
+                    logger.info("Hikarinagi lookup ambiguous: site=%s matches=%d", site, len(ids))
+                    return []
+                results = {}
+                for ident in ids[:5]:
+                    detail = await self._get_detail(client, ident)
+                    if detail and detail.external_ids.get(site.lower(), value) == value:
+                        results[detail.source_id] = detail
+                return list(results.values())
+
+            hits = await self._search_hits(client, keyword, page_size=5)
+            candidates = [row for hit in hits if (row := self._parse_hit(hit))]
+            if best_only:
+                def score(row: ScraperResult) -> int:
+                    return max(title_match_score(keyword, t) for t in [row.title, *row.cover_titles])
+
+                best = max(candidates, key=score, default=None)
+                candidates = [best] if best and score(best) >= 70 else []
+
+            results = {}
+            for row in candidates:
+                if row.source_id in results:
+                    continue
+                detail = await self._get_detail(client, row.source_id, row, allow_summary=not best_only)
+                if detail:
+                    results[detail.source_id] = detail
+            return list(results.values())
+        except OAuthTokenError:
+            raise
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            logger.warning("Hikarinagi search failed: reason=%s", type(exc).__name__)
+            return []
 
     async def _search_hits(
         self,
@@ -244,203 +213,196 @@ class HikarinagiScraper(BaseScraper):
         data = await self._api_get(
             client,
             "/search",
-            params=[
-                ("q", keyword),
-                ("types", "galgame"),
-                ("page", "1"),
-                ("page_size", str(page_size)),
-            ],
-            use_auth=True,
+            params={"q": keyword, "types": "GALGAME", "page": 1, "page_size": page_size},
         )
         items = data.get("items")
         if not isinstance(items, list):
-            return []
-        return [item for item in items if isinstance(item, dict) and item.get("type") == "galgame"]
+            raise ValueError("Hikarinagi 搜索结果格式错误")
+        return [item for item in items if isinstance(item, dict) and item.get("type") == "GALGAME"]
+
+    async def _lookup_games(self, client: httpx.AsyncClient, site: str, value: str) -> list[str]:
+        # Steam identifies releases; only their Galgame parents are work IDs.
+        kind = "RELEASE" if site == "STEAM" else "GALGAME"
+        data = await self._api_get(client, "/lookup", {"site": site, "values": value, "type": kind})
+        ids = {}
+        for row in _array(data.get("items")):
+            if not isinstance(row, dict) or row.get("value") != value:
+                continue
+            for match in _array(row.get("matches")):
+                if not isinstance(match, dict) or match.get("type") != kind:
+                    continue
+                works = _array(match.get("parents")) if kind == "RELEASE" else [match]
+                for work in works:
+                    if _object(work).get("type") != "GALGAME":
+                        continue
+                    if ident := _normalize_hikarinagi_id(work.get("id")):
+                        ids[ident] = None
+        return list(ids)
 
     async def _get_detail(
         self,
         client: httpx.AsyncClient,
         game_id: str,
         fallback: ScraperResult | None = None,
+        *,
+        allow_summary: bool = False,
     ) -> ScraperResult | None:
-        normalized_id = _normalize_hikarinagi_id(game_id)
-        if not normalized_id:
-            return fallback
-        data = await self._api_get(
-            client,
-            f"/galgames/{normalized_id}",
-            use_auth=True,
-        )
-        if not data:
-            return fallback
-        return self._parse_detail(data, fallback)
+        current = _normalize_hikarinagi_id(game_id)
+        visited = set()
+        while current and current not in visited and len(visited) < 5:
+            visited.add(current)
+            try:
+                data = await self._api_get(client, f"/galgames/{current}")
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    current = _merged_id(exc.response)
+                    if not current:
+                        return None
+                    logger.info("Hikarinagi game merged: source_id=%s target_id=%s", game_id, current)
+                    fallback = None
+                    continue
+                if exc.response.status_code < 500:
+                    raise
+                logger.warning("Hikarinagi detail unavailable: source_id=%s status=%s", current, exc.response.status_code)
+                return fallback if allow_summary else None
+            except httpx.RequestError as exc:
+                logger.warning("Hikarinagi detail unavailable: source_id=%s reason=%s", current, type(exc).__name__)
+                return fallback if allow_summary else None
+            except ValueError:
+                logger.warning("Hikarinagi detail response invalid: source_id=%s", current)
+                return None
+            if data.get("type") != "GALGAME" or _normalize_hikarinagi_id(data.get("id")) != current:
+                logger.warning("Hikarinagi detail identity mismatch: source_id=%s", current)
+                return None
+            return self._parse_detail(data, fallback)
+        logger.warning("Hikarinagi merge chain rejected: source_id=%s hops=%d", game_id, len(visited))
+        return None
 
     def _parse_hit(self, item: dict) -> ScraperResult | None:
-        source_id = str(item.get("id") or "").strip()
-        if not source_id:
+        source_id = _normalize_hikarinagi_id(item.get("id"))
+        titles = _titles(item)
+        if not source_id or not titles or item.get("type") != "GALGAME":
             return None
         cover_url = _media_url(item.get("cover"))
         return ScraperResult(
-            title=(item.get("title") or item.get("subtitle") or "").strip(),
-            developer=(item.get("developer") or "").strip(),
+            title=titles[0],
+            cover_titles=titles[1:],
+            developer=_makers(item.get("makers")),
+            release_date=_text(_object(item.get("date")).get("date")),
             cover_url=cover_url,
             cover_urls=[cover_url] if cover_url else [],
             source_id=source_id,
             source_name=self.source_name,
-            is_nsfw=bool(item.get("nsfw", False)),
+            is_nsfw=item.get("nsfw") if isinstance(item.get("nsfw"), bool) else None,
         )
 
-    def _parse_detail(self, item: dict, fallback: ScraperResult | None) -> ScraperResult:
-        title = (
-            item.get("trans_title")
-            or item.get("origin_title")
-            or (fallback.title if fallback else "")
-            or ""
-        )
-        description = (
-            item.get("trans_intro")
-            or item.get("origin_intro")
-            or (fallback.description if fallback else "")
-            or ""
-        )
-        covers = item.get("covers") if isinstance(item.get("covers"), list) else []
-        images = item.get("images") if isinstance(item.get("images"), list) else []
-        cover_url = _best_cover(covers) or (fallback.cover_url if fallback else "")
-        cover_urls = cover_candidates(_cover_rows(covers), primary=cover_url)
-        if not cover_urls and cover_url:
-            cover_urls = [cover_url]
-        screenshots = [_media_url(img) for img in images]
-        screenshots = [url for url in screenshots if url]
-        hero_url = screenshots[0] if screenshots else ""
-        nsfw_value = item.get("nsfw")
-        if nsfw_value is None and fallback is not None:
-            nsfw_value = fallback.is_nsfw
-        tags = _tags_from_detail(item)
-        aliases = [
-            alias.strip()
-            for alias in (item.get("aliases") or [])
-            if isinstance(alias, str) and alias.strip()
-        ]
-
+    def _parse_detail(self, item: dict, fallback: ScraperResult | None) -> ScraperResult | None:
+        fallback = fallback or ScraperResult()
+        titles = _titles(item) or ([fallback.title, *fallback.cover_titles] if fallback.title else [])
+        if not titles:
+            return None
+        intro = _object(item.get("intro"))
+        description = _text(intro.get("chinese")) or _text(intro.get("original"))
+        covers = _covers(item)
+        urls = list(covers)[:12] or fallback.cover_urls
+        screenshots = list(dict.fromkeys(
+            url for img in _array(item.get("screenshots")) if (url := _media_url(img))
+        ))
         return ScraperResult(
-            title=title.strip(),
-            developer=_developer_from_detail(item) or (fallback.developer if fallback else ""),
-            description=description.strip()[:2000],
-            release_date=_normalize_date(
-                item.get("release_date") or (fallback.release_date if fallback else "") or ""
-            ),
-            cover_url=cover_url,
-            cover_urls=cover_urls,
-            cover_metadata={_media_url(c): {"width": _cover_size(c)[0], "height": _cover_size(c)[1], "language": c.get("language") or c.get("lang") or ""} for c in covers if isinstance(c, dict) and _media_url(c)},
-            hero_url=hero_url,
+            title=titles[0],
+            cover_titles=titles[1:],
+            developer=_makers(item.get("developers")) or fallback.developer,
+            description=description[:2000],
+            release_date=_text(_object(item.get("release")).get("date")) or fallback.release_date,
+            cover_url=urls[0] if urls else "",
+            cover_urls=urls,
+            cover_metadata=covers,
+            hero_url=screenshots[0] if screenshots else "",
             screenshot_urls=screenshots,
-            source_id=str(item.get("id") or (fallback.source_id if fallback else "") or "").strip(),
+            external_ids=_external_ids(item),
+            source_id=_normalize_hikarinagi_id(item.get("id")),
             source_name=self.source_name,
-            is_nsfw=bool(nsfw_value) if nsfw_value is not None else None,
-            tags=tags,
-            aliases=aliases,
+            is_nsfw=item.get("nsfw") if isinstance(item.get("nsfw"), bool) else fallback.is_nsfw,
+            tags=_tags_from_detail(item),
+            aliases=list(dict.fromkeys(a for v in _array(item.get("aliases")) if (a := _text(v)))),
         )
 
 
-def _normalize_hikarinagi_id(value: str) -> str:
-    text = str(value or "").strip()
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _array(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _normalize_hikarinagi_id(value: object) -> str:
+    text = str(value).strip().lstrip("0")
+    return text if re.fullmatch(r"[1-9][0-9]*", text) else ""
+
+
+def _merged_id(response: httpx.Response) -> str:
     try:
-        parsed = int(text)
+        error = _object(_object(response.json()).get("error"))
     except ValueError:
         return ""
-    return str(parsed) if parsed > 0 else ""
-
-
-def _media_url(value) -> str:
-    if not value:
+    if error.get("code") != "WIKI_RESOURCE_MERGED":
         return ""
-    if isinstance(value, str):
-        url = value.strip()
-        if not url:
-            return ""
-        if url.startswith(("http://", "https://")):
-            return url
-        return f"{HIKARINAGI_CDN_BASE}{url.lstrip('/')}"
-    if isinstance(value, dict):
-        for key in ("url", "image", "src"):
-            url = _media_url(value.get(key))
-            if url:
-                return url
-        media = value.get("media")
-        if isinstance(media, dict):
-            return _media_url(media)
-    return ""
+    return _normalize_hikarinagi_id(_object(error.get("details")).get("merged_into"))
 
 
-def _best_cover(covers: list) -> str:
-    candidates = [cover for cover in covers if isinstance(cover, dict) and _media_url(cover)]
-    if not candidates:
-        return ""
-    best = max(candidates, key=_cover_votes)
-    return _media_url(best)
+def _titles(item: dict) -> list[str]:
+    title = _object(item.get("title"))
+    return list(dict.fromkeys(
+        t for key in ("chinese", "original", "english") if (t := _text(title.get(key)))
+    ))
 
 
-def _cover_rows(covers: list) -> list[tuple[str, int, int, int]]:
-    rows: list[tuple[str, int, int, int]] = []
-    for cover in covers:
+def _makers(values: list | None) -> str:
+    names = dict.fromkeys(name for entry in _array(values) if (name := _text(_object(entry).get("name"))))
+    return ", ".join(list(names)[:3])
+
+
+def _external_ids(item: dict) -> dict[str, str]:
+    anchors: dict[str, set[str]] = {}
+    for entry in _array(item.get("external_ids")):
+        site = _text(_object(entry).get("site")).lower()
+        value = _text(_object(entry).get("value")).lower()
+        if site == "vndb" and re.fullmatch(r"v[1-9][0-9]*", value):
+            anchors.setdefault(site, set()).add(value)
+        elif site == "bangumi" and re.fullmatch(r"[1-9][0-9]*", value):
+            anchors.setdefault(site, set()).add(value)
+    return {site: next(iter(ids)) for site, ids in anchors.items() if len(ids) == 1}
+
+
+def _media_url(image: object) -> str:
+    url = _text(_object(image).get("url"))
+    return url if url.startswith(("https://", "http://")) else ""
+
+
+def _covers(item: dict) -> dict[str, dict]:
+    original = _text(item.get("original_language")).lower().split("-")[0]
+    candidates = []
+    for cover in _array(item.get("covers")):
         url = _media_url(cover)
-        if not url:
+        if not url or cover.get("kind") not in (None, "DIG", "PKGFRONT"):
             continue
-        width, height = _cover_size(cover)
-        rows.append((url, width, height, _cover_votes(cover)))
-    return rows
-
-
-def _cover_size(cover) -> tuple[int, int]:
-    if not isinstance(cover, dict):
-        return (0, 0)
-    for candidate in (cover, cover.get("media"), cover.get("image")):
-        if not isinstance(candidate, dict):
-            continue
-        try:
-            width = int(candidate.get("width") or 0)
-            height = int(candidate.get("height") or 0)
-        except (TypeError, ValueError):
-            continue
-        if width > 0 and height > 0:
-            return (width, height)
-    return (0, 0)
-
-
-def _cover_votes(cover: dict) -> int:
-    try:
-        return int(cover.get("votes") or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _normalize_date(value: str) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
-    except ValueError:
-        return text
-
-
-def _developer_from_detail(item: dict) -> str:
-    for key in ("developer", "producer", "brand", "developers", "producers", "brands", "companies"):
-        value = item.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if isinstance(value, list):
-            names = []
-            for entry in value:
-                if isinstance(entry, str) and entry.strip():
-                    names.append(entry.strip())
-                elif isinstance(entry, dict):
-                    name = entry.get("trans_name") or entry.get("name") or entry.get("title")
-                    if name:
-                        names.append(str(name).strip())
-            if names:
-                return ", ".join(names[:3])
-    return ""
+        width, height, votes = (
+            n if type(n) is int else 0 for n in (cover.get("width"), cover.get("height"), cover.get("votes"))
+        )
+        language = _text(cover.get("language"))
+        lang = language.lower().split("-")[0]
+        preference = 0 if lang == "zh" else 1 if not original or lang == original else 2
+        rank = (preference == 2, not (height > width > 0), preference, -votes)
+        candidates.append((rank, url, {"width": width, "height": height, "language": language}))
+    result = {}
+    for _, url, metadata in sorted(candidates, key=lambda row: row[0]):
+        result.setdefault(url, metadata)
+    return result
 
 
 def _tags_from_detail(item: dict) -> list[ScrapedTag]:
@@ -455,12 +417,7 @@ def _tags_from_detail(item: dict) -> list[ScrapedTag]:
             name = entry.strip()
             likes = 0.0
         elif isinstance(entry, dict):
-            name = str(
-                entry.get("name")
-                or entry.get("trans_name")
-                or entry.get("title")
-                or ""
-            ).strip()
+            name = _text(entry.get("name"))
             likes = _tag_likes(entry.get("likes"))
         else:
             continue

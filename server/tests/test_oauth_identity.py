@@ -87,7 +87,7 @@ class OAuthIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.jwks = {"keys": [self.public_jwk(self.signing_key, "test-key")]}
         self.nonce = ""
         self.profile_status = 200
-        self.profile_body = {"id": 456, "nickname": "Test nickname"}
+        self.profile_body = {"success": True, "data": {"id": 456, "nickname": "Test nickname"}}
         self.id_token = ""
         self.catalog_access = jwt.encode(
             {"sub": "catalog-subject", "aud": "open-api", "exp": int(time.time()) + 3600},
@@ -114,8 +114,8 @@ class OAuthIdentityTests(unittest.IsolatedAsyncioTestCase):
 
     def upstream(self, request):
         self.requests.append((request.method, request.url.path))
-        if request.url.path == "/v3/user/me":
-            self.assertEqual(str(request.url), "https://api.hikarinagi.org/v3/user/me")
+        if request.url.path == "/v4/me":
+            self.assertEqual(str(request.url), "https://api.hikarinagi.org/v4/me")
             self.assertEqual(request.headers["authorization"], f"Bearer {self.catalog_access}")
             return httpx.Response(self.profile_status, json=self.profile_body)
         if request.url.path == "/oidc/token":
@@ -383,7 +383,13 @@ class OAuthIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, expected, response.text)
 
     async def test_profile_failure_never_binds(self):
-        for status, body, expected in ((403, {}, 400), (401, {}, 400), (503, {}, 502), (200, [], 502), (200, {"id": True}, 502), (200, {"id": "456"}, 502)):
+        for status, body, expected in (
+            (403, {}, 400), (401, {}, 400), (503, {}, 502), (200, [], 502),
+            (200, {"id": 456}, 502),
+            (200, {"success": False, "data": {"id": 456}}, 502),
+            (200, {"success": True, "data": {"id": True}}, 502),
+            (200, {"success": True, "data": {"id": "456"}}, 502),
+        ):
             self.profile_status, self.profile_body = status, body
             response = await self.complete(await self.start())
             self.assertEqual(response.status_code, expected, response.text)
@@ -471,7 +477,7 @@ class OAuthIdentityTests(unittest.IsolatedAsyncioTestCase):
         original = self.upstream
 
         def upstream(request):
-            if request.url.path == "/v3/user/me":
+            if request.url.path == "/v4/me":
                 raise httpx.ReadTimeout("test timeout", request=request)
             return original(request)
 

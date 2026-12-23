@@ -427,18 +427,7 @@ async def test_hikarinagi(
     )
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            await scraper._ensure_token(client)
-            await scraper._api_get(
-                client,
-                "/search",
-                params=[
-                    ("q", "test"),
-                    ("types", "galgame"),
-                    ("page", "1"),
-                    ("page_size", "1"),
-                ],
-                use_auth=True,
-            )
+            await scraper._search_hits(client, "test", page_size=1)
         logger.info(
             "Hikarinagi credential test succeeded: actor_id=%s scope=%s latency_ms=%s",
             user.id,
