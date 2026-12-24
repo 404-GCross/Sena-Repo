@@ -100,26 +100,43 @@ void main() {
       await socket.close();
       return;
     }
+    final paced = !probe && (id == 1 || id == 2 || id == 8);
+    Socket? socket;
+    var disconnected = false;
+    if (paced) {
+      // HttpResponse suppresses socket errors and can accept writes after a pause.
+      response.persistentConnection = false;
+      socket = await response.detachSocket();
+      socket.listen(
+        null,
+        onDone: () => disconnected = true,
+        onError: (Object _) => disconnected = true,
+      );
+      unawaited(socket.done.then<void>((_) {}, onError: (Object _) => disconnected = true));
+    }
+    final IOSink output = socket ?? response;
     if (!probe) {
       active++;
       if (active > peak) peak = active;
     }
     try {
-      for (var i = start; i < stop;) {
+      for (var i = start; i < stop && !disconnected;) {
         final offset = i % block.length;
         final n = (stop - i).clamp(1, block.length - offset);
-        response.add(Uint8List.sublistView(block, offset, offset + n));
-        await response.flush();
+        output.add(Uint8List.sublistView(block, offset, offset + n));
+        await output.flush();
+        if (disconnected) break;
         if (!probe) transferred[id] = (transferred[id] ?? 0) + n;
         i += n;
-        if (!probe && (id == 1 || id == 2 || id == 8)) {
+        if (paced) {
           await Future<void>.delayed(const Duration(milliseconds: 8));
         }
       }
-      await response.close();
+      await output.close();
     } on IOException {
       // A pause deliberately closes sockets while the fixture is writing.
     } finally {
+      socket?.destroy();
       if (!probe) active--;
     }
   }
@@ -206,11 +223,17 @@ void main() {
       service.pauseTask(t);
       final control = File('${root.path}/.tmp_${t.fileKey}.apk.aria2');
       expect(await control.exists(), isTrue);
+      final before = ranges[1]!.length;
       service.resumeTask(t);
       await waitFor(t, () => t.state == DownloadStatus.done);
       expect(t.digestVerified, isTrue);
       expect(await control.exists(), isFalse);
-      expect(transferred[1], lessThan(size + 8 * mib));
+      final resumed = ranges[1]!
+          .skip(before)
+          .where((range) => range != 'HEAD' && range != 'bytes=0-0');
+      expect(resumed, isNotEmpty);
+      expect(resumed, everyElement(matches(r'^bytes=[1-9]\d*-')), reason: '${ranges[1]}');
+      expect(transferred[1], lessThan(size + 8 * mib), reason: '${ranges[1]}');
     },
     skip: !Platform.isLinux,
   );
