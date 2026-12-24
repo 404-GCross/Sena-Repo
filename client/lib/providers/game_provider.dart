@@ -5,10 +5,25 @@ import "package:flutter/material.dart";
 import "../models/game.dart";
 import "../services/api_client.dart";
 import "../services/logger_service.dart";
+import '../services/server_update_service.dart';
 
 class GameProvider extends ChangeNotifier {
   final ApiClient _api = ApiClient();
   ApiClient get api => _api;  // Expose for detail screens
+  ServerUpdateService? _updates;
+  ServerUpdateService get updates {
+    if (_updates?.current != true) {
+      _updates?.dispose();
+      _updates = ServerUpdateService(_api);
+    }
+    return _updates!;
+  }
+
+  @override
+  void dispose() {
+    _updates?.dispose();
+    super.dispose();
+  }
   List<GameSummary> _games = [];
   List<Tag> _tags = [];
   List<PlatformCategory> _platforms = _fallbackPlatforms();

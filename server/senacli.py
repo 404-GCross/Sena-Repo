@@ -102,6 +102,12 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--force", action="store_true", help="即使版本相同也重新安装，并重建 Python 环境")
     update.add_argument("-y", "--yes", action="store_true", help="跳过确认")
 
+    access = sub.add_parser('update-access', help='授权指定管理员从客户端更新本机服务端')
+    actions = access.add_subparsers(dest='action', required=True)
+    for action in ('grant', 'revoke'):
+        actions.add_parser(action).add_argument('username', help='Sena Repo 管理员用户名')
+    actions.add_parser('list', help='列出已授权的管理员')
+
     uninstall = sub.add_parser("uninstall", help="卸载裸机部署的服务端")
     data = uninstall.add_mutually_exclusive_group()
     data.add_argument("--purge-data", action="store_true", help="同时删除数据库与配置")
@@ -159,6 +165,17 @@ async def dispatch(args: argparse.Namespace) -> int:
         return _run_title_easter_egg()
     if args.command in ROOT_COMMANDS:
         ensure_root(args.command)
+    from services.server_update import write_lease
+    with write_lease() as idle:
+        if not idle:
+            raise CliError('服务端正在更新，请稍后再试', 2)
+        return await _dispatch_idle(args)
+
+
+async def _dispatch_idle(args: argparse.Namespace) -> int:
+    if args.command == 'update-access':
+        from cli.update_access import cmd_access
+        return cmd_access(args)
     if args.command == 'repair-library':
         from cli.library_repair import cmd_repair
         return await cmd_repair(args)

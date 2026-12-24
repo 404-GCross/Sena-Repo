@@ -24,6 +24,7 @@ DEFAULT_ENV_FILE = Path("/etc/sena-repo/sena-repo.env")
 
 ROOT_COMMANDS = {
     "update",
+    "update-access",
     "uninstall",
     "scan",
     "repair-library",
@@ -99,6 +100,8 @@ _SENSITIVE_CLI_FLAGS = {
 
 
 def redact_cli_args(argv: list[str]) -> list[str]:
+    if argv[:1] == ['update-access']:
+        return argv[:2]
     out: list[str] = []
     redact_next = False
     for arg in argv:

@@ -21,7 +21,7 @@ class TaskPollLog {
   int _sequence = 0;
 
   static final _route = RegExp(
-    r'/api/(?:agent/jobs(?:/[0-9]+)?|roots/scan-status|steam/scan-patches/status|scrape/jobs(?:/[0-9]+)?)$',
+    r'/api/(?:agent/jobs(?:/[0-9]+)?|roots/scan-status|steam/scan-patches/status|scrape/jobs(?:/[0-9]+)?|server-update/status)$',
   );
 
   static bool matches(Uri url) => _route.hasMatch(url.path);
@@ -76,7 +76,25 @@ class TaskPollLog {
     }
     final Map<String, String> tasks;
     try {
-      tasks = _taskStates(jsonDecode(response.body));
+      final data = jsonDecode(response.body);
+      if (endpoint.endsWith('/server-update/status') && data is Map) {
+        final job = data['task'];
+        tasks = _taskStates(job ?? []);
+        if (job is Map &&
+            const {
+              'check',
+              'backup',
+              'download',
+              'prepare',
+              'restart',
+              'verify',
+              'rollback',
+            }.contains(job['stage'])) {
+          tasks.updateAll((_, value) => '$value / ${job['stage']}');
+        }
+      } else {
+        tasks = _taskStates(data);
+      }
     } on FormatException {
       failed('响应中没有有效的任务状态');
       return response;
@@ -142,6 +160,9 @@ class TaskPollLog {
             'running',
             'stopping',
             'completed',
+            'success',
+            'rolled_back',
+            'recovery_required',
             'cancelled',
             'interrupted',
             'failed',

@@ -1313,6 +1313,15 @@ class _HomeScreenState extends State<HomeScreen> {
     final prefs = await SharedPreferences.getInstance();
     final isAdmin = prefs.getBool("is_admin") ?? false;
     if (mounted) setState(() => _isAdmin = isAdmin);
+    if (mounted && isAdmin) {
+      final updates = context.read<GameProvider>().updates;
+      updates.onResult = (task) async {
+        if (!mounted || !updates.current) return;
+        await showFeedbackDialog(context, '${task.message}\n当前版本：${updates.version}',
+          title: '服务端${task.label}', error: task.status != 'success');
+      };
+      await updates.refresh(startup: true);
+    }
   }
 
   void _batchClearSelection() {

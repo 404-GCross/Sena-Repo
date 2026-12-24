@@ -105,6 +105,7 @@ class AppTileGroup extends StatelessWidget {
 
 class AppPageHeader extends StatelessWidget {
   final Widget? leading;
+  final bool showTitle;
   final String title;
   final String? subtitle;
   final List<Widget> actions;
@@ -115,6 +116,7 @@ class AppPageHeader extends StatelessWidget {
   const AppPageHeader({
     super.key,
     this.leading,
+    this.showTitle = false,
     required this.title,
     this.subtitle,
     this.actions = const [],
@@ -156,6 +158,13 @@ class AppPageHeader extends StatelessWidget {
                     ),
                     const SizedBox(width: AppGap.sm),
                   ],
+                  if (showTitle)
+                    Expanded(
+                      child: Text(title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppText.title),
+                    ),
                   if (actions.isNotEmpty)
                     Expanded(
                       child: LayoutBuilder(

@@ -31,6 +31,7 @@ import "../widgets/app_shell.dart";
 import "beautify_screen.dart";
 import "log_screen.dart";
 import "profile_edit_screen.dart";
+import 'server_update_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -106,11 +107,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
       }
     } catch (_) {}
-    if (mounted) setState(() => _isAdmin = isAdmin);
+    if (!mounted || requestOrigin != _api.baseUrl || generation != ApiClient.sessionGeneration) return;
+    setState(() => _isAdmin = isAdmin);
+    if (isAdmin) await context.read<GameProvider>().updates.refresh(statusOnly: true);
   }
 
   @override
   Widget build(BuildContext context) {
+    final updates = context.read<GameProvider>().updates;
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: AppBackdrop(
@@ -196,7 +200,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 24),
                   _sectionHeader("服务端", Icons.dns_outlined),
                   const SizedBox(height: 8),
-                  _menuCard([
+                  ListenableBuilder(listenable: updates, builder: (context, _) => _menuCard([
                     if (_isAdmin)
                       _menuItem(Icons.auto_awesome, Colors.deepPurple, "智能体", "模型、独立代理、游戏与补丁偏好、任务记录",
                         () => Navigator.push(context, MaterialPageRoute(builder: (_) => AgentScreen(api: _api)))),
@@ -267,7 +271,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         );
                       },
                     ),
-                  ]),
+                    if (_isAdmin && updates.visible)
+                      _menuItem(
+                        Icons.system_update_alt_rounded,
+                        Theme.of(context).colorScheme.primary,
+                        '服务端更新',
+                        updates.running ? updates.task!.message
+                            : updates.deployment == 'docker' ? 'Docker 宿主机更新说明'
+                            : !updates.supported ? '查看首次启用说明'
+                            : updates.available && updates.target?.channel == updates.channel
+                                ? '有新版本 · ${updates.target!.version}' : '检查版本、切换更新通道',
+                        () async {
+                          await Navigator.push(context, MaterialPageRoute(
+                            builder: (_) => ServerUpdateScreen(service: updates),
+                          ));
+                          if (mounted && updates.current) await _loadServerVersion();
+                        },
+                      ),
+                  ])),
                   const SizedBox(height: 32),
                   _buildStatusSummary(),
                   const SizedBox(height: 16),

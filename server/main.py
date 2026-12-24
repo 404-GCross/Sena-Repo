@@ -265,6 +265,10 @@ from api.setup import router as setup_router
 from api.auth import router as auth_router
 from api.oauth import router as oauth_router
 from api.backup import router as backup_router
+from api.server_update import MaintenanceGate, router as server_update_router
+
+app.add_middleware(MaintenanceGate)
+app.include_router(server_update_router)
 
 app.include_router(games_router)
 app.include_router(tags_router)

@@ -1271,11 +1271,19 @@ start_service() {
   systemctl --no-pager --full status "$SERVICE_NAME.service" || true
 }
 
+lock_install_root() {
+  mkdir -p "$INSTALL_ROOT"
+  command -v flock >/dev/null 2>&1 || die "flock is required to safely update the server"
+  exec 8>>"$INSTALL_ROOT/.install.lock"
+  flock -n 8 || die "another server update is active"
+}
+
 install_or_update() {
   local source_dir
   require_root
   require_systemd
   validate_paths
+  lock_install_root
   detect_arch
   install_system_dependencies
   source_dir="$(resolve_source_server_dir)"
@@ -1321,6 +1329,7 @@ uninstall_service() {
   load_existing_data_path
   load_existing_source_config
   validate_paths
+  lock_install_root
   local program_exists="false"
   if [ -e "$APP_DIR" ] || [ -e "$VENV_DIR" ] || [ -e "$SERVICE_FILE" ]; then
     program_exists="true"
@@ -1331,11 +1340,17 @@ uninstall_service() {
   fi
 
   log "stopping $SERVICE_NAME"
+  if [ -f /etc/systemd/system/sena-repo-updater.socket ]; then
+    systemctl disable --now sena-repo-updater.socket >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/sena-repo-updater.{socket,service}
+  fi
+  rm -f "$INSTALL_ROOT/.update-access.json" "$INSTALL_ROOT/.update-state.json" "$INSTALL_ROOT/.update-gate"
   systemctl stop "$SERVICE_NAME.service" >/dev/null 2>&1 || true
   systemctl disable "$SERVICE_NAME.service" >/dev/null 2>&1 || true
   rm -f "$SERVICE_FILE"
   systemctl daemon-reload >/dev/null 2>&1 || true
   remove_cli_command
+  rm -f "$INSTALL_ROOT/.install.lock"
   rm -rf "$APP_DIR" "$VENV_DIR" "$REPO_CACHE_DIR"
 
   case "$DATA_ACTION" in
@@ -1372,6 +1387,7 @@ uninstall_service() {
     esac
     log "removing database and generated data: $DATA_PATH"
     rm -rf -- "$DATA_PATH"
+    rm -rf -- "$INSTALL_ROOT/update-backups"
     log "removing server configuration: $ENV_DIR"
     rm -rf -- "$ENV_DIR"
     rm -f -- "$CONTROL_INSTALLER" "$CONTROL_UNINSTALLER"
@@ -1383,6 +1399,11 @@ uninstall_service() {
     log "uninstaller kept at: $CONTROL_UNINSTALLER"
   fi
 }
+
+# The independent updater sources only the staging helpers.
+if [[ "${BASH_SOURCE[0]:-$0}" != "$0" ]]; then
+  return 0
+fi
 
 case "$ACTION" in
   install|update)
