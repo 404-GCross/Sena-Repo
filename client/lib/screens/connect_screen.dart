@@ -933,7 +933,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                 ),
                 const SizedBox(height: 24),
                 if (_loading)
-                  const PagePending(label: '正在读取本地连接配置')
+                  const PagePending(label: '正在读取配置')
                 else if (_profiles.isNotEmpty) ...[
                   _buildProfilesSection(),
                   const SizedBox(height: 16),
