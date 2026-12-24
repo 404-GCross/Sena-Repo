@@ -1,4 +1,5 @@
 /// Combined connection / login / profile switch screen.
+library;
 
 import "dart:convert";
 import "dart:io" show Platform;
@@ -90,6 +91,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
               )}";
             } else {
               await _syncProfileFromMeResponse(profile, idx, resp.body);
+              if (!mounted) return;
               final settings = context.read<SettingsProvider>();
               final games = context.read<GameProvider>();
               final connected = await settings.connect(
@@ -130,13 +132,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
       }
     }
 
-    if (mounted)
+    if (mounted) {
       setState(() {
         _profiles = profiles;
         _activeIndex = idx;
         _loading = false;
         _error = autoLoginError;
       });
+    }
   }
 
   Future<void> _showClientSetupDialog() async {
@@ -168,6 +171,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
     });
     loadingShown = true;
     await Future<void>.delayed(Duration.zero);
+    if (!mounted || cancelled || attempt != _connectionAttempt) return;
     try {
       final settings = context.read<SettingsProvider>();
       final games = context.read<GameProvider>();
@@ -231,7 +235,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
       }
       if (meResp.statusCode != 200) {
         hideLoading();
-        if (mounted)
+        if (mounted) {
           setState(
             () => _error = "连接失败: ${describeUnexpectedApiResponse(
               meResp,
@@ -239,12 +243,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
               endpointPath: "/api/auth/profile/me",
             )}",
           );
+        }
         return;
       }
       final profileData = tryDecodeJsonMap(meResp.body);
       if (profileData == null || profileData["id"] == null) {
         hideLoading();
-        if (mounted)
+        if (mounted) {
           setState(
             () => _error = "连接失败: ${describeUnexpectedApiResponse(
               meResp,
@@ -252,6 +257,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
               endpointPath: "/api/auth/profile/me",
             )}",
           );
+        }
         return;
       }
       await _syncProfileFromMeResponse(profile, index, meResp.body,
@@ -267,11 +273,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
         await games.loadGames();
         if (cancelled || attempt != _connectionAttempt) return;
         hideLoading();
-        if (mounted)
+        if (mounted) {
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(builder: (_) => const HomeScreen()),
           );
+        }
       } catch (e) {
         if (cancelled || attempt != _connectionAttempt) return;
         hideLoading();
@@ -285,8 +292,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
     } catch (e) {
       if (cancelled || attempt != _connectionAttempt) return;
       hideLoading();
-      if (mounted)
+      if (mounted) {
         await showFeedbackDialog(context, '请检查服务器连接后重试。', title: '连接失败', error: true, details: '$e');
+      }
     }
   }
 
@@ -338,14 +346,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
         );
       }
 
-      final loggedInUsername = loginResult == null
-          ? username
-          : loginResult["username"]?.toString() ?? username;
-      final loggedInUserId = loginResult == null
-          ? 0
-          : parseProfileUserId(loginResult["id"]);
-      final loggedInIsAdmin =
-          loginResult != null && loginResult["is_admin"] == true;
+      final loggedInUsername = loginResult["username"]?.toString() ?? username;
+      final loggedInUserId = parseProfileUserId(loginResult["id"]);
+      final loggedInIsAdmin = loginResult["is_admin"] == true;
       final updated = UserProfile(
         name: profile.name.isNotEmpty ? profile.name : username,
         host: profile.host,
@@ -377,11 +380,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
       try {
         await games.loadGames();
-        if (mounted)
+        if (mounted) {
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(builder: (_) => const HomeScreen()),
           );
+        }
       } catch (e) {
         if (!mounted) return;
         final text = e.toString();
@@ -410,11 +414,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => PopScope(canPop: false, child: AppDialog(section: '服务器连接', title: '正在连接服务器', showClose: false, width: 420,
+        actions: [OutlinedButton(onPressed: onCancel, child: const Text("取消连接"))],
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(ctx.watch<SettingsProvider>().hideServerAddress ? '服务器：********' : '服务器：${profile.host}:${profile.port}'),
           const SizedBox(height: 14), const LinearProgressIndicator(semanticsLabel: '等待服务器响应'),
         ]),
-        actions: [OutlinedButton(onPressed: onCancel, child: const Text("取消连接"))],
       )),
     );
   }
@@ -471,6 +475,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
       useHttps: profile.useHttps,
     );
     final oauthProviders = await _oauthProvidersFor(api);
+    if (!mounted) {
+      passCtrl.dispose();
+      return;
+    }
     String? oauthBusyProvider;
     final result = await showAppDialog<Map<String, dynamic>>(
       context: context,
@@ -576,11 +584,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
       try {
         await games.loadGames();
-        if (mounted)
+        if (mounted) {
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(builder: (_) => const HomeScreen()),
           );
+        }
       } catch (e) {
         if (mounted) setState(() => _error = "连接失败: $e");
       }
@@ -625,6 +634,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
       useHttps: profile.useHttps,
     );
     final oauthProviders = await _oauthProvidersFor(api);
+    if (!mounted) {
+      for (final controller in [nameCtrl, hostCtrl, portCtrl, userCtrl, passCtrl]) {
+        controller.dispose();
+      }
+      return;
+    }
     String? oauthBusyProvider;
 
     final result = await showAppDialog<bool>(
@@ -747,7 +762,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
             FilledButton(
               onPressed: () async {
                 if (nameCtrl.text.trim().isEmpty ||
-                    hostCtrl.text.trim().isEmpty) return;
+                    hostCtrl.text.trim().isEmpty) {
+                  return;
+                }
                 final port = int.tryParse(portCtrl.text.trim()) ?? 11451;
                 final password = passCtrl.text;
                 final generation = ApiClient.sessionGeneration;
@@ -808,8 +825,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     }
                   } catch (_) {}
                 }
+                if (!mounted || !ctx.mounted) return;
                 Navigator.pop(ctx, true);
-                _reloadProfiles();
               },
               child: const Text("保存"),
             ),
@@ -853,11 +870,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
     final ps = ProfileService();
     final profiles = await ps.loadProfiles();
     final idx = await ps.getActiveIndex();
-    if (mounted)
+    if (mounted) {
       setState(() {
         _profiles = profiles;
         _activeIndex = idx;
       });
+    }
   }
 
   @override
@@ -1360,6 +1378,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         api!.connect(host, port: port, useHttps: useHttps);
 
                         final needsSetup = await api!.checkSetupNeeded();
+                        if (!mounted || !ctx.mounted) return;
                         if (needsSetup) {
                           Navigator.pop(ctx);
                           final setupResult = await Navigator.push(
@@ -1386,16 +1405,9 @@ class _ConnectScreenState extends State<ConnectScreen> {
                               creds["username"]?.toString() ?? "",
                               creds["password"]?.toString() ?? "",
                             );
-                            if (loginResult != null) {
-                              final uname =
-                                  loginResult["username"]?.toString() ?? "";
-                              await ProfileService().saveCurrentAsProfile(
-                                uname,
-                              );
-                              await _goHome(
-                                games: context.read<GameProvider>(),
-                              );
-                            }
+                            final uname = loginResult["username"]?.toString() ?? "";
+                            await ProfileService().saveCurrentAsProfile(uname);
+                            if (mounted) await _goHome(games: context.read<GameProvider>());
                           }
                           return;
                         }
@@ -1440,19 +1452,14 @@ class _ConnectScreenState extends State<ConnectScreen> {
                             userCtrl.text.trim(),
                             passCtrl.text,
                           );
-                          if (data != null) {
-                            Navigator.pop(ctx);
-                            final uname = data["username"]?.toString() ??
-                                userCtrl.text.trim();
-                            await ProfileService().saveCurrentAsProfile(uname);
-                            await _goHome(games: context.read<GameProvider>());
-                          } else {
-                            setD(() {
-                              loginError = "登录失败";
-                              loading = false;
-                            });
-                          }
+                          if (!ctx.mounted) return;
+                          final uname = data["username"]?.toString() ?? userCtrl.text.trim();
+                          await ProfileService().saveCurrentAsProfile(uname);
+                          if (!ctx.mounted || !mounted) return;
+                          Navigator.pop(ctx);
+                          await _goHome(games: context.read<GameProvider>());
                         } catch (e) {
+                          if (!ctx.mounted) return;
                           setD(() {
                             loginError = "登录失败: $e";
                             loading = false;

@@ -1,4 +1,5 @@
 /// Server backup screen — export, download, import and delete backups.
+library;
 
 import "dart:async";
 import "dart:convert";
@@ -696,7 +697,7 @@ class _BackupScreenState extends State<BackupScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text("磁盘余量不足时跳过", style: AppText.bodySmall),
+                        const Text("磁盘余量不足时跳过", style: AppText.bodySmall),
                         Text("小于该值时本轮不执行并提示",
                             style: AppText.caption
                                 .copyWith(color: hintColor(context))),
@@ -1634,6 +1635,19 @@ class _ExportOptionsDialogState extends State<_ExportOptionsDialog> {
     // Images only exist in the library part of a backup.
     final mediaAvailable = _scope != "patch";
     return AppDialog(section: '备份与恢复', title: '导出备份',
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text("取消"),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, {
+            "scope": _scope,
+            "include_media": mediaAvailable && _includeMedia,
+          }),
+          child: const Text("开始导出"),
+        ),
+      ],
       child: RadioGroup<String>(groupValue: _scope, onChanged: (v) => setState(() => _scope = v ?? _scope),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1655,19 +1669,6 @@ class _ExportOptionsDialogState extends State<_ExportOptionsDialog> {
           ],
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text("取消"),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, {
-            "scope": _scope,
-            "include_media": mediaAvailable && _includeMedia,
-          }),
-          child: const Text("开始导出"),
-        ),
-      ],
     );
   }
 }
@@ -1687,6 +1688,21 @@ class _ImportOptionsDialogState extends State<_ImportOptionsDialog> {
   @override
   Widget build(BuildContext context) {
     return AppDialog(section: '备份与恢复', title: '导入备份',
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text("取消"),
+        ),
+        FilledButton(
+          style: _mode == 'replace' ? FilledButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError) : null,
+          onPressed: () => Navigator.pop(context, {
+            "scope": _scope,
+            "mode": _mode,
+            "media_policy": _mediaPolicy,
+          }),
+          child: const Text("开始导入"),
+        ),
+      ],
       child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1727,21 +1743,6 @@ class _ImportOptionsDialogState extends State<_ImportOptionsDialog> {
             ),
           ],
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text("取消"),
-        ),
-        FilledButton(
-          style: _mode == 'replace' ? FilledButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.error, foregroundColor: Theme.of(context).colorScheme.onError) : null,
-          onPressed: () => Navigator.pop(context, {
-            "scope": _scope,
-            "mode": _mode,
-            "media_policy": _mediaPolicy,
-          }),
-          child: const Text("开始导入"),
-        ),
-      ],
     );
   }
 }

@@ -1,5 +1,6 @@
 /// Main home screen with bottom tab navigation.
 /// Steam patch tab is hidden on Android (PC-only feature).
+library;
 
 import "dart:async";
 import "agent_screen.dart";
@@ -95,16 +96,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _pollBackground();
     _loadIsAdmin();
     _downloadSub = DownloadService().tasks.listen((tasks) {
-      final count = tasks
-          .where((t) =>
-              t.status == "downloading" ||
-              t.status == "pending" ||
-              t.status == "paused" ||
-              t.status == "extracting" ||
-              t.status == "retrying")
-          .length;
-      if (mounted && count != _downloadCount)
+      final count = tasks.where((t) => t.state.unfinished).length;
+      if (mounted && count != _downloadCount) {
         setState(() => _downloadCount = count);
+      }
     });
   }
 
@@ -176,7 +171,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 label: const Text("重试"),
                               ),
                             )
-                          : EmptyState(
+                          : const EmptyState(
                               icon: Icons.gamepad,
                               title: "游戏库为空",
                               subtitle: "请在服务端添加根目录并刷新",
@@ -739,7 +734,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               const SizedBox(height: 12),
                               Row(
                                 children: [
-                                  Text("筛选与排序", style: AppText.subtitle),
+                                  const Text("筛选与排序", style: AppText.subtitle),
                                   const Spacer(),
                                   if (gameProvider.filterPlatform != null ||
                                       gameProvider.filterHasCover != null ||
@@ -802,66 +797,26 @@ class _HomeScreenState extends State<HomeScreen> {
                               const SizedBox(height: 16),
                               Text("排序", style: AppText.label.copyWith(
                                   fontWeight: FontWeight.w700)),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("导入时间 ↓"),
-                                value: "imported",
-                                groupValue: gameProvider.sortBy ?? "imported",
-                                onChanged: (_) => refresh(() => gameProvider.setSort(null)),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("名称 A → Z"),
-                                value: "name",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) => refresh(() => gameProvider.setSort("name")),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("名称 Z → A"),
-                                value: "name_desc",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) =>
-                                    refresh(() => gameProvider.setSort("name_desc")),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("别名 A → Z"),
-                                value: "alias",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) =>
-                                    refresh(() => gameProvider.setSort("alias")),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("别名 Z → A"),
-                                value: "alias_desc",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) =>
-                                    refresh(() => gameProvider.setSort("alias_desc")),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("会社 A → Z"),
-                                value: "developer",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) =>
-                                    refresh(() => gameProvider.setSort("developer")),
-                              ),
-                              RadioListTile<String>(
-                                contentPadding: EdgeInsets.zero,
-                                dense: true,
-                                title: const Text("会社 Z → A"),
-                                value: "developer_desc",
-                                groupValue: gameProvider.sortBy,
-                                onChanged: (_) =>
-                                    refresh(() => gameProvider.setSort("developer_desc")),
+                              RadioGroup<String>(
+                                groupValue: gameProvider.sortBy ?? 'imported',
+                                onChanged: (sort) => refresh(() => gameProvider.setSort(sort == 'imported' ? null : sort)),
+                                child: Column(children: [
+                                  for (final option in const {
+                                    'imported': '导入时间 ↓',
+                                    'name': '名称 A → Z',
+                                    'name_desc': '名称 Z → A',
+                                    'alias': '别名 A → Z',
+                                    'alias_desc': '别名 Z → A',
+                                    'developer': '会社 A → Z',
+                                    'developer_desc': '会社 Z → A',
+                                  }.entries)
+                                    RadioListTile<String>(
+                                      contentPadding: EdgeInsets.zero,
+                                      dense: true,
+                                      title: Text(option.value),
+                                      value: option.key,
+                                    ),
+                                ]),
                               ),
                             ],
                           ),
@@ -992,16 +947,20 @@ class _HomeScreenState extends State<HomeScreen> {
           Uri.parse("${api.baseUrl}/api/games/batch-delete"),
           headers: {"Content-Type": "application/json", ...api.headers},
           body: jsonEncode({"game_ids": _selectedIds.toList()}));
-      if (resp.statusCode != 200)
+      if (resp.statusCode != 200) {
         throw Exception("HTTP ${resp.statusCode}: ${resp.body}");
+      }
+      if (!mounted) return;
       await context.read<GameProvider>().loadGames();
+      if (!mounted) return;
       setState(() {
         _selectedIds.clear();
         _multiSelect = false;
       });
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         await showFeedbackDialog(context, '删除失败: $e', error: true);
+      }
     }
   }
 
@@ -1118,22 +1077,24 @@ class _HomeScreenState extends State<HomeScreen> {
                                         fontWeight: FontWeight.w600,
                                         fontSize: 13,
                                         color: Colors.grey[700])),
-                                RadioListTile<String>(
-                                    title: const Text("填充缺失数据"),
-                                    subtitle: const Text("仅刮削封面/元数据为空的游戏",
-                                        style: TextStyle(fontSize: 12)),
-                                    value: "missing",
-                                    groupValue: mode,
-                                    onChanged: (v) => setD(() => mode = v!),
-                                    dense: true),
-                                RadioListTile<String>(
-                                    title: const Text("覆盖已有数据"),
-                                    subtitle: const Text("重新刮削所有字段，覆盖已有值",
-                                        style: TextStyle(fontSize: 12)),
-                                    value: "overwrite",
-                                    groupValue: mode,
-                                    onChanged: (v) => setD(() => mode = v!),
-                                    dense: true),
+                                RadioGroup<String>(
+                                  groupValue: mode,
+                                  onChanged: (value) => setD(() => mode = value!),
+                                  child: const Column(children: [
+                                    RadioListTile<String>(
+                                      title: Text('填充缺失数据'),
+                                      subtitle: Text('仅刮削封面/元数据为空的游戏', style: TextStyle(fontSize: 12)),
+                                      value: 'missing',
+                                      dense: true,
+                                    ),
+                                    RadioListTile<String>(
+                                      title: Text('覆盖已有数据'),
+                                      subtitle: Text('重新刮削所有字段，覆盖已有值', style: TextStyle(fontSize: 12)),
+                                      value: 'overwrite',
+                                      dense: true,
+                                    ),
+                                  ]),
+                                ),
                               ]),
                         )),
                     actions: [
@@ -1178,8 +1139,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         : "已触发 $count 个游戏的刮削任务", title: '批量刮削');
       }
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         await showFeedbackDialog(context, '刮削失败: $e', error: true);
+      }
     }
   }
 

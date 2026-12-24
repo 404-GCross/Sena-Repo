@@ -1,4 +1,5 @@
 /// List view for game library — compact row design with poster thumbnail.
+library;
 
 import "package:flutter/material.dart";
 

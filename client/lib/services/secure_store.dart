@@ -36,8 +36,9 @@ class SecureStore {
     // A failed overwrite or logout must not resurrect an older keychain value on restart.
     if (!await prefs.setBool(marker, true)) throw StateError('无法更新凭据状态');
     _volatile[key] = value;
-    if (prefs.containsKey(key) && !await prefs.remove(key))
+    if (prefs.containsKey(key) && !await prefs.remove(key)) {
       throw StateError('无法清除旧凭据');
+    }
     try {
       if (value == null) {
         await _storage.delete(key: key);

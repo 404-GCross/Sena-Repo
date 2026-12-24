@@ -37,8 +37,9 @@ class TaskControl {
 
   Future<Map<String, dynamic>> request({bool stop = false}) async {
     void check() {
-      if (api.baseUrl != origin || ApiClient.sessionGeneration != generation)
+      if (api.baseUrl != origin || ApiClient.sessionGeneration != generation) {
         throw Exception('连接已变更，请重新打开任务');
+      }
     }
 
     check();
@@ -50,11 +51,13 @@ class TaskControl {
             .timeout(const Duration(seconds: 20));
     check();
     if (response.statusCode == 409) throw Exception('任务已更换，请刷新进度');
-    if (response.statusCode != 200)
+    if (response.statusCode != 200) {
       throw Exception('任务请求失败（HTTP ${response.statusCode}）');
+    }
     final data = jsonDecode(response.body) as Map<String, dynamic>;
-    if (data[idField] != null && data[idField] != id)
+    if (data[idField] != null && data[idField] != id) {
       throw Exception('任务已更换，请返回进度页');
+    }
     return data;
   }
 }
@@ -112,8 +115,9 @@ class _TaskStopButtonState extends State<TaskStopButton> {
               }
               if (!mounted ||
                   widget.control.id != control.id ||
-                  !taskActive(widget.status))
+                  !taskActive(widget.status)) {
                 return;
+              }
               setState(() => sending = true);
               try {
                 final data = await control.request(stop: true);
@@ -212,11 +216,12 @@ class _TaskDetailsState extends State<_TaskDetails> {
     fetching = true;
     try {
       final next = await widget.control.request();
-      if (mounted)
+      if (mounted) {
         setState(() {
           data = next;
           failure = null;
         });
+      }
     } catch (e) {
       if (mounted) setState(() => failure = '$e');
     } finally {

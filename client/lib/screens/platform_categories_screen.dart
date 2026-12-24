@@ -1,4 +1,5 @@
 /// Platform category management (admin) — custom categories and detection rules.
+library;
 
 import "package:flutter/material.dart";
 import '../widgets/app_dialog.dart';
@@ -98,7 +99,20 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
           int? selected = targets.isEmpty ? null : targets.first.id;
           return StatefulBuilder(
             builder: (ctx, setDialogState) => AppDialog(section: '设置　/　平台分类',
-              title: '删除并转移分类？', tone: Theme.of(ctx).colorScheme.error, child: Column(
+              title: '删除并转移分类？', tone: Theme.of(ctx).colorScheme.error,
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text("取消"),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error, foregroundColor: Theme.of(ctx).colorScheme.onError),
+                  onPressed: selected == null
+                      ? null
+                      : () => Navigator.pop(ctx, selected),
+                  child: const Text("删除并转移"),
+                ),
+              ], child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -121,19 +135,6 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
                   ),
                 ],
               ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text("取消"),
-                ),
-                FilledButton(
-                  style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error, foregroundColor: Theme.of(ctx).colorScheme.onError),
-                  onPressed: selected == null
-                      ? null
-                      : () => Navigator.pop(ctx, selected),
-                  child: const Text("删除并转移"),
-                ),
-              ],
             ),
           );
         },
@@ -156,7 +157,6 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
 
   Future<void> _reorder(int oldIndex, int newIndex) async {
     final list = List<PlatformCategory>.from(_categories);
-    if (newIndex > oldIndex) newIndex -= 1;
     final moved = list.removeAt(oldIndex);
     list.insert(newIndex, moved);
     setState(() => _categories = list);
@@ -246,7 +246,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text("加载分类失败", style: AppText.title),
+            const Text("加载分类失败", style: AppText.title),
             const SizedBox(height: 8),
             Text(
               _error!,
@@ -271,7 +271,7 @@ class _PlatformCategoriesScreenState extends State<PlatformCategoriesScreen> {
         ),
       ),
       footer: _footer(),
-      onReorder: _reorder,
+      onReorderItem: _reorder,
       children: [
         for (var index = 0; index < _categories.length; index++)
           _categoryCard(_categories[index], index,
@@ -417,6 +417,16 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AppDialog(section: '平台分类　/　匹配规则',
           title: rule == null ? '添加匹配规则' : '编辑匹配规则',
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text("取消"),
+            ),
+            FilledButton(
+              onPressed: input.trim().isEmpty ? null : () => Navigator.pop(ctx, (kind, input.trim())),
+              child: const Text("保存"),
+            ),
+          ],
           child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -452,16 +462,6 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
                 ),
               ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text("取消"),
-            ),
-            FilledButton(
-              onPressed: input.trim().isEmpty ? null : () => Navigator.pop(ctx, (kind, input.trim())),
-              child: const Text("保存"),
-            ),
-          ],
         ),
       ),
     );
@@ -512,7 +512,6 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
 
   Future<void> _reorder(int oldIndex, int newIndex) async {
     final list = List<PlatformCategoryRule>.from(_rules);
-    if (newIndex > oldIndex) newIndex -= 1;
     final moved = list.removeAt(oldIndex);
     list.insert(newIndex, moved);
     setState(() => _rules = list);
@@ -608,7 +607,7 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text("加载规则失败", style: AppText.title),
+            const Text("加载规则失败", style: AppText.title),
             const SizedBox(height: 8),
             Text(
               _error!,
@@ -636,7 +635,7 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
     return ReorderableListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
       buildDefaultDragHandles: false,
-      onReorder: _reorder,
+      onReorderItem: _reorder,
       children: [
         for (var index = 0; index < _rules.length; index++)
           _ruleCard(_rules[index], index, key: ValueKey(_rules[index].id)),

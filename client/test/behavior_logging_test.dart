@@ -10,6 +10,7 @@ import 'package:sena_repo/services/agent_result_reader.dart';
 import 'package:sena_repo/services/agent_service.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/logger_service.dart';
+import 'log_test_support.dart';
 import 'package:sena_repo/services/scrape_service.dart';
 import 'package:sena_repo/services/steam_service.dart';
 import 'package:sena_repo/services/task_poll_log.dart';

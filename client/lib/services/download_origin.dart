@@ -14,7 +14,9 @@ Uri? _legacySignedGame(Map<String, dynamic> saved) {
       serverOrigin(uri.toString()) == null ||
       uri.path !=
           "/api/download/signed/${saved['gameId']}/${saved['versionId']}" ||
-      (uri.queryParameters["signature"] ?? "").isEmpty) return null;
+      (uri.queryParameters["signature"] ?? "").isEmpty) {
+    return null;
+  }
   return uri;
 }
 

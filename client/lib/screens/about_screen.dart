@@ -1,4 +1,5 @@
 /// About page — versions, environment, links, attribution and licenses.
+library;
 
 import "dart:convert";
 import "dart:io" show Platform;
@@ -762,7 +763,7 @@ class _AboutScreenState extends State<AboutScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          AppSectionTitle(icon: Icons.auto_awesome_rounded, title: "数据来源"),
+          const AppSectionTitle(icon: Icons.auto_awesome_rounded, title: "数据来源"),
           const SizedBox(height: AppGap.md),
           Text(
             "支持的来源",

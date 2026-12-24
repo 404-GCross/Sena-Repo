@@ -498,6 +498,14 @@ Future<String?> chooseScanMode(
            builder: (ctx, update) => AppDialog(
                  section: kind == 'patch' ? 'Steam 补丁　/　扫描任务' : '游戏库　/　扫描任务',
                  title: '选择${kind == 'patch' ? '补丁' : '游戏'}扫描方式',
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(ctx, mode),
+                      child: const Text('开始扫描'))
+                ],
                  child: SizedBox(
                     width: 420,
                     child: RadioGroup<String>(
@@ -522,14 +530,6 @@ Future<String?> chooseScanMode(
                               onChanged: (v) =>
                                   update(() => remember = v == true)),
                         ]))),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text('取消')),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(ctx, mode),
-                      child: const Text('开始扫描'))
-                ],
               )));
   if (result != null && remember) {
     config['${kind}_ask'] = false;

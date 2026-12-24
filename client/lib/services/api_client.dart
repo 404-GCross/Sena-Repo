@@ -1,4 +1,5 @@
 /// HTTP client for communicating with the Sena Repo server.
+library;
 
 import "dart:convert";
 import "dart:io";
@@ -479,12 +480,38 @@ class ApiClient {
       uri: uri,
       label: "load games page=$page pageSize=$pageSize",
     );
-    if (resp.statusCode != 200) throw HttpException("Failed to load games");
+    if (resp.statusCode != 200) throw const HttpException("Failed to load games");
 
     final List<dynamic> data = jsonDecode(resp.body);
     return data
         .map((j) => GameSummary.fromJson(j as Map<String, dynamic>))
         .toList();
+  }
+
+  Future<List<GameSummary>> searchGameTargets(String query) async {
+    final uri = Uri.parse('$baseUrl/api/games/search').replace(
+      queryParameters: {'q': query, 'page_size': '10'},
+    );
+    final response = await _execute(() => _client.get(uri, headers: headers),
+        method: 'GET', uri: uri, label: 'search game targets');
+    checkResponse(response, fallbackMessage: '搜索游戏失败');
+    return (jsonDecode(response.body) as List)
+        .cast<Map<String, dynamic>>().map(GameSummary.fromJson).toList();
+  }
+
+  Future<void> transferGame(int gameId, int targetId, {int? versionId}) {
+    final merging = versionId == null;
+    final path = merging ? 'merge/$targetId' : 'versions/$versionId/move?to_game_id=$targetId';
+    final uri = Uri.parse('$baseUrl/api/games/$gameId/$path');
+    final label = merging ? '合并游戏' : '移动版本';
+    return LoggerService().action('library', merging ? 'game.merge' : 'version.move', label, () async {
+      if (gameId == targetId) throw const ApiResponseException('请选择其他游戏');
+      final response = await _execute(() => _client.post(uri, headers: headers),
+          method: 'POST', uri: uri, label: label);
+      checkResponse(response, fallbackMessage: '$label失败');
+    }, visibility: LogVisibility.management, fields: {
+      'game_id': gameId, 'target_id': targetId, if (!merging) 'version_id': versionId,
+    });
   }
 
   Future<GameDetail> getGame(int id) async {
@@ -496,7 +523,7 @@ class ApiClient {
       label: "load game detail id=$id",
     );
     if (resp.statusCode == 401) throw AuthException("登录已失效，请重新登录");
-    if (resp.statusCode != 200) throw HttpException("Game not found");
+    if (resp.statusCode != 200) throw const HttpException("Game not found");
     return GameDetail.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
 
@@ -604,7 +631,7 @@ class ApiClient {
       uri: uri,
       label: "delete game id=$id",
     );
-    if (resp.statusCode != 200) throw HttpException("Failed to delete game");
+    if (resp.statusCode != 200) throw const HttpException("Failed to delete game");
   }
 
   Future<bool> setGameMetadataLock(int id, bool locked) async {
@@ -669,7 +696,7 @@ class ApiClient {
       label: "load platform categories",
     );
     if (resp.statusCode != 200) {
-      throw HttpException("Failed to load platform categories");
+      throw const HttpException("Failed to load platform categories");
     }
     final List<dynamic> data = jsonDecode(resp.body);
     return data
@@ -859,7 +886,7 @@ class ApiClient {
       uri: uri,
       label: "load tags",
     );
-    if (resp.statusCode != 200) throw HttpException("Failed to load tags");
+    if (resp.statusCode != 200) throw const HttpException("Failed to load tags");
     final List<dynamic> data = jsonDecode(resp.body);
     return data.map((j) => Tag.fromJson(j as Map<String, dynamic>)).toList();
   }
@@ -874,7 +901,7 @@ class ApiClient {
       uri: uri,
       label: "refresh root id=$id",
     );
-    if (resp.statusCode != 200) throw HttpException("Refresh failed");
+    if (resp.statusCode != 200) throw const HttpException("Refresh failed");
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
 
@@ -886,7 +913,7 @@ class ApiClient {
       uri: uri,
       label: "refresh all roots",
     );
-    if (resp.statusCode != 200) throw HttpException("Refresh all failed");
+    checkResponse(resp, fallbackMessage: '刷新目录失败');
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
 
@@ -1274,7 +1301,9 @@ class ApiClient {
     final origin = serverOrigin(data["_session_origin"] as String?);
     final generation = data["_session_generation"] as int?;
     if (origin == null || origin != _oauthOrigin || generation == null ||
-        generation != _sessionGeneration) throw AuthException("授权连接已变化，请重试");
+        generation != _sessionGeneration) {
+      throw AuthException("授权连接已变化，请重试");
+    }
     final username = data["username"]?.toString() ?? "";
     final userId = _parseUserId(data["id"]);
     final isAdmin = data["is_admin"] == true;

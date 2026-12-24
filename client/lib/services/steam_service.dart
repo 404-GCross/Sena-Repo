@@ -1,5 +1,6 @@
 /// Scans local Steam library for installed games.
 /// PC-only feature (Windows / Linux).
+library;
 
 import 'dart:async';
 import "dart:convert";
@@ -297,7 +298,7 @@ class SteamService {
     final payload = jsonDecode(resp.body) as Map<String, dynamic>;
     final url = payload["url"]?.toString() ?? "";
     if (url.isEmpty) {
-      throw HttpException("Server returned an empty patch download link");
+      throw const HttpException("Server returned an empty patch download link");
     }
     return (
       url: url,
@@ -448,36 +449,9 @@ class SteamService {
     return result!;
   }
 
-  /// Active injection DownloadService instances, keyed by appId.
-  /// Kept here so pause/cancel can reach the same instance that is running the extraction.
-  static final Map<String, DownloadService> _activeInjections = {};
+  static void cancelInjection(String appId) => DownloadService().cancelPatchInjection(appId);
 
-  static void cancelInjection(String appId) {
-    final svc = _activeInjections[appId];
-    if (svc != null) {
-      svc.cancelPatchInjection(appId);
-    } else {
-      // Fallback: create an instance to access static _patchInjections
-      DownloadService().cancelPatchInjection(appId);
-    }
-    _activeInjections.remove(appId);
-  }
-
-  static void pauseInjection(String appId) {
-    final svc = _activeInjections[appId];
-    if (svc != null) {
-      svc.pausePatchInjection(appId);
-    } else {
-      DownloadService().pausePatchInjection(appId);
-    }
-  }
-
-  /// Resume a paused injection by restarting the download.
-  /// The caller should re-invoke [injectPatch] with the same parameters.
-  static void resumeInjection(String appId) {
-    _activeInjections.remove(appId);
-    // The UI re-calls injectPatch to restart
-  }
+  static void pauseInjection(String appId) => DownloadService().pausePatchInjection(appId);
 
   /// Download and inject a patch. Uses DownloadService's proven download+extract pipeline.
   /// [onProgress] receives download progress updates.
@@ -506,7 +480,6 @@ class SteamService {
           fields: {'app_id': appId, 'patch_id': patchLookupKey, 'stage': stage?.name, 'duration_ms': timer.elapsedMilliseconds});
     }
     record(LogLevel.info, '开始注入补丁');
-    _activeInjections[appId] = svc;
     try {
       final (error, outputDir) = await svc.downloadPatch(
         taskId: taskId,
@@ -536,8 +509,7 @@ class SteamService {
     } catch (error) {
       record(LogLevel.error, '${stage?.label ?? '准备注入'}：${logger.failureReason(error)}');
       rethrow;
-    } finally {
-      _activeInjections.remove(appId);
+
     }
   }
 

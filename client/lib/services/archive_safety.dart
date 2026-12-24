@@ -221,8 +221,9 @@ class SafeFileTree {
 
   Future<void> writeCopy(String relative, File source) async {
     final parts = safeArchiveRelativePath(relative).split("/");
-    if (parts.length > 1)
+    if (parts.length > 1) {
       await ensureDirectory(parts.take(parts.length - 1).join("/"));
+    }
     final target = await checkedPath(relative);
     if (await FileSystemEntity.type(target, followLinks: false) ==
         FileSystemEntityType.directory) {
@@ -236,8 +237,9 @@ class SafeFileTree {
       final staged =
           await source.copy("${tempRoot.root}${Platform.pathSeparator}file");
       await checkedPath(relative);
-      if (Platform.isWindows && await File(target).exists())
+      if (Platform.isWindows && await File(target).exists()) {
         await File(target).delete();
+      }
       await staged.rename(target);
     } finally {
       await tempRoot.checkRoot();
@@ -266,8 +268,9 @@ Future<void> replaceDirectorySafely(
   void Function()? onCommitted,
 }) async {
   void checkCancellation() {
-    if (isCancelled?.call() ?? false)
+    if (isCancelled?.call() ?? false) {
       throw const ArchiveSafetyException("文件写入已取消");
+    }
   }
 
   final source = await SafeFileTree.open(staging);
@@ -282,8 +285,9 @@ Future<void> replaceDirectorySafely(
   final destination = await parent.checkedPath(name);
   final type = await FileSystemEntity.type(destination, followLinks: false);
   if (type != FileSystemEntityType.notFound &&
-      type != FileSystemEntityType.directory)
+      type != FileSystemEntityType.directory) {
     throw const ArchiveSafetyException("安装目录已被文件占用");
+  }
   checkCancellation();
   final backup = await Directory(parent.root).createTemp(".sena_old_");
   final backupTree = await SafeFileTree.open(backup.path);
@@ -363,8 +367,9 @@ Future<void> copyTreeSafely(
   final addedDirectories = <String>[];
   try {
     for (final entry in entries) {
-      if (isCancelled?.call() ?? false)
+      if (isCancelled?.call() ?? false) {
         throw const ArchiveSafetyException("文件写入已取消");
+      }
       if (entry.directory) {
         if (await FileSystemEntity.type(
                 await target.checkedPath(entry.relative),
@@ -384,11 +389,13 @@ Future<void> copyTreeSafely(
         added.add(entry.relative);
       }
       await target.writeCopy(entry.relative, File(sourcePath));
-      if (isCancelled?.call() ?? false)
+      if (isCancelled?.call() ?? false) {
         throw const ArchiveSafetyException("文件写入已取消");
+      }
     }
-    if (isCancelled?.call() ?? false)
+    if (isCancelled?.call() ?? false) {
       throw const ArchiveSafetyException("文件写入已取消");
+    }
     onCommitted?.call();
   } catch (error) {
     var restored = true;
@@ -419,8 +426,9 @@ Future<void> copyTreeSafely(
         restored = false;
       }
     }
-    if (!restored && backup != null)
+    if (!restored && backup != null) {
       throw ArchiveRollbackException(backup.root);
+    }
     rethrow;
   }
 }

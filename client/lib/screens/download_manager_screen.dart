@@ -1,29 +1,21 @@
 /// Download manager — view active and completed downloads.
+library;
 
 import "dart:async";
 
 import "dart:io" show Platform;
 
-import "package:file_picker/file_picker.dart";
 import "package:flutter/material.dart";
-import '../widgets/dialog_picker.dart';
-import '../widgets/app_dialog.dart';
-import '../widgets/dialog_text_input.dart';
 import '../widgets/feedback_dialog.dart';
 import "package:flutter/services.dart";
 
-import "dart:convert";
 
-import "../services/logged_http.dart" as http;
-import "package:provider/provider.dart";
 
-import "../providers/game_provider.dart";
 import "../services/download_service.dart";
 import "../services/file_open_service.dart";
 import "../services/shortcut_service.dart";
-import "../services/steam_integration_service.dart";
+import '../widgets/installed_game_actions.dart';
 import "../widgets/empty_state.dart";
-import "../utils/local_dirs.dart";
 import "../utils/theme_utils.dart";
 import "../widgets/app_shell.dart";
 
@@ -35,6 +27,7 @@ class DownloadManagerScreen extends StatefulWidget {
 }
 
 class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
+  final _executables = Expando<Future<List<String>>>();
   List<DownloadTask> _tasks = [];
   StreamSubscription? _sub;
   final _pwdCtrls = <int, TextEditingController>{};
@@ -56,13 +49,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final activeCount = _tasks
-        .where((t) =>
-            t.status == "pending" ||
-            t.status == "downloading" ||
-            t.status == "extracting" ||
-            t.status == "paused")
-        .length;
+    final activeCount = _tasks.where((t) => t.state.unfinished).length;
     final failedCount = _tasks.where((t) => t.status == "failed").length;
     final doneCount = _tasks.where((t) => t.status == "done").length;
     return Scaffold(
@@ -134,7 +121,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
                 child: AppSurface(
                   padding: EdgeInsets.zero,
                   child: _tasks.isEmpty
-                      ? EmptyState(
+                      ? const EmptyState(
                           icon: Icons.download_outlined, title: "暂无下载任务")
                       : ListView.builder(
                           padding: const EdgeInsets.all(14),
@@ -204,17 +191,17 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
   }
 
   bool _isActiveTask(DownloadTask t) =>
-      t.status == "downloading" ||
+      t.state.transferring ||
       t.status == "paused" ||
       t.status == "extracting";
 
   Widget? _taskActions(DownloadTask t, {required bool compact}) {
-    if (t.status == "downloading" || t.status == "extracting") {
+    if (t.state.transferring || t.state == DownloadStatus.extracting) {
       return Wrap(
         spacing: 6,
         runSpacing: 6,
         children: [
-          if (t.status == "downloading")
+          if (t.state.transferring)
             TextButton(
               onPressed: () => DownloadService().pauseTask(t),
               child: const Text("暂停", style: TextStyle(fontSize: 12)),
@@ -353,7 +340,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
                 : t.headersReceived
                     ? "已连接，等待数据..."
                     : "正在连接...";
-    final trailingText = t.status == "downloading"
+    final trailingText = t.state == DownloadStatus.retrying ? '正在重试...' : t.status == "downloading"
         ? _formatSpeed(t.speedBytesPerSecond)
         : t.status == "paused"
             ? "已暂停"
@@ -457,12 +444,11 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
           ),
           if (!Platform.isAndroid) ...[
             const SizedBox(height: 6),
-            Builder(
-              builder: (_) {
-                final exes = ShortcutService.findAllExecutables(
-                  t.outputPath!,
-                  gameName: t.gameName,
-                );
+            FutureBuilder<List<String>>(
+              key: ValueKey(t.taskId),
+              future: _executables[t] ??= ShortcutService.findAllExecutables(t.outputPath!, gameName: t.gameName),
+              builder: (_, snapshot) {
+                final exes = snapshot.data ?? const <String>[];
                 final exeCount = exes.length > 1 ? " (${exes.length}个)" : "";
                 return Wrap(
                   spacing: 6,
@@ -479,7 +465,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
                     ),
                     if (exes.isNotEmpty) ...[
                       OutlinedButton.icon(
-                        onPressed: () => _addToSteam(t, t.outputPath!),
+                        onPressed: () => InstalledGameActions(context, t).addToSteam(),
                         icon: const Icon(Icons.gamepad, size: 14),
                         label: Text(
                           "添加到 Steam$exeCount",
@@ -488,7 +474,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
                         style: _smallOutlinedButtonStyle(),
                       ),
                       OutlinedButton.icon(
-                        onPressed: () => _createShortcut(t, t.outputPath!),
+                        onPressed: () => InstalledGameActions(context, t).createShortcut(),
                         icon: const Icon(Icons.desktop_windows, size: 14),
                         label: const Text(
                           "快捷方式",
@@ -540,133 +526,6 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
     }
   }
 
-  Future<String?> _pickExe(String dir) async {
-    final exes = ShortcutService.findAllExecutables(dir);
-    if (exes.isEmpty) return null;
-    if (exes.length == 1) return exes.first;
-    return chooseExecutable(context, exes, dir);
-  }
-
-  Future<void> _addToSteam(DownloadTask t, String dir) async {
-    final exe = await _pickExe(dir);
-    if (exe == null) return;
-
-    // Resolve cover/hero URLs: use task values, or refetch from API if missing
-    String coverUrl = t.coverUrl ?? "";
-    String heroUrl = t.bgUrl ?? "";
-    if ((coverUrl.isEmpty || heroUrl.isEmpty) && t.gameId > 0) {
-      try {
-        final api = context.read<GameProvider>().api;
-        final resp = await http.get(
-          Uri.parse("${api.baseUrl}/api/games/${t.gameId}"),
-          headers: api.headers,
-        );
-        if (resp.statusCode == 200) {
-          final g = jsonDecode(resp.body);
-          if (coverUrl.isEmpty &&
-              g["cover_path"] != null &&
-              g["cover_path"].toString().isNotEmpty) {
-            final name =
-                g["cover_path"].toString().split(RegExp(r'[/\\]')).last;
-            coverUrl = "${api.baseUrl}/api/files/covers/$name";
-          }
-          if (heroUrl.isEmpty &&
-              g["bg_path"] != null &&
-              g["bg_path"].toString().isNotEmpty) {
-            final name = g["bg_path"].toString().split(RegExp(r'[/\\]')).last;
-            heroUrl = "${api.baseUrl}/api/files/backgrounds/$name";
-          }
-        }
-      } catch (_) {}
-    }
-
-    var result = await _addToSteamWithSteamPrompt(
-      gameName: t.gameName,
-      exePath: exe,
-      coverUrl: coverUrl,
-      heroUrl: heroUrl,
-    );
-    // If not configured, let user pick directory and retry
-    if (!result.success && result.message.contains("未配置 Steam 目录")) {
-      final picked = await FilePicker.platform.getDirectoryPath(
-        dialogTitle: "选择 Steam steamapps 目录",
-      );
-      if (picked != null) {
-        await SteamIntegrationService().setSteamappsDir(picked);
-        result = await _addToSteamWithSteamPrompt(
-          gameName: t.gameName,
-          exePath: exe,
-          coverUrl: coverUrl,
-          heroUrl: heroUrl,
-        );
-      }
-    }
-    if (!result.success && result.message.contains("Steam 用户 ID")) {
-      if (!mounted) return;
-      final input = await promptSteamUserId(context);
-      if (input != null && input.isNotEmpty) {
-        await SteamIntegrationService().setSteamUserId(input);
-        result = await _addToSteamWithSteamPrompt(
-          gameName: t.gameName,
-          exePath: exe,
-          coverUrl: coverUrl,
-          heroUrl: heroUrl,
-        );
-      }
-    }
-    _toast(result.message);
-  }
-
-  Future<SteamIntegrationResult> _addToSteamWithSteamPrompt({
-    required String gameName,
-    required String exePath,
-    String coverUrl = "",
-    String heroUrl = "",
-  }) async {
-    final steamapps = await LocalDirs.ensureSteamappsDir(context);
-    if (steamapps == null || !mounted) {
-      return SteamIntegrationResult(false, "已取消导入 Steam。");
-    }
-    final service = SteamIntegrationService();
-    var result = await service.addToSteam(
-      gameName: gameName,
-      exePath: exePath,
-      coverUrl: coverUrl,
-      heroUrl: heroUrl,
-    );
-    if (!mounted || !result.needsSteamShutdown) return result;
-
-    final confirmed = await confirmAppAction(context, section: '游戏启动　/　导入 Steam', title: '关闭 Steam 后导入？',
-      message: 'Steam 正在运行。需要先关闭 Steam 以安全写入 shortcuts.vdf，完成后会自动重新启动 Steam。\n\n${result.message}', action: '关闭并导入');
-    if (confirmed != true) {
-      return SteamIntegrationResult(false, "已取消导入 Steam。");
-    }
-
-    return service.addToSteam(
-      gameName: gameName,
-      exePath: exePath,
-      coverUrl: coverUrl,
-      heroUrl: heroUrl,
-      manageSteamProcess: true,
-    );
-  }
-
-  Future<void> _createShortcut(DownloadTask t, String dir) async {
-    final exe = await _pickExe(dir);
-    if (exe == null) return;
-    try {
-      final ok = await ShortcutService.createShortcut(
-        gameName: t.gameName,
-        exePath: exe,
-        coverPath: null,
-        workingDir: dir,
-      );
-      _toast(ok ? "快捷方式已创建" : "创建失败");
-    } catch (e) {
-      _toast("创建失败: $e");
-    }
-  }
-
   Future<void> _toast(String msg) => mounted ? showFeedbackDialog(context, msg) : Future.value();
 
   String _fmtSize(int bytes) {
@@ -689,8 +548,9 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
   String _formatSpeed(int bytesPerSec) {
     if (bytesPerSec <= 0) return "";
     if (bytesPerSec < 1024) return "$bytesPerSec B/s";
-    if (bytesPerSec < 1048576)
+    if (bytesPerSec < 1048576) {
       return "${(bytesPerSec / 1024).toStringAsFixed(1)} KB/s";
+    }
     return "${(bytesPerSec / 1048576).toStringAsFixed(1)} MB/s";
   }
 
@@ -699,6 +559,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
       case "pending":
         return Icon(Icons.schedule, size: 22, color: hintColor(context));
       case "downloading":
+      case "retrying":
         return SizedBox(
           width: 22,
           height: 22,

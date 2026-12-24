@@ -1,4 +1,5 @@
 /// Manages client settings: server connection, preferences.
+library;
 
 import "dart:io" show Platform;
 

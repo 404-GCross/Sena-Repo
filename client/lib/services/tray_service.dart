@@ -1,6 +1,7 @@
 /// System tray service — minimize to tray on close.
 /// Windows / Linux desktop only, using tray_manager.
 /// Pattern based on PiliPlus implementation.
+library;
 
 import "dart:io" show File, Platform;
 import "dart:typed_data";

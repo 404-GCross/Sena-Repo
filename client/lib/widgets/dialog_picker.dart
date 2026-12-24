@@ -62,11 +62,12 @@ Future<String?> showStringPicker(
               SliverList.builder(
                 itemCount: visible.isEmpty ? 1 : visible.length,
                 itemBuilder: (_, i) {
-                  if (visible.isEmpty)
+                  if (visible.isEmpty) {
                     return const Padding(
                       padding: EdgeInsets.all(12),
                       child: Text('没有匹配的选项'),
                     );
+                  }
                   final value = visible[i];
                   return ListTile(
                     leading: Icon(base == null ? Icons.memory : Icons.terminal),

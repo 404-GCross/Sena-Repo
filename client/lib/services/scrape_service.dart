@@ -1,5 +1,6 @@
 /// Client-side direct scraper — calls external APIs without going through the server.
 /// Used for single-game editing. Batch scraping still uses the server-side scraper.
+library;
 
 import "dart:convert";
 import "dart:math" as math;

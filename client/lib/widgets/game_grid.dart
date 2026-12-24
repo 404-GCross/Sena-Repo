@@ -1,4 +1,5 @@
 /// Grid view for game library — poster-style cards with hover effects.
+library;
 
 import "package:flutter/material.dart";
 import "package:provider/provider.dart";

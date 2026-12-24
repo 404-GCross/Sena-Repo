@@ -30,6 +30,12 @@ Future<void> showFeedbackDialog(
       width: 426,
       tone: error ? cs.error : cs.primary,
       title: title ?? (error ? '操作失败' : '提示'),
+      actions: [
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('确定'),
+        ),
+      ],
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -57,12 +63,6 @@ Future<void> showFeedbackDialog(
             ),
         ],
       ),
-      actions: [
-        FilledButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('确定'),
-        ),
-      ],
     ),
   );
 }

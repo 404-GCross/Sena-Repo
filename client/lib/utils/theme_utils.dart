@@ -1,4 +1,5 @@
 /// Theme helpers — colors, typography, and spacing tokens.
+library;
 
 import "package:flutter/material.dart";
 

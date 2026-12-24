@@ -115,19 +115,21 @@ void main() {
           final tag = id == '1' ? '"original"' : '"replacement"';
           final range = req.headers['range'];
           requests.add('$id:$range');
-          if (range == 'bytes=0-0')
+          if (range == 'bytes=0-0') {
             return http.Response(
               'x',
               206,
               headers: {'etag': tag, 'content-range': 'bytes 0-0/6'},
             );
+          }
           expect(req.headers['if-match'], tag);
-          if (range == 'bytes=3-')
+          if (range == 'bytes=3-') {
             return http.Response(
               'end',
               206,
               headers: {'etag': tag, 'content-range': 'bytes 3-5/6'},
             );
+          }
           return http.Response('newend', 200, headers: {'etag': tag});
         }),
       );

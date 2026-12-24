@@ -434,7 +434,7 @@ class _NewGameDialogState extends State<NewGameDialog> {
     bool compact,
   ) {
     final sourcePicker = DropdownButtonFormField<String>(
-      value: _source,
+      initialValue: _source,
       decoration: InputDecoration(
         labelText: "元数据来源",
         prefixIcon: Icon(selectedSource.icon, color: selectedSource.color),
@@ -579,7 +579,7 @@ class _NewGameDialogState extends State<NewGameDialog> {
       );
     }
     if (!_searched) {
-      return AppStateView(
+      return const AppStateView(
         icon: Icons.travel_explore_rounded,
         title: "先搜索一个条目",
         message: "支持名称和来源 ID，选中结果后即可直接创建。",

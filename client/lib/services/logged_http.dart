@@ -1,4 +1,5 @@
 /// Logging wrapper for package:http top-level helpers.
+library;
 
 import "dart:convert";
 

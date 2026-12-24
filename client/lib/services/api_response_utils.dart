@@ -77,10 +77,9 @@ void checkResponse(
   }
 
   throw ApiResponseException(
-    "$fallbackMessage：" +
-        describeUnexpectedApiResponse(
+    "$fallbackMessage：${describeUnexpectedApiResponse(
           response,
           expected: fallbackMessage,
-        ),
+        )}",
   );
 }

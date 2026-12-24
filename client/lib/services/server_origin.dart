@@ -6,7 +6,9 @@ String? serverOrigin(String? value) {
         uri.host.isEmpty ||
         uri.userInfo.isNotEmpty ||
         uri.port < 1 ||
-        uri.port > 65535) return null;
+        uri.port > 65535) {
+      return null;
+    }
     return Uri(scheme: uri.scheme, host: uri.host.toLowerCase(), port: uri.port)
         .toString();
   } on FormatException {

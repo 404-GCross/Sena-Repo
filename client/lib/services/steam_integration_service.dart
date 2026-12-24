@@ -2,6 +2,7 @@
 ///
 /// Uses Python vdf library (NSL approach) for reliable shortcuts.vdf manipulation.
 /// Steam path from user-configured steamapps directory (SharedPreferences).
+library;
 
 import "dart:convert";
 import "dart:io";
@@ -199,7 +200,7 @@ class SteamIntegrationService {
   // ── grid image management ──
 
   String _gridDir(String steamRoot, String userId) =>
-      "${steamRoot}${Platform.pathSeparator}userdata${Platform.pathSeparator}$userId${Platform.pathSeparator}config${Platform.pathSeparator}grid";
+      "$steamRoot${Platform.pathSeparator}userdata${Platform.pathSeparator}$userId${Platform.pathSeparator}config${Platform.pathSeparator}grid";
 
   Future<bool> _importCover(String coverUrl, String gridAppId,
       String steamRoot, String userId) async {

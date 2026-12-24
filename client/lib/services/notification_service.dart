@@ -1,4 +1,5 @@
 /// Android download progress notification via flutter_local_notifications.
+library;
 
 import "dart:io" show Platform;
 

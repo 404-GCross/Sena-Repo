@@ -1,4 +1,5 @@
 /// Beautify settings: accent color and per-device background image.
+library;
 
 import "dart:io";
 import "dart:ui";
@@ -131,7 +132,7 @@ class _BeautifyScreenState extends State<BeautifyScreen> {
                       .map(
                         (c) => _ColorSwatch(
                           color: c,
-                          selected: theme.accentColor.value == c.value,
+                          selected: theme.accentColor.toARGB32() == c.toARGB32(),
                           onTap: () => theme.setAccentColor(c),
                         ),
                       )
@@ -516,7 +517,7 @@ class _ColorSwatch extends StatelessWidget {
   Widget build(BuildContext context) {
     return Tooltip(
       message:
-          "#${color.value.toRadixString(16).padLeft(8, "0").substring(2).toUpperCase()}",
+          "#${color.toARGB32().toRadixString(16).padLeft(8, "0").substring(2).toUpperCase()}",
       child: InkWell(
         borderRadius: BorderRadius.circular(AppRadius.md),
         onTap: onTap,

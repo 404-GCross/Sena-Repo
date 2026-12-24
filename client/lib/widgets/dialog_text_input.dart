@@ -30,6 +30,16 @@ Future<String?> showDialogTextInput(
           title: title,
           section: section,
           width: 440,
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: valid ? () => Navigator.pop(ctx, value) : null,
+              child: Text(action),
+            ),
+          ],
           child: TextFormField(
             initialValue: initial,
             autofocus: true,
@@ -48,20 +58,11 @@ Future<String?> showDialogTextInput(
             onChanged: (s) => update(() => value = s),
             onFieldSubmitted: (s) {
               if ((allowEmpty || s.trim().isNotEmpty) &&
-                  validate?.call(s.trim()) == null)
+                  validate?.call(s.trim()) == null) {
                 Navigator.pop(ctx, s);
+              }
             },
           ),
-          actions: [
-            OutlinedButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: valid ? () => Navigator.pop(ctx, value) : null,
-              child: Text(action),
-            ),
-          ],
         );
       },
     ),

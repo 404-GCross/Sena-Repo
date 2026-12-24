@@ -1,4 +1,5 @@
 /// Theme / beautification state management.
+library;
 
 import "dart:io";
 
@@ -92,7 +93,7 @@ class ThemeProvider extends ChangeNotifier {
   Future<void> setAccentColor(Color color) => LoggerService().action('settings', 'theme.accent', '更改主题色', () async {
     _accentColor = color;
     final prefs = await SharedPreferences.getInstance();
-    if (!await prefs.setString("theme_accent", color.value.toString())) throw StateError('无法保存主题色');
+    if (!await prefs.setString("theme_accent", color.toARGB32().toString())) throw StateError('无法保存主题色');
     notifyListeners();
   });
 

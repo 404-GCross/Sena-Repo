@@ -1,4 +1,5 @@
 /// Multi-step setup wizard for first-time server initialization.
+library;
 
 import "dart:async";
 import "dart:convert";
@@ -19,6 +20,8 @@ import "../widgets/app_shell.dart";
 import "../widgets/app_dialog.dart";
 import "../widgets/feedback_dialog.dart";
 
+import '../widgets/source_dialogs.dart';
+import '../widgets/scraper_controls.dart';
 class SetupWizardScreen extends StatefulWidget {
   final ApiClient api;
   const SetupWizardScreen({super.key, required this.api});
@@ -151,9 +154,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     }) async {
     final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => _SetupDirectoryDialog(
-        label: label,
-        openListSources: _openListSources,
+      builder: (ctx) => SourceDirectoryDialog(
+        setup: true,
+        purposeLabel: label,
+        fileSources: _openListSources,
         patchRoot: patchRoot,
       ),
     );
@@ -169,9 +173,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     }) async {
     final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => _SetupDirectoryDialog(
-        label: label,
-        openListSources: _openListSources,
+      builder: (ctx) => SourceDirectoryDialog(
+        setup: true,
+        purposeLabel: label,
+        fileSources: _openListSources,
         patchRoot: patchRoot,
         initial: target[index],
       ),
@@ -183,7 +188,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   Future<void> _addOpenListSource() async {
     final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
-      builder: (ctx) => const _SetupOpenListSourceDialog(),
+      builder: (ctx) => const OpenListSourceDialog(setup: true),
     );
     if (payload == null) return;
     setState(() => _openListSources.add(payload));
@@ -193,7 +198,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     final payload = await showAppDialog<Map<String, dynamic>>(
       context: context,
       builder: (ctx) =>
-          _SetupOpenListSourceDialog(initial: _openListSources[index]),
+          OpenListSourceDialog(setup: true, initial: _openListSources[index]),
     );
     if (payload == null) return;
     setState(() => _openListSources[index] = payload);
@@ -1337,7 +1342,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         _setupCard(
           title: "刮削模式",
           icon: Icons.tune_outlined,
-          child: _scraperModePicker(),
+          child: ScraperModePicker(_scraperMode, (mode) => setState(() => _scraperMode = mode)),
         ),
         const SizedBox(height: AppGap.md),
         if (_scraperMode == "nextmoe")
@@ -1455,7 +1460,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
           ),
           const SizedBox(height: AppGap.sm),
           DropdownButtonFormField<String>(
-            value: _hikarinagiScopes.contains(_hikarinagiScopeCtrl.text)
+            initialValue: _hikarinagiScopes.contains(_hikarinagiScopeCtrl.text)
                 ? _hikarinagiScopeCtrl.text
                 : "catalog:full",
             decoration: const InputDecoration(
@@ -1817,118 +1822,10 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     return "${value[0]}***${value[value.length - 1]}";
   }
 
-  Widget _scraperSourceLeading(String source) {
-    final asset = sourceIconAsset(source);
-    if (asset != null) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Image.asset(asset, width: 20, height: 20, fit: BoxFit.cover),
-      );
-    }
-    return Icon(
-      source == "vndb_kana"
-          ? Icons.menu_book_rounded
-          : Icons.public_rounded,
-      size: 20,
-      color: source == "vndb_kana" ? Colors.indigo : hintColor(context),
-    );
-  }
-
-  List<String> get _classicScraperOrder =>
-      _scraperOrder.where((source) => source != "nextmoe").toList();
+  List<String> get _classicScraperOrder => classicScrapers(_scraperOrder);
 
   void _reorderClassicSources(int oldIndex, int newIndex) {
-    setState(() {
-      if (newIndex > oldIndex) newIndex--;
-      final sources = _classicScraperOrder;
-      final moved = sources.removeAt(oldIndex);
-      sources.insert(newIndex, moved);
-      _scraperOrder = [...sources, "nextmoe"];
-    });
-  }
-
-  static const _modeSlideDuration = Duration(milliseconds: 380);
-
-  Widget _scraperModePicker() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        const gap = AppGap.sm;
-        final total = (constraints.maxWidth - gap).clamp(0.0, double.infinity);
-        final selectedFraction = constraints.maxWidth < 360 ? 0.62 : 0.7;
-        final selectorWidth = total * selectedFraction;
-        final otherWidth = total - selectorWidth;
-        final classicWidth =
-            _scraperMode == "classic" ? selectorWidth : otherWidth;
-        final nextmoeWidth = total - classicWidth;
-        return Row(
-          children: [
-            AnimatedContainer(
-              duration: _modeSlideDuration,
-              curve: Curves.easeInOutCubic,
-              width: classicWidth,
-              child: _scraperModeCard("classic", "普通模式"),
-            ),
-            const SizedBox(width: gap),
-            AnimatedContainer(
-              duration: _modeSlideDuration,
-              curve: Curves.easeInOutCubic,
-              width: nextmoeWidth,
-              child: _scraperModeCard("nextmoe", "NextMoe 模式"),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Widget _scraperModeCard(String mode, String label) {
-    final selected = _scraperMode == mode;
-    final cs = Theme.of(context).colorScheme;
-    return InkWell(
-      borderRadius: BorderRadius.circular(AppRadius.md),
-      onTap: () => setState(() => _scraperMode = mode),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color:
-              selected ? cs.primary.withValues(alpha: 0.12) : cardBg(context),
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(
-            color: selected
-                ? cs.primary.withValues(alpha: 0.55)
-                : cardBorder(context),
-            width: selected ? 1.6 : 1,
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              selected
-                  ? Icons.radio_button_checked_rounded
-                  : Icons.radio_button_unchecked_rounded,
-              size: 18,
-              color: selected ? cs.primary : hintColor(context),
-            ),
-            const SizedBox(width: AppGap.sm),
-            Expanded(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  style: AppText.bodySmall.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: selected ? cs.primary : subTextColor(context),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+    setState(() => _scraperOrder = reorderScrapers(_scraperOrder, oldIndex, newIndex));
   }
 
   Widget _scraperSourceList() {
@@ -1938,7 +1835,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       buildDefaultDragHandles: false,
       physics: const NeverScrollableScrollPhysics(),
       itemCount: sources.length,
-      onReorder: _reorderClassicSources,
+      onReorderItem: _reorderClassicSources,
       itemBuilder: (context, index) {
         final source = sources[index];
         final enabled = _scraperEnabled[source] ?? false;
@@ -1958,7 +1855,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             children: [
               _setupRow(
                 icon: Icons.drag_indicator_rounded,
-                leading: _scraperSourceLeading(source),
+                leading: scraperSourceIcon(context, source, size: 20),
                 title: "${index + 1}. ${_scraperLabels[source] ?? source}",
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -2028,7 +1925,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       children: [
         _setupRow(
           icon: Icons.hub_outlined,
-          leading: _scraperSourceLeading("nextmoe"),
+          leading: scraperSourceIcon(context, "nextmoe", size: 20),
           title: _scraperLabels["nextmoe"] ?? "NextMoe",
           trailing: _credToggle("nextmoe", _nextmoeCredsOpen),
         ),
@@ -2123,336 +2020,6 @@ class _SetupStepItem extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _SetupDirectoryDialog extends StatefulWidget {
-  final String label;
-  final List<Map<String, dynamic>> openListSources;
-  final bool patchRoot;
-  final Map<String, dynamic>? initial;
-  const _SetupDirectoryDialog({
-    required this.label,
-    required this.openListSources,
-    this.patchRoot = false,
-    this.initial,
-  });
-
-  @override
-  State<_SetupDirectoryDialog> createState() => _SetupDirectoryDialogState();
-}
-
-class _SetupDirectoryDialogState extends State<_SetupDirectoryDialog> {
-  String _sourceType = "local";
-  int? _sourceIndex;
-  String _analysisMode = "auto";
-  final _pathCtrl = TextEditingController();
-
-  @override
-  void initState() {
-    super.initState();
-    final initial = widget.initial;
-    if (initial != null) {
-      _sourceType = initial["source_type"]?.toString() == "openlist"
-          ? "openlist"
-          : "local";
-      final initialMode = initial["analysis_mode"]?.toString();
-      _analysisMode = initialMode == "manual" ||
-              (initialMode == null && _sourceType == "openlist")
-          ? "manual"
-          : "auto";
-      _pathCtrl.text = initial["path"]?.toString() ?? "";
-      if (_sourceType == "openlist") {
-        final idx = widget.openListSources.indexWhere(
-          (s) =>
-              s["base_url"] == initial["base_url"] &&
-              s["username"] == initial["username"],
-        );
-        _sourceIndex = idx >= 0 ? idx : null;
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _pathCtrl.dispose();
-    super.dispose();
-  }
-
-  Widget _openListPatchStorageSelector() {
-    return AppTileGroup(
-      child: Column(
-        children: [
-          RadioListTile<String>(
-            value: "auto",
-            groupValue: _analysisMode,
-            onChanged: (value) =>
-                setState(() => _analysisMode = value ?? "auto"),
-            dense: true,
-            title: const Text("本地映射"),
-            subtitle: Text(
-              "OpenList 挂载的是服务端本地磁盘，可以读取压缩包目录树并自动推荐规则。",
-              style: AppText.caption.copyWith(color: hintColor(context)),
-            ),
-          ),
-          RadioListTile<String>(
-            value: "manual",
-            groupValue: _analysisMode,
-            onChanged: (value) =>
-                setState(() => _analysisMode = value ?? "manual"),
-            dense: true,
-            title: const Text("网盘"),
-            subtitle: Text(
-              "OpenList 挂载的是云盘或远程存储，不下载整包探测目录，只手写注入规则。",
-              style: AppText.caption.copyWith(color: hintColor(context)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final selectedSourceIndex = _sourceIndex != null &&
-            _sourceIndex! >= 0 &&
-            _sourceIndex! < widget.openListSources.length
-        ? _sourceIndex
-        : null;
-    final localLabel = widget.patchRoot ? "服务端本地补丁库" : "\u672c\u5730\u6587\u4ef6\u6e90";
-    final openListLabel = widget.patchRoot ? "OpenList 补丁库" : "OpenList";
-    return AlertDialog(
-      title: Text("${widget.initial == null ? "\u6dfb\u52a0" : "\u7f16\u8f91"}${widget.label}\u76ee\u5f55"),
-      content: SizedBox(
-        width: 380,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: SegmentedButton<String>(
-                  segments: [
-                    ButtonSegment(
-                      value: "local",
-                      icon: const Icon(Icons.folder_outlined),
-                      label: Text(localLabel),
-                    ),
-                    ButtonSegment(
-                      value: "openlist",
-                      icon: const Icon(Icons.cloud_outlined),
-                      label: Text(openListLabel),
-                    ),
-                  ],
-                  selected: {_sourceType},
-                  onSelectionChanged: (v) => setState(() {
-                    _sourceType = v.first;
-                    if (widget.patchRoot) {
-                      _analysisMode =
-                          _sourceType == "openlist" ? "manual" : "auto";
-                    }
-                    if (_sourceType == "openlist" &&
-                        _sourceIndex == null &&
-                        widget.openListSources.isNotEmpty) {
-                      _sourceIndex = 0;
-                    }
-                  }),
-                ),
-              ),
-              const SizedBox(height: 20),
-              if (_sourceType == "openlist") ...[
-                if (widget.openListSources.isEmpty)
-                  Text(
-                    "\u8bf7\u5148\u5728\u4e0a\u65b9\u6dfb\u52a0 OpenList \u670d\u52a1\u5668",
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  )
-                else
-                  DropdownButtonFormField<int>(
-                    value: selectedSourceIndex,
-                    decoration: const InputDecoration(
-                      labelText: "OpenList \u670d\u52a1\u5668",
-                    ),
-                    items: widget.openListSources.asMap().entries.map((entry) {
-                      final source = entry.value;
-                      return DropdownMenuItem<int>(
-                        value: entry.key,
-                        child: Text(
-                          (source["source_name"] ??
-                                  source["base_url"] ??
-                                  "OpenList")
-                              .toString(),
-                        ),
-                      );
-                    }).toList(),
-                    onChanged: (v) => setState(() => _sourceIndex = v),
-                  ),
-                const SizedBox(height: 12),
-              ],
-              TextField(
-                controller: _pathCtrl,
-                decoration: InputDecoration(
-                  labelText: _sourceType == "openlist"
-                      ? (widget.patchRoot ? "OpenList 补丁目录" : "\u8fdc\u7a0b\u76ee\u5f55")
-                      : (widget.patchRoot ? "服务端本地补丁目录" : "\u670d\u52a1\u7aef\u672c\u5730\u76ee\u5f55"),
-                  hintText: _sourceType == "openlist"
-                      ? (widget.patchRoot ? "/Patches" : "/Games")
-                      : (widget.patchRoot ? "/steam_patch" : "/data/games"),
-                ),
-              ),
-              if (widget.patchRoot && _sourceType == "openlist") ...[
-                const SizedBox(height: 16),
-                Text(
-                  "OpenList 存储类型",
-                  style: AppText.caption.copyWith(color: hintColor(context)),
-                ),
-                const SizedBox(height: 8),
-                _openListPatchStorageSelector(),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text("\u53d6\u6d88"),
-        ),
-        FilledButton(
-          onPressed: () {
-            final path = _pathCtrl.text.trim();
-            if (path.isEmpty) return;
-            final payload = <String, dynamic>{
-              "source_type": _sourceType,
-              "path": path,
-            };
-            if (widget.patchRoot) {
-              payload["analysis_mode"] = _analysisMode;
-            }
-            if (_sourceType == "openlist") {
-              if (_sourceIndex == null ||
-                  _sourceIndex! < 0 ||
-                  _sourceIndex! >= widget.openListSources.length) {
-                return;
-              }
-              final source = widget.openListSources[_sourceIndex!];
-              payload["source_name"] = source["source_name"];
-              payload["base_url"] = source["base_url"];
-              payload["username"] = source["username"];
-              payload["password"] = source["password"];
-            }
-            Navigator.pop(context, payload);
-          },
-          child: const Text("\u4fdd\u5b58"),
-        ),
-      ],
-    );
-  }
-}
-
-class _SetupOpenListSourceDialog extends StatefulWidget {
-  final Map<String, dynamic>? initial;
-  const _SetupOpenListSourceDialog({this.initial});
-
-  @override
-  State<_SetupOpenListSourceDialog> createState() =>
-      _SetupOpenListSourceDialogState();
-}
-
-class _SetupOpenListSourceDialogState
-    extends State<_SetupOpenListSourceDialog> {
-  final _nameCtrl = TextEditingController(text: "OpenList");
-  final _baseUrlCtrl = TextEditingController();
-  final _usernameCtrl = TextEditingController();
-  final _passwordCtrl = TextEditingController();
-
-  @override
-  void initState() {
-    super.initState();
-    final initial = widget.initial;
-    if (initial != null) {
-      _nameCtrl.text = initial["source_name"]?.toString() ?? "OpenList";
-      _baseUrlCtrl.text = initial["base_url"]?.toString() ?? "";
-      _usernameCtrl.text = initial["username"]?.toString() ?? "";
-      _passwordCtrl.text = initial["password"]?.toString() ?? "";
-    }
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _baseUrlCtrl.dispose();
-    _usernameCtrl.dispose();
-    _passwordCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(
-        widget.initial == null
-            ? "\u6dfb\u52a0 OpenList \u670d\u52a1\u5668"
-            : "\u7f16\u8f91 OpenList \u670d\u52a1\u5668",
-      ),
-      content: SizedBox(
-        width: 380,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: _nameCtrl,
-                decoration: const InputDecoration(labelText: "\u540d\u79f0"),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _baseUrlCtrl,
-                decoration: const InputDecoration(
-                  labelText: "OpenList \u5730\u5740",
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _usernameCtrl,
-                decoration: const InputDecoration(
-                  labelText: "用户名（留空则使用访客模式）",
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: _passwordCtrl,
-                decoration: const InputDecoration(labelText: "密码"),
-                obscureText: true,
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text("\u53d6\u6d88"),
-        ),
-        FilledButton(
-          onPressed: () {
-            final baseUrl = _baseUrlCtrl.text.trim();
-            final username = _usernameCtrl.text.trim();
-            if (baseUrl.isEmpty) return;
-            Navigator.pop(context, {
-              "source_name": _nameCtrl.text.trim().isEmpty
-                  ? "OpenList"
-                  : _nameCtrl.text.trim(),
-              "base_url": baseUrl,
-              "username": username,
-              "password": _passwordCtrl.text,
-            });
-          },
-          child: const Text("\u4fdd\u5b58"),
-        ),
-      ],
     );
   }
 }

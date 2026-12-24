@@ -1,4 +1,5 @@
 /// Multi-profile service — manage multiple server/user configurations.
+library;
 
 import "dart:convert";
 
@@ -147,7 +148,9 @@ class ProfileService {
     await prefs.setBool("use_https", selected.useHttps);
     ensureCurrent();
     if (serverOrigin(profile.baseUrl) == serverOrigin(selected.baseUrl) &&
-        profile.userId == selected.userId) profile.authToken = selected.authToken;
+        profile.userId == selected.userId) {
+      profile.authToken = selected.authToken;
+    }
     await LoggerService().record(LogLevel.info, "client.profile_applied",
         "已切换服务器配置", module: "连接");
     ensureCurrent();

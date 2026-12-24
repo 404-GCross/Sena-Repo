@@ -1,4 +1,5 @@
 /// Log ownership model: severity is separate from who may read a record.
+library;
 
 enum LogLevel { debug, info, warning, error }
 

@@ -88,10 +88,10 @@ class LoggerService {
   String _scopeDir(String root, LogContext context) {
     final sep = Platform.pathSeparator;
     if (context.accountScope.isEmpty) {
-      return "$root${sep}device${sep}${context.sessionId}";
+      return "$root${sep}device$sep${context.sessionId}";
     }
-    return "$root${sep}scoped${sep}${context.serverKey}"
-        "${sep}${context.accountScope}";
+    return "$root${sep}scoped$sep${context.serverKey}"
+        "$sep${context.accountScope}";
   }
 
   /// Structured entry point. New code should prefer this over [info]/[warn].
@@ -419,25 +419,6 @@ class LoggerService {
     } catch (e) {
       throw LogReadException('无法读取日志文件：${_storageReason(e)}');
     }
-  }
-
-  Future<String> exportEntries(
-    LogViewerAccess access, {
-    String? query,
-  }) async {
-    if (!access.isUsable) return "";
-    final needle = (query ?? "").trim().toLowerCase();
-    final lines = <String>[];
-    for (final file in (await listFiles(access)).reversed) {
-      final entries = await _readEntries(access, file);
-      for (final entry in entries.reversed) {
-        if (needle.isNotEmpty && !entry.raw.toLowerCase().contains(needle)) {
-          continue;
-        }
-        lines.add(entry.raw);
-      }
-    }
-    return lines.join("\n");
   }
 
   LogRecord? _parseLine(String line) {

@@ -1,4 +1,5 @@
 /// Game library state management.
+library;
 
 import "package:flutter/material.dart";
 

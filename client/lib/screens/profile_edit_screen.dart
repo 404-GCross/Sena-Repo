@@ -1,4 +1,5 @@
 /// Profile edit screen — change username, password, avatar.
+library;
 
 import "dart:convert";
 
@@ -100,7 +101,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
           isAdmin: data["is_admin"] == true,
           role: data["role"]?.toString(),
         );
-        if (mounted)
+        if (mounted) {
           setState(() {
             _userCtrl.text = data["username"] ?? "";
             _avatarPath = data["avatar_path"];
@@ -109,6 +110,7 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
             _passwordSet = data["password_set"] != false;
             _loading = false;
           });
+        }
         if (mounted) _loadBinding();
       } else if (mounted) {
         setState(() {
@@ -119,11 +121,12 @@ class _ProfileEditScreenState extends State<ProfileEditScreen> {
         });
       }
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _loading = false;
           _error = "加载失败: $e";
         });
+      }
     }
   }
 

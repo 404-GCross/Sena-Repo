@@ -1,4 +1,5 @@
 /// Copies locally picked or downloaded background images into app storage.
+library;
 
 import "dart:io";
 import "dart:typed_data";

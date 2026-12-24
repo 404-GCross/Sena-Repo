@@ -1,4 +1,5 @@
 /// Game data models matching the server API responses.
+library;
 
 class GameVersion {
   final int id;

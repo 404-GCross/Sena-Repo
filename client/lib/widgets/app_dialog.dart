@@ -487,6 +487,23 @@ Future<bool?> confirmAppAction(
       width: 440,
       tone: destructive ? cs.error : null,
       showClose: false,
+      actions: [
+        OutlinedButton(
+          autofocus: true,
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: destructive
+              ? FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  foregroundColor: cs.onError,
+                )
+              : null,
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(action),
+        ),
+      ],
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -514,23 +531,6 @@ Future<bool?> confirmAppAction(
             ),
         ],
       ),
-      actions: [
-        OutlinedButton(
-          autofocus: true,
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          style: destructive
-              ? FilledButton.styleFrom(
-                  backgroundColor: cs.error,
-                  foregroundColor: cs.onError,
-                )
-              : null,
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(action),
-        ),
-      ],
     ),
   );
 }

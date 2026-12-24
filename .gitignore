@@ -9,6 +9,9 @@ venv/
 
 # Flutter/Dart
 .dart_tool/
+.flutter-plugins-dependencies
+client/android/local.properties
+client/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 .packages
 build/
 *.iml

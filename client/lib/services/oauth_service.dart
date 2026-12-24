@@ -1,4 +1,5 @@
 /// OAuth login and binding helper: loopback callback + system browser + PKCE.
+library;
 
 import "dart:async";
 import "dart:io";

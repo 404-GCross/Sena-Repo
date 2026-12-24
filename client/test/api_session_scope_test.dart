@@ -257,8 +257,9 @@ void main() {
                     '{"token":"oauth-test-token","id":1,"_session_origin":"https://evil.test"}',
                     200);
               }
-              if (request.url.path.endsWith("/start"))
+              if (request.url.path.endsWith("/start")) {
                 return http.Response('{"request_id":"test"}', 200);
+              }
               return http.Response('{"id":1,"role":"user"}', 200);
             }));
   });

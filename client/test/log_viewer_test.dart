@@ -15,6 +15,7 @@ import 'package:sena_repo/providers/theme_provider.dart';
 import 'package:sena_repo/screens/log_screen.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/services/logger_service.dart';
+import 'log_test_support.dart';
 
 const origin = 'https://logs.test';
 

@@ -1,4 +1,5 @@
 /// Unified empty state placeholder — consistent across all screens.
+library;
 
 import "package:flutter/material.dart";
 

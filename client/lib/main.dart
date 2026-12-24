@@ -1,6 +1,7 @@
 /// Sena Repo Client — GalGame Private Library Manager
 ///
 /// Cross-platform client for Windows, Android, and Linux.
+library;
 
 import "dart:async";
 import "dart:io"
@@ -8,7 +9,6 @@ import "dart:io"
         HttpOverrides,
         InternetAddress,
         Platform,
-        Process,
         ServerSocket,
         Socket,
         exit;
@@ -122,7 +122,7 @@ void main() {
       ));
     }
     NotificationService().init();
-    DownloadService().initLifecycle();
+    unawaited(DownloadService().ready);
     LoggerService().cleanOldLogs();
     LoggerService().info("client startup: platform=${Platform.operatingSystem}");
 

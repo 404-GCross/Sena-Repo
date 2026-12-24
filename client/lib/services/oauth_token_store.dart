@@ -3,6 +3,7 @@
 /// Tokens are kept per provider + server + account so multiple saved profiles
 /// never share credentials, and are refreshed straight against the OP (public
 /// client, PKCE, no client_secret).
+library;
 
 import "dart:convert";
 

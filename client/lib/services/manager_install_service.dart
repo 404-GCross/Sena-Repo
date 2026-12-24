@@ -1,4 +1,5 @@
 /// Open external manager install protocol URLs.
+library;
 
 import "dart:io";
 

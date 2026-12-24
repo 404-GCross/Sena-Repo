@@ -1,5 +1,5 @@
-/// Create desktop shortcuts for games with their cover as icon.
-/// Windows: .lnk via PowerShell COM; Linux: .desktop file.
+/// Windows desktop shortcuts and game executable discovery.
+library;
 
 import "dart:io";
 import 'logger_service.dart';
@@ -11,75 +11,37 @@ import "package:shared_preferences/shared_preferences.dart";
 import "api_client.dart";
 
 class ShortcutService {
-  /// Find a likely game executable in [dir], limited to [gameDir] if provided.
-  static String? findExecutable(String dir, {String? gameName}) {
-    // If a game-specific subdirectory exists, scan only that
-    String scanDir = dir;
-    if (gameName != null && gameName.isNotEmpty) {
-      final gamePath = "${dir}${Platform.pathSeparator}$gameName";
-      if (Directory(gamePath).existsSync()) {
-        final gameExes = findAllExecutables(gamePath);
-        if (gameExes.isNotEmpty) {
-          final rootExe = gameExes.firstWhere(
-            (f) => File(f).parent.path == gamePath,
-            orElse: () => gameExes.first,
-          );
-          return rootExe;
+  static Future<List<String>> findAllExecutables(String dir, {String? gameName}) async {
+    if (gameName != null && gameName.isNotEmpty && !gameName.contains(RegExp(r'[/\\]')) && gameName != '..') {
+      final child = '$dir${Platform.pathSeparator}$gameName';
+      if (await FileSystemEntity.type(child, followLinks: false) == FileSystemEntityType.directory) {
+        final matches = await _scanExes(child);
+        if (matches.isNotEmpty) return matches;
+      }
+    }
+    return _scanExes(dir);
+  }
+
+  static Future<List<String>> _scanExes(String dir) async {
+    final files = <({String path, bool root, int size})>[];
+    try {
+      await for (final file in Directory(dir).list(recursive: true, followLinks: false)) {
+        if (file is! File) continue;
+        final name = file.uri.pathSegments.last.toLowerCase();
+        if (!name.endsWith('.exe') && (Platform.isLinux || Platform.isWindows ||
+            (name.contains('.') && !name.endsWith('.sh') && !name.endsWith('.x86_64') && !name.endsWith('.bin')))) {
+          continue;
+        }
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.file) {
+          files.add((path: file.path, root: file.parent.path == dir, size: stat.size));
         }
       }
+    } on FileSystemException catch (error) {
+      LoggerService().warn('可执行文件扫描未完成 code=${error.osError?.errorCode}');
     }
-    // Fall back to scanning the whole output dir
-    final all = findAllExecutables(scanDir);
-    if (all.isEmpty) return null;
-    final rootExe = all.firstWhere(
-      (f) => File(f).parent.path == scanDir,
-      orElse: () => all.first,
-    );
-    return rootExe;
-  }
-
-  /// Find all executable files in [dir], sorted by size descending.
-  /// If [gameName] is provided and a matching subdirectory exists, scan only that.
-  static List<String> findAllExecutables(String dir, {String? gameName}) {
-    // First try the game-specific subdirectory if it exists
-    if (gameName != null && gameName.isNotEmpty) {
-      final gamePath = "${dir}${Platform.pathSeparator}$gameName";
-      if (Directory(gamePath).existsSync()) {
-        final gameExes = _scanExes(gamePath, gamePath);
-        if (gameExes.isNotEmpty) return gameExes;
-      }
-    }
-    // Fall back to scanning the whole output directory
-    return _scanExes(dir, dir);
-  }
-
-  static List<String> _scanExes(String scanDir, String rootDir) {
-    if (!Directory(scanDir).existsSync()) return [];
-    try {
-      final files = Directory(scanDir)
-          .listSync(recursive: true, followLinks: false)
-          .whereType<File>()
-          .where((f) {
-        final name = f.uri.pathSegments.last.toLowerCase();
-        if (Platform.isWindows || Platform.isLinux) return name.endsWith(".exe");
-        if (name.endsWith(".exe")) return true;
-        if (name.endsWith(".sh")) return true;
-        return !name.contains(".") || name.endsWith(".x86_64") || name.endsWith(".bin");
-      }).toList();
-
-      if (files.isEmpty) return [];
-      // Sort: root-level files first, then by size descending
-      files.sort((a, b) {
-        final aRoot = File(a.path).parent.path == scanDir;
-        final bRoot = File(b.path).parent.path == scanDir;
-        if (aRoot && !bRoot) return -1;
-        if (!aRoot && bRoot) return 1;
-        return b.lengthSync().compareTo(a.lengthSync());
-      });
-      return files.map((f) => f.path).toList();
-    } catch (_) {
-      return [];
-    }
+    files.sort((a,b) => a.root == b.root ? b.size.compareTo(a.size) : (a.root ? -1 : 1));
+    return [for (final file in files) file.path];
   }
 
   /// Download cover to a local path. Returns the local file path or null.
@@ -137,7 +99,7 @@ class ShortcutService {
     final lnkPath = "$desktopDir\\${_safeName(name)}.lnk";
 
     // Build PowerShell script to create shortcut (values escaped to prevent injection)
-    final es = _psEscape; // shorthand
+    const es = _psEscape; // shorthand
     final script = StringBuffer();
     script.writeln(r'$WshShell = New-Object -ComObject WScript.Shell');
     script.writeln(r'$Shortcut = $WshShell.CreateShortcut("' + es(lnkPath) + r'")');

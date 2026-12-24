@@ -1,4 +1,5 @@
 /// Profile / my page.
+library;
 
 import "dart:convert";
 
@@ -70,6 +71,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       await ApiClient.restoreToken();
+      if (!mounted) return;
       final api = context.read<GameProvider>().api;
       final cachedUserId = prefs.getInt("user_id") ?? api.cachedUserId ?? 0;
       final cachedUsername = prefs.getString("username") ?? "Sena Repo";
@@ -328,14 +330,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _logout() async {
     final confirmed = await confirmAppAction(context, section: '我的　/　账号', title: '退出登录？',
         message: '将退出当前服务器账号并返回连接页。', action: '退出登录');
-    if (confirmed == true && context.mounted) {
+    if (confirmed == true && mounted) {
       final api = context.read<GameProvider>().api;
       await OAuthTokenStore.clear(api);
       await OAuthTokenStore.clear(api, provider: "hikarinagi");
       await api.logout();
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove("active_profile_index");
-      if (context.mounted) {
+      if (mounted) {
         Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
           MaterialPageRoute(builder: (_) => const ConnectScreen()),
           (_) => false,
