@@ -66,6 +66,25 @@ wait_for_health
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_installer_passes_deployment_and_noninteractive_policy_under_existing_lock(self):
+        result = self.run_shell('''
+mkdir -p "$VENV_DIR/bin" "$APP_DIR/cli"
+ln -s "$SENA_PYTHON_BIN" "$VENV_DIR/bin/python"
+touch "$APP_DIR/cli/__init__.py"
+cat > "$APP_DIR/cli/update_access.py" <<'PY'
+import os
+from pathlib import Path
+def install_access(data, *, interactive, locked):
+    assert data == Path(os.environ['SENA_DATA_PATH'])
+    assert locked and not interactive
+    (Path(os.environ['SENA_INSTALL_ROOT']) / 'signal').touch()
+PY
+lock_install_root
+configure_update_access
+test -f "$INSTALL_ROOT/signal"
+''', SENA_PYTHON_BIN=sys.executable, SENA_UPDATE_NONINTERACTIVE='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_moved_ref_rejected_before_python_setup_or_service_switch(self):
         result = self.run_shell('''
 REPO_CACHE_DIR="$PWD/cache"

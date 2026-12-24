@@ -445,7 +445,7 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
           SelectableText(
             docker
                 ? '请部署者在宿主机拉取对应通道的镜像，保留现有卷映射和环境变量重建容器。\n\nDocker Compose：\ndocker compose pull\ndocker compose up -d'
-                : '请部署者在 Linux 服务器上手动升级一次，再为指定的管理员授权。\n\nsudo senacli update\nsudo senacli update-access grant <用户名>\n\n完成后重新打开此页面。',
+                : '请部署者在 Linux 服务器上升级一次。安装脚本会自动配置首个或唯一的管理员；有多个管理员时，请在终端选择授权账号。\n\nsudo senacli update\n\n完成后重新打开此页面。',
             style: AppText.bodyMedium.copyWith(height: 1.65),
           ),
         ],

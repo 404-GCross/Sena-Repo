@@ -1278,6 +1278,20 @@ lock_install_root() {
   flock -n 8 || die "another server update is active"
 }
 
+configure_update_access() {
+  [ -f "$APP_DIR/cli/update_access.py" ] || return 0
+  SENA_INSTALL_ROOT="$INSTALL_ROOT" SENA_DATA_PATH="$DATA_PATH" \
+    "$VENV_DIR/bin/python" -I -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from cli import update_access
+if hasattr(update_access, "install_access"):
+    update_access.install_access(Path(sys.argv[2]), interactive=sys.argv[3] != "1", locked=True)
+' "$APP_DIR" "$DATA_PATH" "${SENA_UPDATE_NONINTERACTIVE:-0}" \
+    || log "warning: unable to configure client update access; rerun the installer to retry"
+}
+
 install_or_update() {
   local source_dir
   require_root
@@ -1310,6 +1324,7 @@ install_or_update() {
   if start_service && wait_for_health; then
     ensure_firewall_port
     write_version_metadata "$source_dir"
+    configure_update_access
     cleanup_previous_release
     log "done"
     log "server URL: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT_VALUE"
@@ -1344,7 +1359,7 @@ uninstall_service() {
     systemctl disable --now sena-repo-updater.socket >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/sena-repo-updater.{socket,service}
   fi
-  rm -f "$INSTALL_ROOT/.update-access.json" "$INSTALL_ROOT/.update-state.json" "$INSTALL_ROOT/.update-gate"
+  rm -f "$INSTALL_ROOT/.update-state.json" "$INSTALL_ROOT/.update-gate"
   systemctl stop "$SERVICE_NAME.service" >/dev/null 2>&1 || true
   systemctl disable "$SERVICE_NAME.service" >/dev/null 2>&1 || true
   rm -f "$SERVICE_FILE"
@@ -1388,6 +1403,7 @@ uninstall_service() {
     log "removing database and generated data: $DATA_PATH"
     rm -rf -- "$DATA_PATH"
     rm -rf -- "$INSTALL_ROOT/update-backups"
+    rm -f -- "$INSTALL_ROOT/.update-access.json"
     log "removing server configuration: $ENV_DIR"
     rm -rf -- "$ENV_DIR"
     rm -f -- "$CONTROL_INSTALLER" "$CONTROL_UNINSTALLER"
@@ -1448,6 +1464,8 @@ case "$ACTION" in
       check_remote_update || local_check_status=$?
       if [ "$local_check_status" -eq 0 ]; then
         if deployment_complete; then
+          lock_install_root
+          configure_update_access
           exit 0
         fi
         log "installation at $INSTALL_ROOT is incomplete; repairing it"

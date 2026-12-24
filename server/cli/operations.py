@@ -602,6 +602,9 @@ def cmd_update(args) -> int:
             echo(f"已经是最新版本，后续更新通道已保存为 {channel}")
         else:
             echo("已经是最新版本")
+        from cli.update_access import install_access
+        from config import load_config
+        install_access(Path(load_config().data_path), interactive=not args.yes)
         return 0
     if not args.yes and not confirm(f"确认更新到 {target_version}，提交 {short_sha(remote_sha)}？"):
         echo("已取消")
@@ -612,6 +615,7 @@ def cmd_update(args) -> int:
         "SENA_EXPECTED_SHA": remote_sha,
         "SENA_REBUILD_VENV": "1" if args.force else "0",
         "SENA_CHANNEL": channel,
+        "SENA_UPDATE_NONINTERACTIVE": "1" if args.yes else "0",
     }
     return run_command(["bash", str(installer_path()), "--update"], env=env)
 

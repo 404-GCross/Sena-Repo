@@ -23,6 +23,7 @@ from models.root_directory import RootDirectory
 from models.file_source import FileSource, SteamPatchRoot
 from models.user import User, UserOAuthBinding, hash_password, validate_new_password
 from services.oauth_tokens import save_binding_tokens
+from services.server_update import notify_initial_admin
 from services.file_source import adapter_from_source, canonical_source_path, normalize_base_url, normalize_remote_path
 from utils.log_redaction import redact_exception
 from services.scanner import normalize_game_depth, structure_from_depth
@@ -150,6 +151,7 @@ async def import_setup_backup(
         stored.unlink(missing_ok=True)
         raise
 
+    await asyncio.to_thread(notify_initial_admin)
     users = payload["accounts"].get("users") or []
     library = payload["library"]
     admin = next(
@@ -407,6 +409,7 @@ async def _initialize_setup_locked(body: InitRequest, session: AsyncSession):
             raise HTTPException(status_code=409, detail="用户名已存在") from exc
         raise
 
+    await asyncio.to_thread(notify_initial_admin)
     # Fire background scans (don't block response — user enters main page immediately)
     task = asyncio.create_task(_background_scan(config))
     _background_tasks.add(task)

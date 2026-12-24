@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import socket
 import sqlite3
 import tempfile
 import unittest
@@ -68,6 +70,95 @@ class ServerUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     def execute(self, ack=lambda _: None):
         return updater.execute(self.request, self.data, ack, env=self.env)
+
+    def install(self, interactive=False):
+        (self.root / 'server/updater.py').touch()
+        with patch.object(update_access, 'in_docker', return_value=False), \
+             patch('os.geteuid', return_value=0), patch.object(update_access, 'provision') as provision:
+            update_access.install_access(self.data, interactive=interactive)
+            provision.assert_called_once_with(self.root)
+
+    def test_install_authorizes_only_the_existing_active_admin_once(self):
+        (self.root / updates.ACCESS_FILE).unlink()
+        self.db.execute("UPDATE users SET status='pending' WHERE id=2")
+        self.db.commit()
+        self.install()
+        self.assertTrue(updates.authorized(self.db, 1, 22))
+        self.db.execute("UPDATE users SET status='active' WHERE id=2")
+        self.db.commit()
+        with patch.object(update_access, '_choose_admin', side_effect=AssertionError('must preserve grants')):
+            self.install(interactive=True)
+        self.assertFalse(updates.authorized(self.db, 2))
+        self.db.execute("UPDATE users SET password_hash='reset' WHERE id=1")
+        self.db.commit()
+        self.install()
+        self.assertFalse(updates.authorized(self.db, 1))
+
+    def test_multiple_admins_require_choice_even_if_one_is_later_disabled(self):
+        (self.root / updates.ACCESS_FILE).unlink()
+        self.install()
+        self.assertEqual(updates.read_record(updates.ACCESS_FILE), update_access.PENDING_CHOICE)
+        self.db.execute("UPDATE users SET status='pending' WHERE id=1")
+        self.db.commit()
+        self.install()
+        self.assertFalse(updates.authorized(self.db, 2))
+        with patch.object(update_access, '_choose_admin', return_value=2) as choose:
+            self.install(interactive=True)
+            choose.assert_called_once()
+        self.assertTrue(updates.authorized(self.db, 2))
+        self.assertFalse(updates.authorized(self.db, 1))
+
+    def test_last_revocation_survives_reinstallation_and_setup_signals(self):
+        self.db.execute('DELETE FROM users WHERE id=2')
+        self.db.commit()
+        with patch.object(update_access, 'load_config', return_value=SimpleNamespace(data_path=str(self.data))), \
+             patch.object(update_access, 'in_docker', return_value=False), patch('os.geteuid', return_value=0):
+            update_access.cmd_access(SimpleNamespace(action='revoke', username='host'))
+        self.install()
+        self.assertEqual(update_access.finish_initial_access(self.data), 'preserved')
+        self.assertFalse(updates.authorized(self.db, 1))
+        self.assertEqual((self.root / updates.ACCESS_FILE).read_text(), '{}')
+
+    async def test_legacy_installer_enrolls_after_recording_successful_upgrade(self):
+        (self.root / updates.ACCESS_FILE).unlink()
+        (self.root / 'server.prev').mkdir()
+        (self.root / 'server.prev/main.py').touch()
+        (self.root / 'server/updater.py').touch()
+        self.db.execute('DELETE FROM users WHERE id=2')
+        self.db.commit()
+
+        async def installed(_):
+            self.assertFalse(updates.authorized(self.db, 1))
+            (self.root / '.version').write_text(f'SOURCE_REF=main\nSOURCE_SHA={self.new}\n')
+
+        with patch.dict(os.environ, INVOCATION_ID='fixture', SENA_VERSION='dev-bbbbbbb'), \
+             patch.object(update_access, '__file__', str(self.root / 'server/cli/update_access.py')), \
+             patch.object(update_access, 'in_docker', return_value=False), patch('os.geteuid', return_value=0), \
+             patch.object(update_access, 'provision'), patch.object(asyncio, 'sleep', installed):
+            await update_access.enroll_legacy_upgrade(self.data)
+        self.assertTrue(updates.authorized(self.db, 1))
+
+    async def test_socket_signal_is_one_shot_and_cannot_select_an_account(self):
+        self.db.execute('DELETE FROM users WHERE role=\'admin\'')
+        self.db.commit()
+        (self.root / updates.ACCESS_FILE).unlink()
+        self.install()
+        self.assertEqual(updates.read_record(updates.ACCESS_FILE), updates.PENDING_FIRST)
+        self.db.execute("INSERT INTO users VALUES (4,'first','hash','salt',1,'2026','admin','active')")
+        self.db.commit()
+        path = self.root / 'test.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, \
+             patch.object(updates, 'SOCKET', path), patch.object(updates, 'in_docker', return_value=False):
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(5)
+            await asyncio.gather(asyncio.to_thread(updater.serve, listener, self.data),
+                                 asyncio.to_thread(updates.notify_initial_admin))
+        self.assertTrue(updates.authorized(self.db, 4))
+        self.db.execute("UPDATE users SET role='admin' WHERE id=3")
+        self.db.commit()
+        self.assertEqual(update_access.finish_initial_access(self.data), 'preserved')
+        self.assertFalse(updates.authorized(self.db, 3))
 
     def test_authorization_is_local_and_tied_to_credential_identity(self):
         with patch.object(update_access, 'load_config', return_value=SimpleNamespace(data_path=str(self.data))), \

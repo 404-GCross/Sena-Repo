@@ -210,6 +210,8 @@ async def lifespan(app: FastAPI):
     # Start auto-scan background task
     task = asyncio.create_task(_auto_scan_task(config, logger))
     backup_task = asyncio.create_task(_auto_backup_task(config, logger))
+    from cli.update_access import enroll_legacy_upgrade
+    enrollment = asyncio.create_task(enroll_legacy_upgrade(Path(config.data_path)))
 
     app.state.steam_names = SteamNameResolver()
     try:
@@ -218,6 +220,8 @@ async def lifespan(app: FastAPI):
         await app.state.steam_names.close()
         task.cancel()
         backup_task.cancel()
+        enrollment.cancel()
+        await asyncio.gather(enrollment, return_exceptions=True)
     try:
         await task
     except asyncio.CancelledError:

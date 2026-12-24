@@ -65,6 +65,20 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
                 setup.InitRequest(admin_username=username, admin_password="password"), session
             )
 
+    async def test_enrollment_is_signaled_only_after_successful_initialization(self):
+        from services import server_update
+        committed = []
+
+        def observe():
+            with server_update.database(self.root) as connection:
+                committed.append(connection.execute("SELECT count(*) FROM users WHERE role='admin'").fetchone()[0])
+
+        with patch.object(setup, 'notify_initial_admin', side_effect=observe):
+            await self.initialize()
+            with self.assertRaises(HTTPException):
+                await self.initialize('other')
+        self.assertEqual(committed, [1])
+
     def make_archive(self, *, images=False):
         path = self.root / "input.zip"
         payload = dict(self.payload)

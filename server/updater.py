@@ -262,7 +262,7 @@ def execute(request: LocalRequest, data: Path, acknowledge, *, env: Path = DEFAU
                 raise UpdateError(updates.BUSY)
         check_access(data, request)
         logger.info('Server update requested: task=%s actor_ref=%s from=%s to=%s', task['id'],
-                    updates.read_record('.update-access.json')[str(request.actor)][:12],
+                    updates.read_record(updates.ACCESS_FILE)[str(request.actor)][:12],
                     request.current_sha[:7], request.target_sha[:7])
         record('check')
         try:
@@ -302,7 +302,13 @@ def serve(listener: socket.socket, data: Path) -> None:
         conn.settimeout(8)
         try:
             with conn.makefile('rb') as stream:
-                request = LocalRequest.model_validate_json(stream.readline(2048))
+                line = stream.readline(2048)
+            if line == updates.INITIALIZE:
+                from cli.update_access import finish_initial_access
+                result = finish_initial_access(data)
+                conn.sendall(json.dumps({'enrollment': result}).encode() + b'\n')
+                return
+            request = LocalRequest.model_validate_json(line)
             execute(request, data, lambda task: conn.sendall(json.dumps({'task': task}).encode() + b'\n'))
         except (UpdateError, ValueError, OSError) as exc:
             message = str(exc) if isinstance(exc, UpdateError) else '本机更新请求未通过校验'

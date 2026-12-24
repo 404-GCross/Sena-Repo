@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from datetime import datetime
 
@@ -153,6 +154,9 @@ async def cmd_useradd(args) -> int:
             await session.rollback()
             raise CliError("创建用户失败：用户名重复", 4) from exc
         await session.refresh(user)
+        if count == 0:
+            from services.server_update import notify_initial_admin
+            await asyncio.to_thread(notify_initial_admin)
         audit("cli.useradd", username=user.username, user_id=user.id, role=user.role)
         echo(f"已创建用户: {user.username} (id={user.id}, role={user.role})")
     return 0

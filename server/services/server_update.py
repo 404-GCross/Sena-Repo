@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import tempfile
 import time
@@ -25,6 +26,9 @@ Channel = Literal['dev', 'beta', 'release']
 REPO = '404-GCross/Sena-Repo'
 SOURCE = f'https://github.com/{REPO}.git'
 SOCKET = Path('/run/sena-repo-updater.sock')
+ACCESS_FILE = '.update-access.json'
+PENDING_FIRST = {'_pending': 'first'}
+INITIALIZE = b'initial-admin\n'
 SHA = r'^[0-9a-f]{40}$'
 BUSY = '已有扫描、刮削、备份、恢复或其他写入任务，请稍后再试'
 
@@ -99,7 +103,7 @@ def identity(db: sqlite3.Connection, uid: int) -> str:
 
 
 def authorized(db: sqlite3.Connection, uid: int, session_id: int | None = None) -> bool:
-    grant = read_record('.update-access.json').get(str(uid))
+    grant = read_record(ACCESS_FILE).get(str(uid))
     if not grant or grant != identity(db, uid):
         return False
     if session_id is None:
@@ -107,6 +111,26 @@ def authorized(db: sqlite3.Connection, uid: int, session_id: int | None = None) 
     return db.execute('''SELECT 1 FROM user_sessions WHERE id=? AND user_id=?
                          AND revoked_at IS NULL AND julianday(expires_at) > julianday('now')''',
                       (session_id, uid)).fetchone() is not None
+
+
+def notify_initial_admin() -> None:
+    # Only signal a committed setup. The root worker selects the identity from its own database.
+    try:
+        if in_docker() or not SOCKET.is_socket() or read_record(ACCESS_FILE) != PENDING_FIRST:
+            return
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(8)
+            client.connect(str(SOCKET))
+            client.sendall(INITIALIZE)
+            with client.makefile('rb') as response:
+                reply = json.loads(response.readline(512))
+        result = reply.get('enrollment') if isinstance(reply, dict) else None
+        if result in ('granted', 'preserved', 'choice'):
+            logger.info('Initial update authorization: status=%s', result)
+        else:
+            logger.warning('Initial update authorization pending: worker declined')
+    except (OSError, UpdateError, ValueError) as exc:
+        logger.warning('Initial update authorization pending: reason=%s', type(exc).__name__)
 
 
 def active_jobs(db: sqlite3.Connection) -> bool:
