@@ -60,6 +60,91 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   testWidgets(
+    'download reports the real source, transfer, inactivity and retry on a phone',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(360, 720);
+      addTearDown(t.view.resetDevicePixelRatio);
+      addTearDown(t.view.resetPhysicalSize);
+      var now = 1783000002;
+      var finished = false;
+      await http.runWithClient(
+        () async {
+          final service = await connect();
+          await service.refresh(statusOnly: true);
+          await t.pumpWidget(
+            ChangeNotifierProvider(
+              create: (_) => ThemeProvider(),
+              child: MaterialApp(home: ServerUpdateScreen(service: service)),
+            ),
+          );
+          expect(find.text('阶段 2 / 6'), findsOneWidget);
+          expect(find.textContaining('官方源：连续 10 秒无传输进展'), findsOneWidget);
+          expect(find.textContaining('128.0 KiB/s'), findsOneWidget);
+          expect(find.textContaining('78 / 156 个对象 · 50%'), findsOneWidget);
+          expect(find.text('总耗时 22 秒'), findsOneWidget);
+          expect(
+            t
+                .widget<LinearProgressIndicator>(
+                  find.byType(LinearProgressIndicator),
+                )
+                .value,
+            .5,
+          );
+          now += 5;
+          await t.pump(const Duration(seconds: 2));
+          await t.pump();
+          expect(find.textContaining('7 秒 未收到新的传输进度'), findsOneWidget);
+          expect(find.textContaining('KiB/s'), findsNothing);
+          finished = true;
+          await t.pump(const Duration(seconds: 2));
+          await t.pumpAndSettle();
+          await t.ensureVisible(find.text('最近一次更新'));
+          await t.tap(find.text('最近一次更新'));
+          await t.pumpAndSettle();
+          await t.tap(find.text('查看详情'));
+          await t.pumpAndSettle();
+          expect(
+            find.byWidgetPredicate(
+              (widget) =>
+                  widget is SelectableText &&
+                  widget.data?.contains('结束阶段：下载服务端') == true,
+            ),
+            findsOneWidget,
+          );
+          expect(t.takeException(), isNull);
+        },
+        () => MockClient(
+          (req) async => reply({
+            ...status,
+            'server_time': now,
+            'task': {
+              ...task,
+              'stage': 'download',
+              'stage_index': 2,
+              'started_at': 1782999980,
+              'stage_started_at': 1782999990,
+              'backup': false,
+              'message': finished ? '下载失败' : '镜像源 · 下载服务端文件',
+              'status': finished ? 'failed' : 'running',
+              'detail': {
+                'source': 'mirror',
+                'attempt': 2,
+                'attempts': 2,
+                'done': 78,
+                'total': 156,
+                'bytes': 204800,
+                'speed': 131072,
+                'retry': '官方源：连续 10 秒无传输进展',
+              },
+            },
+          }),
+        ),
+      );
+    },
+  );
+
+  testWidgets(
     'release selection only previews until confirmed and survives a short window',
     (t) async {
       t.view.devicePixelRatio = 1;

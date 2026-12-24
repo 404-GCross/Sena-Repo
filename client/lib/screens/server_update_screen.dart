@@ -13,7 +13,53 @@ const _descriptions = {
   'beta': '提前试用下一版功能，可能遇到问题。',
   'dev': '跟随已通过构建并发布的开发版。',
 };
-const _stages = ['check', 'backup', 'download', 'prepare', 'restart', 'verify'];
+const _legacyStages = [
+  'check',
+  'backup',
+  'download',
+  'prepare',
+  'restart',
+  'verify',
+];
+const _stageNames = {
+  'check': '检查更新',
+  'download': '下载服务端',
+  'prepare': '准备环境',
+  'backup': '备份数据',
+  'restart': '重启服务',
+  'verify': '验证版本',
+  'rollback': '恢复旧版本',
+};
+
+String _duration(int seconds) {
+  if (seconds < 1) return '不足 1 秒';
+  if (seconds < 60) return '$seconds 秒';
+  return '${seconds ~/ 60} 分 ${seconds % 60} 秒';
+}
+
+String _size(int bytes) => bytes < 1024
+    ? '$bytes B'
+    : bytes < 1024 * 1024
+    ? '${(bytes / 1024).toStringAsFixed(1)} KiB'
+    : '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+
+String _transferSummary(ServerUpdateTask task) {
+  final info = task.transfer;
+  if (info.isEmpty) return '';
+  final downloading = task.running && task.stage == 'download';
+  return [
+    if (!downloading) info['source'] == 'mirror' ? '镜像源' : '官方源',
+    if (info['attempt'] case final int n) '来源 $n / ${info['attempts']}',
+    if (info['reconnect'] case final String reason when reason.isNotEmpty)
+      '$reason，重试 1 次',
+    if (info['bytes'] case final int bytes when bytes > 0) _size(bytes),
+    if (info['speed'] case final int speed
+        when downloading && speed > 0 && task.lastProgress < 4)
+      '${_size(speed)}/s',
+    if (info['seconds'] case final int seconds) '下载耗时 ${_duration(seconds)}',
+  ].join('　·　');
+}
+
 const _protection =
     '切换版本前在服务器本地备份数据库、配置及关联图片。备份校验失败时停止更新。新版本启动失败时会尝试回滚程序、数据库和配置。';
 
@@ -115,7 +161,7 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
           : '切换通道并更新？',
       message: channelOnly
           ? '当前提交与目标相同，仅保存后续更新通道，无需重启。'
-          : '$_protection\n\n更新时写入操作会暂停，重启时所有客户端会短暂断开，当前客户端将自动重连。',
+          : '$_protection\n\n备份和切换时写入操作会暂停，重启时所有客户端会短暂断开，当前客户端将自动重连。',
       item:
           '当前版本　${versionLabel(service.version)} · ${updateChannels[service.channel]}\n目标版本　${target.version} · ${updateChannels[target.channel]}',
       action: channelOnly ? '确认切换' : '确认更新',
@@ -377,7 +423,11 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
   }
 
   Widget _progress(ServerUpdateTask task) {
-    final index = _stages.indexOf(task.stage);
+    final number = task.stageIndex ?? (_legacyStages.indexOf(task.stage) + 1);
+    final reconnecting = service.reconnecting;
+    final transfer = _transferSummary(task);
+    final progress = reconnecting ? null : task.fraction;
+    final cs = Theme.of(context).colorScheme;
     return AppSurface(
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -385,17 +435,81 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
         children: [
           _heading(
             Icons.system_update_alt,
-            service.reconnecting ? '连接暂时中断，正在自动重连' : task.message,
+            reconnecting ? '连接暂时中断，正在自动重连' : task.message,
           ),
           const SizedBox(height: 12),
-          const LinearProgressIndicator(),
+          LinearProgressIndicator(value: progress),
           const SizedBox(height: 10),
+          Wrap(
+            spacing: 12,
+            runSpacing: 5,
+            children: [
+              Text(
+                number >= 1 && number <= 6 ? '阶段 $number / 6' : '正在回滚',
+                style: AppText.bodySmall,
+              ),
+              if (progress != null)
+                Text(
+                  '${task.done} / ${task.total} ${task.stage == 'backup' ? '个文件' : '个对象'} · ${(progress * 100).floor()}%',
+                  style: AppText.bodySmall.copyWith(color: cs.primary),
+                ),
+              if (task.backup)
+                _caption(
+                  Icons.check_circle_outline,
+                  '已校验更新前备份',
+                  color: Colors.teal,
+                ),
+            ],
+          ),
+          if (transfer.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(transfer, style: AppText.bodySmall),
+            ),
+          if (task.retry?.isNotEmpty == true)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: _caption(
+                Icons.swap_horiz_rounded,
+                '${task.retry}，已切换镜像源',
+                color: Colors.orange,
+              ),
+            ),
+          const Divider(height: 26),
+          Wrap(
+            spacing: 14,
+            runSpacing: 6,
+            children: [
+              if (task.startedAt != null)
+                _caption(Icons.schedule, '总耗时 ${_duration(task.elapsed)}'),
+              if (task.stageStartedAt != null)
+                Text(
+                  '本阶段 ${_duration(task.stageElapsed)}',
+                  style: AppText.label.copyWith(color: subTextColor(context)),
+                ),
+            ],
+          ),
+          if (!reconnecting &&
+              task.stage == 'download' &&
+              task.lastProgress >= 4)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                '已 ${_duration(task.lastProgress)} 未收到新的传输进度',
+                style: AppText.bodySmall.copyWith(
+                  color: Colors.orange.shade900,
+                ),
+              ),
+            ),
+          const SizedBox(height: 6),
           Text(
-            '${index >= 0 ? '阶段 ${index + 1} / ${_stages.length}' : '正在回滚'}${task.backup ? '　·　已校验更新前备份' : ''}',
+            task.stageIndex != null &&
+                    ['download', 'prepare'].contains(task.stage) &&
+                    !reconnecting
+                ? '游戏库仍可写入，备份时暂停。'
+                : '任务由服务器独立执行，可以离开此页面。',
             style: AppText.bodySmall,
           ),
-          const SizedBox(height: 6),
-          const Text('任务由服务器独立执行，可以离开此页面。', style: AppText.bodySmall),
         ],
       ),
     );
@@ -423,7 +537,17 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
       ),
       onTap: () => showFeedbackDialog(
         context,
-        '${task.message}\n目标版本：${task.version}\n任务：${task.id}${task.backup ? '\n更新前备份已校验' : ''}',
+        [
+          task.message,
+          '目标版本：${task.version}',
+          '任务：${task.id}',
+          if (task.status != 'success')
+            '结束阶段：${_stageNames[task.stage] ?? task.stage}',
+          if (task.startedAt != null) '总耗时：${_duration(task.elapsed)}',
+          if (task.transfer.isNotEmpty) _transferSummary(task),
+          if (task.retry?.isNotEmpty == true) '${task.retry}，已切换镜像源',
+          if (task.backup) '更新前备份已校验',
+        ].join('\n'),
         title: task.label,
         error: task.status != 'success',
       ),

@@ -163,7 +163,8 @@ def latest_task() -> dict | None:
     if not task:
         return None
     if task.get('status') == 'running':
-        with write_lease() as idle:
+        # Only the install lock spans the download and staging phases.
+        with write_lease(install_root() / '.install.lock') as idle:
             if idle:
                 task = read_record('.update-state.json')
                 if task.get('status') == 'running':

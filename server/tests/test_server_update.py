@@ -247,6 +247,42 @@ class ServerUpdateTests(unittest.IsolatedAsyncioTestCase):
         for file in ('install.sh', 'uninstall.sh', 'revision'):
             (new/file).write_text('new')
 
+    def test_download_failure_keeps_writes_open_and_creates_no_snapshot(self):
+        def fail_download(directory, sha, report):
+            report(dict(source='mirror', attempt=2, attempts=2, action='objects', done=4, total=10,
+                        retry='官方源：连续 10 秒无传输进展'))
+            self.assertEqual(updates.latest_task()['status'], 'running')
+            with updates.write_lease() as idle, process_lock(self.data / '.scan.lock') as scan_idle:
+                self.assertTrue(idle and scan_idle)
+            with self.assertRaises(updates.UpdateError):
+                self.execute()
+            raise updates.UpdateError('下载超时')
+
+        with patch.object(updates, 'resolve_release', return_value=self.target), \
+             patch.object(updater, 'fetch', side_effect=fail_download), patch.object(updater, 'control') as control:
+            result = self.execute()
+        self.assertEqual((result['status'], result['stage_index'], result['message']), ('failed', 2, '下载超时'))
+        self.assertEqual(result['detail']['done'], 4)
+        self.assertIn('官方源', result['detail']['retry'])
+        self.assertFalse((self.root / 'update-backups').exists())
+        control.assert_not_called()
+
+    def test_job_started_during_preparation_prevents_backup_and_service_switch(self):
+        def prepare(*args):
+            with updates.write_lease() as idle:
+                self.assertTrue(idle)
+                self.db.execute("INSERT INTO agent_jobs VALUES ('running')")
+                self.db.commit()
+
+        with patch.object(updates, 'resolve_release', return_value=self.target), \
+             patch.object(updater, 'fetch', return_value=self.root), patch.object(updater, 'prepare', prepare), \
+             patch.object(updater, 'control') as ctl:
+            result = self.execute()
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('扫描', result['message'])
+        self.assertFalse((self.root / 'update-backups').exists())
+        ctl.assert_not_called()
+
     def _install(self, check):
         accepted = []
         with patch.object(updates, 'resolve_release', return_value=self.target), \

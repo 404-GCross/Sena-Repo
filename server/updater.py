@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 if __name__ == '__main__':
@@ -21,18 +21,19 @@ if __name__ == '__main__':
 
 import httpx
 
-from services.host_install import DEFAULT_ENV_FILE, install_root, mirror_candidates, read_version_metadata
+from services.host_install import DEFAULT_ENV_FILE, install_root, read_version_metadata
 from services.versions import installed_version, project_version
 from services import server_update as updates
 from services.server_update import LocalRequest, UpdateError, atomic_write
+from services.update_download import fetch
 from services.update_files import CONFIG_FILES, copy_database, healthy
 from utils.process_lock import process_lock, scan_lock_path
 
 logger = logging.getLogger('sena.updater')
 SERVICE = 'sena-repo.service'
 STAGES = {
-    'check': '核实部署权限、版本和运行任务', 'backup': '创建并校验更新前备份',
-    'download': '下载并核对目标提交', 'prepare': '准备新版本和运行环境',
+    'check': '核实部署权限、版本和运行任务', 'download': '下载并核对目标提交',
+    'prepare': '校验 Python 环境并准备新版本', 'backup': '创建并校验更新前备份',
     'restart': '正在重启服务端', 'verify': '等待服务恢复并验证版本', 'rollback': '正在恢复上一个版本',
 }
 
@@ -40,27 +41,6 @@ STAGES = {
 def run(args: list[str], *, cwd: Path | None = None, timeout: int = 120, env=None) -> str:
     return subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                           check=True, text=True, errors='replace', timeout=timeout).stdout.strip()
-
-
-def fetch(directory: Path, sha: str) -> Path:
-    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-    run(['git', 'init', '-q'], cwd=directory, env=env)
-    for remote in (updates.SOURCE, *mirror_candidates(updates.SOURCE)):
-        try:
-            run(['git', '-c', 'http.version=HTTP/1.1', 'fetch', '-q', '--depth=1', '--no-tags', remote, sha],
-                cwd=directory, timeout=300, env=env)
-            break
-        except subprocess.SubprocessError:
-            logger.warning('Update fetch failed: source=%s', 'official' if remote == updates.SOURCE else 'mirror')
-    else:
-        raise UpdateError('下载已确认版本失败，请检查服务器的 Git 网络连接')
-    if run(['git', 'rev-parse', 'FETCH_HEAD'], cwd=directory, env=env) != sha:
-        raise UpdateError('下载的提交与确认版本不一致')
-    run(['git', 'checkout', '-q', 'FETCH_HEAD', '--', 'server', 'VERSION'], cwd=directory, env=env)
-    source = directory / 'server'
-    if not all((source / name).is_file() for name in ('main.py', 'updater.py', 'install.sh', 'requirements.txt')):
-        raise UpdateError('目标版本不支持远程更新，请由部署者在本机操作')
-    return source
 
 
 def prepare(root: Path, data: Path, source: Path) -> None:
@@ -73,8 +53,6 @@ PYTHON_BIN="$(realpath "$VENV_DIR/bin/python")"
 prepare_next_tree "$SENA_STAGED_SOURCE" || exit 1
 STAGING=false
 '''], cwd=root, timeout=900, env=env)
-    if (root / 'server/config.yaml').is_file():
-        shutil.copy2(root / 'server/config.yaml', root / 'server.next/config.yaml')
 
 
 def _digest(path: Path) -> bytes:
@@ -94,7 +72,7 @@ def _copy(source: Path, dest: Path) -> None:
         raise UpdateError('备份校验失败')
 
 
-def snapshot(root: Path, data: Path, folder: Path, env: Path) -> None:
+def snapshot(root: Path, data: Path, folder: Path, env: Path, progress=None) -> None:
     files = [data / name for name in CONFIG_FILES if (data / name).exists()]
     for sub in ('covers', 'backgrounds', 'avatars'):
         directory = data / sub
@@ -106,15 +84,19 @@ def snapshot(root: Path, data: Path, folder: Path, env: Path) -> None:
     if shutil.disk_usage(root).free < required + 1024**3:
         raise UpdateError('安装盘空间不足，备份后至少需要保留 1 GiB')
     folder.mkdir(mode=0o700, parents=True)
-    for file in files:
+    for index, file in enumerate(files, 1):
         if not file.resolve().is_relative_to(data.resolve()):
             raise UpdateError('备份文件路径越界')
         _copy(file, folder / 'data' / file.relative_to(data))
+        if progress:
+            progress('正在备份图片和配置', {'done': index, 'total': len(files)})
     for name in ('.version', 'install.sh', 'uninstall.sh'):
         _copy(root / name, folder / name)
     if (root / 'server/config.yaml').exists():
         _copy(root / 'server/config.yaml', folder / 'config.yaml')
     _copy(env, folder / 'sena-repo.env')
+    if progress:
+        progress('正在备份并校验数据库', {})
     save_database(data, folder)
 
 
@@ -235,53 +217,87 @@ def switch(root: Path, data: Path, folder: Path, env: Path, target: dict, progre
             return 'recovery_required', '未能确认回滚成功，请部署者检查更新备份和服务日志'
 
 
-def execute(request: LocalRequest, data: Path, acknowledge, *, env: Path = DEFAULT_ENV_FILE) -> dict:
-    root = install_root().resolve()
-    task = dict(id=secrets.token_hex(8), channel=request.channel, version=request.target_version,
-                status='running', started_at=int(time.time()))
-
-    def record(stage, status='running', message=None):
-        task.update(stage=stage, status=status, message=message or STAGES[stage], updated_at=int(time.time()))
-        atomic_write(root / '.update-state.json', json.dumps(task).encode(), 0o644)
-        logger.info('Server update: task=%s stage=%s status=%s', task['id'], stage, status)
-
+@contextmanager
+def maintenance(root: Path, data: Path, request: LocalRequest):
     with ExitStack() as stack:
-        for path in (root / '.install.lock', root / '.update-gate', data / '.restore.lock',
-                     scan_lock_path(data), data / '.agent-jobs.lock'):
+        for path in (root / '.update-gate', data / '.restore.lock', scan_lock_path(data), data / '.agent-jobs.lock'):
             if path.parent == data:
                 _ensure_data_lock(path)
             if path.is_symlink() or not stack.enter_context(process_lock(path)):
                 raise UpdateError(updates.BUSY)
         check_access(data, request)
+        yield
+
+
+def execute(request: LocalRequest, data: Path, acknowledge, *, env: Path = DEFAULT_ENV_FILE) -> dict:
+    root = install_root().resolve()
+    task = dict(id=secrets.token_hex(8), channel=request.channel, version=request.target_version,
+                status='running', started_at=int(time.time()))
+
+    def record(stage, status='running', message=None, detail=None):
+        now = int(time.time())
+        changed = stage != task.get('stage') or status != task.get('status')
+        if stage != task.get('stage'):
+            if task.get('stage') == 'download':
+                task['download'] = {**task['detail'], 'seconds': max(0, now - task['stage_started_at'])}
+            task.update(stage_started_at=now, stage_index=list(STAGES).index(stage) + 1)
+        if changed or message != task.get('message'):
+            logger.info('Server update: task=%s stage=%s status=%s message=%s',
+                        task['id'], stage, status, message or STAGES[stage])
+        elif now == task.get('updated_at') and detail and detail.get('done') != detail.get('total'):
+            return
+        task.update(stage=stage, status=status, message=message or STAGES[stage], updated_at=now,
+                    detail=detail if detail is not None else (task.get('detail', {}) if status == 'failed' else {}))
+        atomic_write(root / '.update-state.json', json.dumps(task).encode(), 0o644)
+
+    def download_progress(detail):
+        source = '官方源' if detail['source'] == 'official' else '镜像源'
+        action = {'manifest': '获取目标提交和文件清单', 'objects': '下载服务端文件', 'verify': '核对服务端文件'}
+        reconnect = '重新连接，' if detail.get('reconnect') and detail['action'] == 'manifest' else ''
+        record('download', message=f"{source} · {reconnect}{action[detail['action']]}", detail=detail)
+
+    lock = root / '.install.lock'
+    if lock.is_symlink():
+        raise UpdateError('安装锁路径异常')
+    with process_lock(lock) as idle:
+        if not idle:
+            raise UpdateError(updates.BUSY)
+        with maintenance(root, data, request):
+            record('check')
         logger.info('Server update requested: task=%s actor_ref=%s from=%s to=%s', task['id'],
                     updates.read_record(updates.ACCESS_FILE)[str(request.actor)][:12],
                     request.current_sha[:7], request.target_sha[:7])
-        record('check')
         try:
             acknowledge(dict(task))
             target = updates.resolve_release(request.channel, request.current_sha)
             updates.validate_target(request, target)
             if request.current_sha == target['sha']:
                 from cli.operations import _persist_update_channel
-                _persist_update_channel(request.channel, expected_sha=request.current_sha)
+                with maintenance(root, data, request):
+                    _persist_update_channel(request.channel, expected_sha=request.current_sha)
                 record('check', 'success', '更新通道已保存，当前提交无需重装')
                 return task
-            record('backup')
-            backup_root = root / 'update-backups'
-            if backup_root.is_symlink():
-                raise UpdateError('备份目录不能使用符号链接')
-            backup_root.mkdir(mode=0o700, exist_ok=True)
-            folder = backup_root / task['id']
-            snapshot(root, data, folder, env)
-            task['backup'] = True
-            record('download')
+            if shutil.disk_usage(root).free < 1024**3:
+                raise UpdateError('安装盘可用空间不足 1 GiB，请清理空间后重试')
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                source = fetch(Path(tmp), target['sha'])
+                source = fetch(Path(tmp), target['sha'], download_progress)
                 record('prepare')
                 prepare(root, data, source)
-            check_access(data, request)
-            status, message = switch(root, data, folder, env, target, record)
-            record(task['stage'], status, message)
+            # Revalidate after the network wait. No backup or write outage on a failed download.
+            with maintenance(root, data, request):
+                record('backup')
+                backup_root = root / 'update-backups'
+                if backup_root.is_symlink():
+                    raise UpdateError('备份目录不能使用符号链接')
+                backup_root.mkdir(mode=0o700, exist_ok=True)
+                folder = backup_root / task['id']
+                snapshot(root, data, folder, env, lambda msg, detail: record('backup', message=msg, detail=detail))
+                task['backup'] = True
+                if (folder / 'config.yaml').is_file():
+                    shutil.copy2(folder / 'config.yaml', root / 'server.next/config.yaml')
+                check_access(data, request)
+                status, message = switch(root, data, folder, env, target, record)
+                record(task['stage'], status, message)
         except Exception as exc:
             logger.error('Server update failed: task=%s reason=%s', task['id'], type(exc).__name__)
             message = str(exc) if isinstance(exc, UpdateError) else f"{STAGES[task['stage']]}失败，请查看更新服务日志"

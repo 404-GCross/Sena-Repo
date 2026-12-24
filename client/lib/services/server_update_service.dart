@@ -34,18 +34,41 @@ class ServerUpdateTask {
   final String id, status, stage, version, message;
   final bool backup;
   final DateTime time;
-  ServerUpdateTask(Map data)
+  final int? stageIndex, startedAt, stageStartedAt;
+  final int _serverTime;
+  final DateTime _received = DateTime.now();
+  final Map detail, download;
+
+  ServerUpdateTask(Map data, {int? serverTime})
     : id = data['id'] as String,
       status = data['status'] as String,
       stage = data['stage'] as String,
       version = data['version'] as String,
       message = data['message'] as String,
       backup = data['backup'] == true,
+      stageIndex = data['stage_index'] as int?,
+      startedAt = data['started_at'] as int?,
+      stageStartedAt = data['stage_started_at'] as int?,
+      _serverTime = serverTime ?? DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      detail = data['detail'] is Map ? data['detail'] : const {},
+      download = data['download'] is Map ? data['download'] : const {},
       time = DateTime.fromMillisecondsSinceEpoch(
         (data['updated_at'] as int) * 1000,
       );
 
   bool get running => status == 'running';
+  int get _updatedAt => time.millisecondsSinceEpoch ~/ 1000;
+  int get _now => running
+      ? _serverTime + DateTime.now().difference(_received).inSeconds
+      : _updatedAt;
+  int get elapsed => _now - (startedAt ?? _updatedAt);
+  int get stageElapsed => _now - (stageStartedAt ?? _updatedAt);
+  int get lastProgress => _now - _updatedAt;
+  int get done => detail['done'] as int? ?? 0;
+  int get total => detail['total'] as int? ?? 0;
+  double? get fraction => total > 0 ? (done / total).clamp(0.0, 1.0) : null;
+  Map get transfer => stage == 'download' ? detail : download;
+  String? get retry => transfer['retry'] as String?;
   String get label => switch (status) {
     'running' => '更新中',
     'success' => '更新成功',
@@ -164,7 +187,10 @@ class ServerUpdateService extends ChangeNotifier {
       final data = await _request('status');
       _ensureSession();
       final nextTask = data['task'] is Map
-          ? ServerUpdateTask(data['task'])
+          ? ServerUpdateTask(
+              data['task'],
+              serverTime: data['server_time'] as int?,
+            )
           : null;
       if (pending != null && nextTask == null) {
         throw const ApiResponseException('暂时无法确认更新结果');

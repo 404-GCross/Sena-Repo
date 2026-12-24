@@ -6,6 +6,7 @@ import json
 import logging
 import platform
 import socket
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -63,7 +64,7 @@ def status(request: Request, user: User = Depends(require_admin)):
             for name in ('.scan.lock', '.restore.lock', '.agent-jobs.lock'):
                 with updates.write_lease(data / name) as idle:
                     busy = busy or not idle
-        return dict(**base, current_sha=sha, channel=channel, task=task, busy=busy)
+        return dict(**base, current_sha=sha, channel=channel, task=task, busy=busy, server_time=int(time.time()))
     except updates.UpdateError as exc:
         raise HTTPException(503, str(exc)) from None
 
@@ -103,6 +104,8 @@ def start(body: updates.UpdateRequest, request: Request, user: User = Depends(re
         session = _access(user, request)
         if updates.deployment() != 'systemd':
             raise updates.UpdateError('此部署方式不能从客户端安装更新')
+        if (updates.latest_task() or {}).get('status') == 'running':
+            raise updates.UpdateError('已有服务端更新正在进行，请刷新进度')
         with updates.write_lease() as idle, updates.database(Path(load_config().data_path)) as db:
             if not idle or updates.active_jobs(db):
                 raise updates.UpdateError(updates.BUSY)
