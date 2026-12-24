@@ -1,6 +1,5 @@
 import hashlib
 import io
-import os
 import tempfile
 import time
 import unittest
@@ -258,7 +257,7 @@ class PasswordAndSignedDownloadTests(unittest.IsolatedAsyncioTestCase):
             response = await self.api.post("/api/download/7/11/manager-install-link", headers=self.headers(self.token_a), json={"target": target})
             self.assertEqual(response.status_code, 200, response.text)
             urls.append(parse_qs(urlsplit(response.json()["install_url"]).query)["url"][0])
-        with patch.object(steam_patch, "_find_patch_entry", return_value={"size": 42, "manifest_status": "confirmed"}), patch.object(steam_patch, "serve_patch_file", new=AsyncMock(return_value={"fixture": True})):
+        with patch.object(steam_patch, "find_patch_entry", return_value={"size": 42, "manifest_status": "confirmed"}), patch.object(steam_patch, "serve_patch_file", new=AsyncMock(return_value={"fixture": True})):
             response = await self.api.post("/api/steam/patches/123/link", headers=self.headers(self.token_a))
             self.assertEqual(response.status_code, 200, response.text)
             urls.append(response.json()["url"])
@@ -270,7 +269,7 @@ class PasswordAndSignedDownloadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pending_patch_blocked_at_link_direct_and_signed_download(self):
         entry = {'manifest_status': 'confirmed', 'size': 42}
-        with patch.object(steam_patch, '_find_patch_entry', return_value=entry):
+        with patch.object(steam_patch, 'find_patch_entry', return_value=entry):
             url = (await self.api.post('/api/steam/patches/42/link', headers=self.headers(self.token_a))).json()['url']
             entry['manifest_status'] = 'pending'
             self.assertEqual((await self.api.get(url)).status_code, 403)

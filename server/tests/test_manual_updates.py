@@ -16,7 +16,7 @@ import database
 from api import scraper, steam_patch
 from models.game import Game
 from models.user import User
-from scan_patches import load_existing, publish_scan_index
+from services.patch_index import load_existing, publish_scan_index
 from services.file_source import SourceUnavailable
 
 
@@ -89,14 +89,14 @@ class PatchMergeTests(unittest.IsolatedAsyncioTestCase):
                 if not resume.wait(4):
                     raise TimeoutError()
                 return '123'
-            with (patch.object(steam_patch, '_get_patch_index_dir', return_value=root),
-                  patch.object(steam_patch, '_nextmoe_mode_enabled', return_value=False),
-                  patch('scan_patches._search_steam_app_id', side_effect=match),
-                  patch('scan_patches._fetch_game_name', return_value='result')):
+            with (patch.object(steam_patch, 'get_patch_index_dir', return_value=root),
+                  patch.object(steam_patch, 'nextmoe_mode_enabled', return_value=False),
+                  patch('services.patch_discovery.search_steam_app_id', side_effect=match),
+                  patch('services.patch_discovery.fetch_game_name', return_value='result')):
                 job = asyncio.create_task(steam_patch._rescrape_all_patches())
                 self.assertTrue(await asyncio.to_thread(started.wait, 3))
-                steam_patch._update_patch_record(root, 'edit.zip', {'label': 'mine'})
-                steam_patch._update_patch_record(root, 'lock.zip', {'locked': True})
+                steam_patch.update_patch_record(root, 'edit.zip', {'label': 'mine'})
+                steam_patch.update_patch_record(root, 'lock.zip', {'locked': True})
                 before = load_existing(path)
                 publish_scan_index(path, {'patches': [r for r in before['patches'] if r['file'] != 'remove.zip']}, expected=before)
                 resume.set()

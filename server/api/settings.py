@@ -5,10 +5,6 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import get_current_user, require_admin
 from config import (
@@ -17,16 +13,20 @@ from config import (
     load_config,
     normalize_scraper_config,
 )
-from models.user import User
-from services import backup_schedule
-
 from database import get_session
+from fastapi import APIRouter, Depends, HTTPException, Query
 from models.game import Game
 from models.ignore_list import IgnoreList
+from models.user import User
+from pydantic import BaseModel, Field
 from schemas.common import MessageResponse
+from services import backup_schedule
+from services.scan_settings import load_scan_settings, save_scan_settings
 from services.scanner import normalize_game_depth, structure_from_depth
-from utils.secrets import SCRAPER_SECRET_KEYS, encryption_key_status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from utils.log_redaction import redact_exception
+from utils.secrets import SCRAPER_SECRET_KEYS, encryption_key_status
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -50,49 +50,10 @@ class ScanSettingsOut(BaseModel):
     last_auto_scan: float = 0
 
 
-def _scan_settings_path(config) -> Path:
-    return Path(config.data_path) / "scan_settings.json"
-
-
-def _load_scan_settings(config):
-    """Load persisted scan settings from JSON file."""
-    path = _scan_settings_path(config)
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            config._auto_scan = data.get("auto_scan", False)
-            config._scan_interval = max(1, int(data.get("scan_interval", 24)))
-            structure = data.get("scan_structure", "company_game")
-            depth = normalize_game_depth(structure, data.get("scan_depth"))
-            config._scan_depth = depth
-            config._scan_structure = structure_from_depth(depth)
-            config._last_auto_scan = float(data.get("last_auto_scan", 0) or 0)
-        except Exception:
-            pass
-
-
-def _save_scan_settings(config):
-    """Persist scan settings to JSON file."""
-    path = _scan_settings_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "auto_scan": getattr(config, "_auto_scan", False),
-        "scan_interval": getattr(config, "_scan_interval", 24),
-        "scan_structure": structure_from_depth(getattr(config, "_scan_depth", 2)),
-        "scan_depth": getattr(config, "_scan_depth", 2),
-        "last_auto_scan": getattr(config, "_last_auto_scan", 0),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _mark_auto_scan(config, timestamp: float):
-    config._last_auto_scan = timestamp
-    _save_scan_settings(config)
-
-
 @router.get("/scan", response_model=ScanSettingsOut)
 async def get_scan_settings(user: User = Depends(get_current_user)):
     config = load_config()
-    _load_scan_settings(config)  # restore persisted settings into memory
+    load_scan_settings(config)  # restore persisted settings into memory
     return ScanSettingsOut(
         auto_scan=getattr(config, "_auto_scan", False),
         scan_interval=getattr(config, "_scan_interval", 24),
@@ -110,7 +71,7 @@ async def update_scan_settings(body: ScanSettings, user: User = Depends(require_
     config._scan_depth = normalize_game_depth(body.scan_structure, body.scan_depth)
     config._scan_structure = structure_from_depth(config._scan_depth)
     try:
-        _save_scan_settings(config)  # persist to disk
+        save_scan_settings(config)  # persist to disk
     except Exception as e:
         logger.error("Failed to save scan settings: %s", redact_exception(e))
         raise HTTPException(status_code=500, detail=f"保存失败: {e}")
@@ -142,9 +103,9 @@ class BackupScheduleUpdate(BaseModel):
 
 
 def _backup_schedule_payload(config, settings: dict) -> dict:
-    from cli import backup as backup_cli
+    from services import backup
 
-    files = backup_cli.list_auto_backups(config)
+    files = backup.list_auto_backups(config)
     public = {key: value for key, value in settings.items() if key != "last_fingerprint"}
     return {
         "settings": public,
@@ -152,7 +113,7 @@ def _backup_schedule_payload(config, settings: dict) -> dict:
         "last_run": backup_schedule.iso_from_ts(settings.get("last_run")),
         "auto_count": len(files),
         "auto_bytes": sum(int(path.stat().st_size) for path in files),
-        "running": backup_cli.auto_backup_running(),
+        "running": backup.auto_backup_running(),
     }
 
 
@@ -277,7 +238,6 @@ def _read_scraper_config() -> dict:
     return {}
 
 
-
 def _write_scraper_config(data: dict):
     """Write scraper config to JSON file; credentials are encrypted at rest."""
     from utils.secrets import encrypt_secret
@@ -399,6 +359,7 @@ async def test_hikarinagi(
 ):
     """Validate Hikarinagi client credentials and catalog access."""
     import time
+
     import httpx
     from services.scraper.hikarinagi import HikarinagiScraper
 
@@ -472,6 +433,7 @@ async def test_nextmoe(
 ):
     """Validate a NextMoe application key and catalog scope."""
     import time
+
     import httpx
     from services.scraper.nextmoe import NEXTMOE_API_BASE
 

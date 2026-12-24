@@ -3,41 +3,45 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import ipaddress
+import logging
 import re
 import socket
-from pathlib import Path
-from urllib.parse import urljoin, urlparse
 from datetime import datetime, timedelta
+from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import joinedload
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from database import get_session
-from config import load_config
-from models.game import Game
-from models.user import User
 from api.auth import get_current_user, require_admin
 from api.games import ensure_game_unlocked
-from utils.uploads import read_upload
+from config import load_config
+from database import get_session
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from models.game import Game
 from models.scrape_job import ACTIVE_SCRAPE, JobStatus, ScrapeJob
-from services.task_stop import TaskStopped, checkpoint, signal_stop, stop_scope, stoppable_request
+from models.user import User
+from pydantic import BaseModel
 from schemas.common import MessageResponse
+from services.game_images import replace_game_images
+from services.oauth_tokens import OAuthReauthRequired, OAuthTokenError
+from services.scraper.base import rank_scraper_results
 from services.scraper.orchestrator import (
     _apply_result,
     _build_scrapers,
-    run_batch_scrape,
     finish_stopped_scrape,
+    run_batch_scrape,
 )
-from services.scraper.base import rank_scraper_results
-from services.game_images import replace_game_images
-from services.oauth_tokens import OAuthReauthRequired, OAuthTokenError
+from services.task_stop import (
+    TaskStopped,
+    checkpoint,
+    signal_stop,
+    stop_scope,
+    stoppable_request,
+)
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 from utils.log_redaction import redact_exception
+from utils.uploads import read_upload
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +75,8 @@ def _is_blocked_address(value: str) -> bool:
 
 def _validate_public_url(url: str) -> set[str]:
     """Reject non-HTTP(S) and internal/private URLs (SSRF prevention)."""
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FuturesTimeout
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise HTTPException(status_code=400, detail="仅支持 HTTP/HTTPS URL")
@@ -587,11 +592,11 @@ async def start_batch_scrape(
     """
     _validate_scrape_sources(body.sources)
     if body.after_scan_id is not None:
-        from api.roots import _scan_state
+        from services.root_scan import scan_state
 
         if (
-            _scan_state.get("run_id") != body.after_scan_id
-            or _scan_state["status"] != "completed"
+            scan_state.get("run_id") != body.after_scan_id
+            or scan_state["status"] != "completed"
         ):
             raise HTTPException(409, '关联的扫描已停止或已更换，未启动刮削')
     config = load_config()
@@ -640,6 +645,7 @@ async def start_batch_scrape(
 
     def _run_thread():
         import asyncio as _asyncio
+
         import database
         loop = _asyncio.new_event_loop()
         _asyncio.set_event_loop(loop)

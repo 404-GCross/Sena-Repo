@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio, logging
+import asyncio
+import logging
 import secrets
 from pathlib import Path
-
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.exc import IntegrityError
 
 from config import (
     DEFAULT_ENABLED_SCRAPERS,
@@ -19,18 +14,27 @@ from config import (
     normalize_scraper_config,
 )
 from database import get_session
-from models.root_directory import RootDirectory
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from models.file_source import FileSource, SteamPatchRoot
+from models.root_directory import RootDirectory
 from models.user import User, UserOAuthBinding, hash_password, validate_new_password
+from pydantic import BaseModel, Field, field_validator
+from services.file_source import (
+    adapter_from_source,
+    canonical_source_path,
+    normalize_base_url,
+    normalize_remote_path,
+)
 from services.oauth_tokens import save_binding_tokens
-from services.server_update import notify_initial_admin
-from services.file_source import adapter_from_source, canonical_source_path, normalize_base_url, normalize_remote_path
-from utils.log_redaction import redact_exception
 from services.scanner import normalize_game_depth, structure_from_depth
-from utils.secrets import encrypt_secret
-from utils.process_lock import process_lock
+from services.server_update import notify_initial_admin
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from utils import backup_limits
-
+from utils.log_redaction import redact_exception
+from utils.process_lock import process_lock
+from utils.secrets import encrypt_secret
 
 router = APIRouter(prefix="/api/setup", tags=["setup"])
 
@@ -103,9 +107,9 @@ async def import_setup_backup(
     session: AsyncSession = Depends(get_session),
 ):
     """Restore a senacli backup archive on a server with no administrator yet."""
-    from cli import backup as backup_cli
-    from cli.common import CliError
     from api.backup import store_uploaded_backup
+    from services import backup
+    from utils.operation_error import OperationError
 
     status = await setup_status(session)
     if status.has_admin:
@@ -121,26 +125,26 @@ async def import_setup_backup(
         raise HTTPException(status_code=400, detail="只支持 .zip 或 .json 备份文件")
 
     config = load_config()
-    uploads_dir = backup_cli.backups_root(config)
+    uploads_dir = backup.backups_root(config)
     stored = uploads_dir / (
-        f"uploaded-{backup_cli.utc_timestamp()}-{secrets.token_hex(4)}{suffix}"
+        f"uploaded-{backup.utc_timestamp()}-{secrets.token_hex(4)}{suffix}"
     )
     size, payload = await store_uploaded_backup(file, stored)
 
     try:
-        result = await backup_cli.apply_restore(
+        result = await backup.apply_restore(
             config,
             stored,
             payload,
-            scope=backup_cli.SCOPE_ALL,
-            mode=backup_cli.MODE_MERGE,
-            media_policy=backup_cli.MEDIA_OVERWRITE,
+            scope=backup.SCOPE_ALL,
+            mode=backup.MODE_MERGE,
+            media_policy=backup.MEDIA_OVERWRITE,
             require_uninitialized=True,
         )
-    except backup_cli.SetupAlreadyInitialized:
+    except backup.SetupAlreadyInitialized:
         stored.unlink(missing_ok=True)
         raise HTTPException(status_code=409, detail="服务器已完成初始化，请登录后恢复备份") from None
-    except (CliError, backup_limits.BackupLimitError) as exc:
+    except (OperationError, backup_limits.BackupLimitError) as exc:
         stored.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -336,7 +340,9 @@ async def _initialize_setup_locked(body: InitRequest, session: AsyncSession):
         patch_roots_added += 1
 
     # Save patch_dir and steam_dir to config.yaml
-    import yaml, os
+    import os
+
+    import yaml
     config_path = "config.yaml"
     config_data = {}
     if os.path.isfile(config_path):
@@ -361,8 +367,8 @@ async def _initialize_setup_locked(body: InitRequest, session: AsyncSession):
     config._scan_depth = normalize_game_depth(body.scan_structure, body.scan_depth)
     config._scan_structure = structure_from_depth(config._scan_depth)
     try:
-        from api.settings import _save_scan_settings
-        _save_scan_settings(config)
+        from services.scan_settings import save_scan_settings
+        save_scan_settings(config)
     except Exception as e:
         logger.error("Failed to save initial scan settings: %s", redact_exception(e))
         raise HTTPException(status_code=500, detail=f"保存自动扫描设置失败: {e}")
@@ -416,7 +422,7 @@ async def _initialize_setup_locked(body: InitRequest, session: AsyncSession):
     task.add_done_callback(_background_tasks.discard)
 
     # Also trigger scrape on new games after scan completes
-    # (handled inside _background_scan via _run_scan)
+    # (handled inside _background_scan via run_scan)
 
     logger.info(
         "Initial setup completed: username=%s roots_added=%s patch_roots_added=%s auto_scan=%s",
@@ -436,8 +442,8 @@ async def _initialize_setup_locked(body: InitRequest, session: AsyncSession):
 async def _background_scan(config):
     """Run game + patch scan in background without blocking setup response."""
     try:
-        from api.roots import _run_scan
-        stats = await _run_scan(config)
+        from services.root_scan import run_scan
+        stats = await run_scan(config)
         if stats and stats.get('status') == 'cancelled':
             return
         games = stats.get("total_games", 0) if stats else 0
@@ -447,9 +453,9 @@ async def _background_scan(config):
 
     try:
         import database
-        from api.steam_patch import scan_patches_endpoint
+        from services.patch_scan import run_patch_scan
         async with database._session_factory() as session:
-            result = await scan_patches_endpoint(mode="merge", user=None, session=session)
+            result = await run_patch_scan(mode="merge", session=session)
             logger.info(f"Background patch scan complete: {result.get('scanned', 0)} files")
     except Exception as e:
         logger.error("Background patch scan failed: %s", redact_exception(e))

@@ -16,7 +16,8 @@ from fastapi import FastAPI, HTTPException, Request
 import updater
 from api import auth, server_update as api
 from cli import update_access
-from cli.common import CliError, read_version_metadata
+from cli.common import CliError
+from services.host_install import read_version_metadata
 from models.user import User, UserSession
 from services import server_update as updates
 from utils.process_lock import process_lock

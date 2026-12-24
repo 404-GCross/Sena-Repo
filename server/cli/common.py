@@ -12,15 +12,19 @@ import urllib.error
 import urllib.request
 from getpass import getpass
 from pathlib import Path
-from typing import Iterable, Sequence, TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable, Sequence
 
 if TYPE_CHECKING:
     from config import Config
 
 
-SERVER_DIR = Path(__file__).resolve().parents[1]
+from services.host_install import DEFAULT_ENV_FILE, SERVER_DIR, in_docker, install_root
+from utils.operation_error import OperationError
+from utils.operation_error import fail as fail
+
+CliError = OperationError
 DEFAULT_SERVICE_NAME = "sena-repo"
-DEFAULT_ENV_FILE = Path("/etc/sena-repo/sena-repo.env")
+REMOTE_CHECK_TIMEOUT = 20
 
 ROOT_COMMANDS = {
     "update",
@@ -39,18 +43,8 @@ ROOT_COMMANDS = {
 }
 
 
-class CliError(Exception):
-    def __init__(self, message: str, code: int = 1):
-        super().__init__(message)
-        self.code = code
-
-
 def echo(message: str = "", *, err: bool = False) -> None:
     print(message, file=sys.stderr if err else sys.stdout)
-
-
-def fail(message: str, code: int = 1) -> None:
-    raise CliError(message, code)
 
 
 def is_interactive() -> bool:
@@ -252,16 +246,6 @@ def print_table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> Non
         echo("  ".join(row[i].ljust(widths[i]) for i in range(len(headers))))
 
 
-def in_docker() -> bool:
-    if Path("/.dockerenv").exists():
-        return True
-    try:
-        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    return any(token in cgroup for token in ("docker", "containerd", "kubepods"))
-
-
 def ensure_root(command: str = "") -> None:
     """Re-run the current command through sudo when root is required."""
     if os.geteuid() == 0 or in_docker():
@@ -274,16 +258,6 @@ def ensure_root(command: str = "") -> None:
         os.execvp("sudo", ["sudo", sys.executable, *sys.argv])
     except OSError as exc:
         fail(f"无法通过 sudo 重新执行：{exc}", 2)
-
-
-def install_root() -> Path:
-    configured = os.environ.get("SENA_INSTALL_ROOT", "").strip()
-    if configured:
-        return Path(configured)
-    parent = SERVER_DIR.parent
-    if (parent / "install.sh").is_file():
-        return parent
-    return Path("/opt/sena-repo")
 
 
 def installer_path() -> Path:
@@ -314,43 +288,6 @@ def run_command(args: Sequence[str], *, env: dict[str, str] | None = None) -> in
         merged_env.update(env)
     proc = subprocess.run(list(args), env=merged_env, check=False)
     return proc.returncode
-
-
-def read_version_metadata() -> dict[str, str]:
-    path = install_root() / ".version"
-    if not path.is_file():
-        return {}
-    result: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        result[key.strip()] = value.strip()
-    return result
-
-
-DEFAULT_GH_MIRROR = "https://gh-proxy.com/"
-REMOTE_CHECK_TIMEOUT = 20
-
-
-def gh_mirror_base() -> str:
-    """Configured GitHub mirror prefix; an explicitly empty value disables it."""
-    if "SENA_GH_MIRROR" in os.environ:
-        return os.environ.get("SENA_GH_MIRROR", "").strip()
-    return DEFAULT_GH_MIRROR
-
-
-def mirror_candidates(repo_url: str) -> list[str]:
-    """Alternate git URLs to try when the configured one is unreachable."""
-    base = gh_mirror_base().rstrip("/")
-    if not base:
-        return []
-    if repo_url.startswith(f"{base}/"):
-        direct = repo_url[len(base) + 1 :]
-        return [direct] if direct else []
-    if "github.com" in repo_url:
-        return [f"{base}/{repo_url}"]
-    return []
 
 
 def remote_refs_via_http(repo_url: str) -> dict[str, str] | None:

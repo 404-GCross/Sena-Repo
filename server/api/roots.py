@@ -1,72 +1,45 @@
-"""Root directory management API."""
-
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from api.auth import get_current_user, require_admin
 from config import load_config
 from database import get_session
-from models.user import User
+from fastapi import APIRouter, Depends, HTTPException
 from models.file_source import FileSource
 from models.root_directory import RootDirectory
+from models.user import User
+from pydantic import BaseModel, Field
 from schemas.common import MessageResponse
-from services.file_source import SourceUnavailable, adapter_from_source, canonical_source_path, normalize_base_url, normalize_remote_path
-from services.importer import (
-    UnexpectedEmptyRoot,
-    clear_scanned_games,
-    import_from_root,
-    verified_snapshots,
+from services.file_source import (
+    adapter_from_source,
+    canonical_source_path,
+    normalize_base_url,
+    normalize_remote_path,
 )
-from services.task_stop import TaskStopped, checkpoint, run_id, signal_stop, stop_scope
+from services.root_scan import run_scan, scan_active, scan_state, set_scan_state
+from services.task_stop import signal_stop
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from utils.log_redaction import redact_exception
-from utils.secrets import encrypt_secret, redact_url
 from utils.process_lock import process_lock, scan_lock_path
+from utils.secrets import encrypt_secret, redact_url
 
 logger = logging.getLogger(__name__)
 
+
 router = APIRouter(prefix="/api/roots", tags=["roots"])
-_scan_lock = asyncio.Lock()
 _background_tasks: set[asyncio.Task] = set()
-_scan_state = {
-    "status": "idle",
-    "roots_total": 0,
-    "roots_completed": 0,
-    "current_root": None,
-    "started_at": None,
-    "finished_at": None,
-    "message": None,
-}
-
-
-def _set_scan_state(**updates):
-    if updates.get("status") == "pending":
-        if _scan_active():
-            raise HTTPException(409, "已有扫描任务")
-        updates['run_id'] = run_id()
-        updates['empty_roots'] = []
-    _scan_state.update(updates)
-
 
 def _scan_state_response(user: User | None = None):
-    state = dict(_scan_state)
+    state = dict(scan_state)
     if user is None or user.role != "admin":
         # Library paths and per-root detail are management information.
         state.pop("current_root", None)
         state.pop('empty_roots', None)
     return state
-
-
-def _scan_active() -> bool:
-    """Return whether a scan is queued or currently holding the scan lock."""
-    return _scan_state["status"] in {"pending", "running", "stopping"} or _scan_lock.locked()
 
 
 class RootCreate(BaseModel):
@@ -171,8 +144,8 @@ async def add_root(
     )
     config = load_config()
     try:
-        from api.settings import _load_scan_settings
-        _load_scan_settings(config)
+        from services.scan_settings import load_scan_settings
+        load_scan_settings(config)
         if getattr(config, "_auto_scan", False):
             _bg_scan(config, [root.id], update_last=True)
     except Exception as exc:
@@ -285,14 +258,14 @@ async def delete_root(
 
 def _bg_scan(config, root_ids: list[int], update_last: bool = False, **options):
     """Background scan: runs in its own async task with independent session."""
-    key = _scan_state.get('run_id')
+    key = scan_state.get('run_id')
     async def _run():
         try:
-            result = await _run_scan(config, root_ids=root_ids, update_last=update_last, key=key, **options)
+            result = await run_scan(config, root_ids=root_ids, update_last=update_last, key=key, **options)
             if result.get("skipped"):
                 logger.info("Background scan skipped: scan already running")
-                if _scan_state["status"] == "pending":
-                    _set_scan_state(
+                if scan_state["status"] == "pending":
+                    set_scan_state(
                         status="failed",
                         current_root=None,
                         finished_at=time.time(),
@@ -300,7 +273,7 @@ def _bg_scan(config, root_ids: list[int], update_last: bool = False, **options):
                     )
         except Exception as exc:
             logger.error("Background scan failed: %s", redact_exception(exc))
-            _set_scan_state(
+            set_scan_state(
                 status="failed",
                 current_root=None,
                 finished_at=time.time(),
@@ -317,14 +290,14 @@ async def refresh_all_roots(
     session: AsyncSession = Depends(get_session),
 ):
     """Trigger re-scan of ALL root directories in background. Returns immediately."""
-    if _scan_active():
+    if scan_active():
         raise HTTPException(status_code=409, detail="扫描正在运行，请等待当前扫描完成后再试")
     result = await session.execute(select(RootDirectory))
     roots = result.scalars().all()
     config = load_config()
-    from api.settings import _load_scan_settings
-    _load_scan_settings(config)
-    _set_scan_state(
+    from services.scan_settings import load_scan_settings
+    load_scan_settings(config)
+    set_scan_state(
         status="pending",
         roots_total=len(roots),
         roots_completed=0,
@@ -335,7 +308,7 @@ async def refresh_all_roots(
     )
     _bg_scan(config, [r.id for r in roots], update_last=True)
     logger.info("Full library scan started: actor_id=%s roots=%s", user.id, len(roots))
-    return {"message": "扫描已在后台启动", "roots": len(roots), 'run_id': _scan_state['run_id']}
+    return {"message": "扫描已在后台启动", "roots": len(roots), 'run_id': scan_state['run_id']}
 
 
 @router.get("/scan-status")
@@ -346,10 +319,10 @@ async def get_scan_status(user: User = Depends(get_current_user)):
 
 @router.post("/scan-status/{key}/stop")
 async def stop_root_scan(key: str, user: User = Depends(require_admin)):
-    if key != _scan_state.get("run_id"):
+    if key != scan_state.get("run_id"):
         raise HTTPException(409, "任务已更换，请刷新进度")
-    if _scan_state["status"] in {"pending", "running", "stopping"}:
-        _set_scan_state(status="stopping", message="正在停止任务")
+    if scan_state["status"] in {"pending", "running", "stopping"}:
+        set_scan_state(status="stopping", message="正在停止任务")
         signal_stop(key)
     return _scan_state_response(user)
 
@@ -360,7 +333,7 @@ async def clear_and_refresh_roots(
     session: AsyncSession = Depends(get_session),
 ):
     """Re-scan the library while keeping manual entries and locked metadata."""
-    if _scan_active():
+    if scan_active():
         raise HTTPException(status_code=409, detail="扫描正在运行，请等待当前扫描完成后再清空重扫")
 
     config = load_config()
@@ -390,7 +363,7 @@ async def clear_and_refresh_roots(
         root_ids = list((await session.scalars(select(RootDirectory.id))).all())
         if not root_ids:
             raise HTTPException(409, '没有可验证的游戏根目录，未执行清理')
-        _set_scan_state(
+        set_scan_state(
             status='pending', roots_total=len(root_ids),
             roots_completed=0,
             current_root=None,
@@ -402,7 +375,7 @@ async def clear_and_refresh_roots(
     logger.info('Queued library rebuild: roots=%s', len(root_ids))
     return {
         "status": "pending", "message": "后台将先验证所有根目录，再重建扫描记录",
-        'run_id': _scan_state['run_id'],
+        'run_id': scan_state['run_id'],
         "roots": len(root_ids),
     }
 
@@ -416,12 +389,12 @@ async def refresh_root(
     after_run: str | None = None,
 ):
     """Re-scan a root directory and import/update games."""
-    if _scan_active():
+    if scan_active():
         raise HTTPException(status_code=409, detail="扫描正在运行，请等待当前扫描完成后再试")
     if confirm_empty and (
         not after_run
-        or after_run != _scan_state.get("run_id")
-        or root_id not in _scan_state.get("empty_roots", [])
+        or after_run != scan_state.get("run_id")
+        or root_id not in scan_state.get("empty_roots", [])
     ):
         raise HTTPException(409, '确认已过期，请先重新扫描此目录')
     result = await session.execute(
@@ -432,9 +405,9 @@ async def refresh_root(
         raise HTTPException(status_code=404, detail="Root directory not found")
 
     config = load_config()
-    from api.settings import _load_scan_settings
-    _load_scan_settings(config)
-    _set_scan_state(
+    from services.scan_settings import load_scan_settings
+    load_scan_settings(config)
+    set_scan_state(
         status="pending",
         roots_total=1,
         roots_completed=0,
@@ -453,168 +426,5 @@ async def refresh_root(
     return {
         "message": "扫描已在后台启动",
         "root_id": root_id,
-        "run_id": _scan_state["run_id"],
+        "run_id": scan_state["run_id"],
     }
-
-
-async def _run_scan(
-    config, root_ids: list[int] | None = None, update_last: bool = False, key=None, **options
-):
-    if key is None:
-        if _scan_active():
-            return {"skipped": True}
-        _set_scan_state(
-            status="pending",
-            started_at=time.time(),
-            finished_at=None,
-            current_root=None,
-            roots_total=0,
-            roots_completed=0,
-            message=None,
-        )
-        key = _scan_state["run_id"]
-    with stop_scope(key):
-        try:
-            if _scan_state["status"] == "stopping":
-                raise TaskStopped()
-            result = await _run_root_worker(config, root_ids, update_last, **options)
-            if result.get("skipped"):
-                _set_scan_state(
-                    status="failed",
-                    finished_at=time.time(),
-                    message="其他扫描或恢复任务正在运行，本次扫描未启动",
-                )
-            return result
-        except SourceUnavailable as exc:
-            _set_scan_state(
-                status="failed",
-                current_root=None,
-                finished_at=time.time(),
-                message=str(exc),
-                empty_roots=[exc.root_id]
-                if isinstance(exc, UnexpectedEmptyRoot)
-                else [],
-            )
-            return {"status": "failed", "run_id": key}
-        except TaskStopped:
-            _set_scan_state(
-                status="cancelled",
-                current_root=None,
-                finished_at=time.time(),
-                message="任务已停止，已完成目录的结果保留",
-            )
-            if update_last:
-                from api.settings import _mark_auto_scan
-
-                _mark_auto_scan(config, time.time())
-            return {"status": "cancelled", "run_id": key}
-        except BaseException:
-            _set_scan_state(
-                status="failed",
-                current_root=None,
-                finished_at=time.time(),
-                message="扫描未完成",
-            )
-            raise
-
-
-async def _run_root_worker(config, root_ids, update_last, *, clear_existing=False, confirmed_empty_root=None):
-    """Internal helper for auto-scan. Runs refresh-all without HTTP."""
-    if _scan_lock.locked():
-        return {"skipped": True, "reason": "scan already running"}
-    import database
-    from sqlalchemy import select
-    from api.settings import _load_scan_settings, _mark_auto_scan
-    _load_scan_settings(config)
-    total_games = 0
-    with process_lock(scan_lock_path(config.data_path), blocking=False) as locked:
-        if not locked:
-            return {"skipped": True, "reason": "scan already running"}
-        async with _scan_lock:
-            async with database._session_factory() as session:
-                query = select(RootDirectory)
-                if root_ids is not None:
-                    query = query.where(RootDirectory.id.in_(root_ids))
-                result = await session.execute(query)
-                roots = result.scalars().all()
-                checkpoint()
-                _set_scan_state(
-                    status="running",
-                    roots_total=len(roots),
-                    roots_completed=0,
-                    current_root=None,
-                    started_at=time.time(),
-                    finished_at=None,
-                    message=None,
-                )
-                failed_roots: list[int] = []
-                empty_roots = []
-                if clear_existing and set(root_ids) != {r.id for r in roots}:
-                    raise SourceUnavailable("根目录配置已变化，未执行清理")
-                snapshots = (
-                    await verified_snapshots(roots, config, session)
-                    if clear_existing
-                    else {}
-                )
-                targets = [(r.id, r.source_path or r.path) for r in roots]
-                for root_id, path in targets:
-                    checkpoint()
-                    _set_scan_state(
-                        current_root=path,
-                        roots_completed=_scan_state["roots_completed"],
-                    )
-                    try:
-                        if clear_existing:
-                            await clear_scanned_games(session, [root_id])
-                        stats = await import_from_root(
-                            root_id,
-                            config,
-                            session,
-                            scan_override=snapshots.get(root_id),
-                            preserve_unseen=clear_existing,
-                            confirm_empty=root_id == confirmed_empty_root,
-                        )
-                        total_games += stats.get("total_games", 0)
-                    except Exception as exc:
-                        await session.rollback()
-                        logger.error(
-                            "Scan root %s failed: %s",
-                            root_id,
-                            redact_exception(exc),
-                        )
-                        failed_roots.append(root_id)
-                        if isinstance(exc, UnexpectedEmptyRoot):
-                            empty_roots.append(root_id)
-                    _set_scan_state(roots_completed=_scan_state['roots_completed'] + 1)
-            checkpoint()
-            if update_last:
-                try:
-                    _mark_auto_scan(config, time.time())
-                except Exception as exc:
-                    logger.error(
-                        "Failed to persist last auto-scan time: %s",
-                        redact_exception(exc),
-                    )
-            if failed_roots:
-                _set_scan_state(
-                    status="failed",
-                    current_root=None,
-                    finished_at=time.time(),
-                    empty_roots=empty_roots,
-                    message=(
-                        f"目录 {failed_roots} 的枚举或入库未完成，旧条目已保留；请检查挂载、网盘分页和访问权限"
-                    ),
-                )
-                return {
-                    "status": "failed",
-                    "total_games": total_games,
-                    "roots_scanned": len(roots),
-                    "failed_roots": failed_roots,
-                }
-            _set_scan_state(
-                status="completed",
-                current_root=None,
-                finished_at=time.time(),
-                message=f"扫描完成，共处理 {len(roots)} 个目录",
-            )
-            return {"total_games": total_games, "roots_scanned": len(roots)}

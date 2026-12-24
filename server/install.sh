@@ -149,11 +149,14 @@ NEXT_SERVER=""
 NEXT_VENV=""
 PREV_SERVER=""
 PREV_VENV=""
-ENV_BACKUP=""
 PERSIST_CHANNEL=""
 REUSE_VENV=false
 EXPECTED_SHA="${SENA_EXPECTED_SHA:-}"
 STAGING=false
+ROLLBACK_DIR=""
+ROLLBACK_ARMED=false
+SNAPSHOT_READY=false
+PREVIOUS_VERSION=""
 
 log() {
   printf '[sena-repo] %s\n' "$*" >&2
@@ -165,6 +168,20 @@ die() {
 }
 
 cleanup() {
+  local status=$?
+  trap - EXIT
+  if [ "$ROLLBACK_ARMED" = true ]; then
+    if rollback_update; then
+      log "previous release restored and verified"
+    else
+      log "rollback could not be verified; recovery files kept at $ROLLBACK_DIR"
+      ROLLBACK_DIR=""
+    fi
+    [ "$status" != 0 ] || status=1
+  fi
+  if [ -n "$ROLLBACK_DIR" ]; then
+    rm -rf -- "$ROLLBACK_DIR"
+  fi
   if [ -n "$TEMP_DIR" ] && [ -d "$TEMP_DIR" ]; then
     rm -rf "$TEMP_DIR"
   fi
@@ -172,6 +189,7 @@ cleanup() {
   if [ "$STAGING" = true ]; then
     rm -rf "$NEXT_SERVER" "$NEXT_VENV"
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -223,7 +241,6 @@ validate_paths() {
   NEXT_VENV="$INSTALL_ROOT/venv.next"
   PREV_SERVER="$INSTALL_ROOT/server.prev"
   PREV_VENV="$INSTALL_ROOT/venv.prev"
-  ENV_BACKUP="$INSTALL_ROOT/sena-repo.env.prev"
 }
 
 data_exists() {
@@ -978,8 +995,8 @@ resolve_source_server_dir() {
 }
 
 stop_service_if_exists() {
-  if systemctl list-unit-files "$SERVICE_NAME.service" >/dev/null 2>&1; then
-    systemctl stop "$SERVICE_NAME.service" >/dev/null 2>&1 || true
+  if [ -f "$SERVICE_FILE" ] || systemctl is-active --quiet "$SERVICE_NAME.service"; then
+    systemctl stop "$SERVICE_NAME.service"
   fi
 }
 
@@ -1040,7 +1057,6 @@ prepare_next_tree() {
 
 activate_next_tree() {
   log "switching to the staged release"
-  rm -rf "$PREV_SERVER" "$PREV_VENV"
   if [ -e "$APP_DIR" ]; then
     mv "$APP_DIR" "$PREV_SERVER"
   fi
@@ -1053,47 +1069,83 @@ activate_next_tree() {
   mv "$NEXT_SERVER" "$APP_DIR"
 }
 
-backup_environment_file() {
-  if [ -f "$ENV_FILE" ]; then
-    cp -a "$ENV_FILE" "$ENV_BACKUP"
-  else
-    rm -f "$ENV_BACKUP"
-  fi
+update_snapshot() {
+  "$PYTHON_BIN" -I -B "$ROLLBACK_DIR/update_files.py" "$1" "$ROLLBACK_DIR" "$DATA_PATH" \
+    "$ENV_FILE" "$SERVICE_FILE" "$CONTROL_INSTALLER" "$CONTROL_UNINSTALLER" "$CLI_BIN" "$VERSION_FILE"
 }
 
-restore_environment_file() {
-  if [ -f "$ENV_BACKUP" ]; then
-    mv -f "$ENV_BACKUP" "$ENV_FILE"
+prepare_switch() {
+  ROLLBACK_DIR="$(mktemp -d "$INSTALL_ROOT/.switch-XXXXXXXX")"
+  PREV_SERVER="$ROLLBACK_DIR/server"
+  PREV_VENV="$ROLLBACK_DIR/venv"
+  local helper="$NEXT_SERVER/services/update_files.py"
+  [ -f "$helper" ] || helper="$APP_DIR/services/update_files.py"
+  if [ -f "$helper" ]; then
+    cp "$helper" "$ROLLBACK_DIR/update_files.py"
+  elif [ -d "$APP_DIR" ]; then
+    die "missing update snapshot helper; the running installation was not touched"
+  fi
+  if [ -d "$APP_DIR" ]; then
+    exec 7>>"$INSTALL_ROOT/.update-gate"
+    flock -n 7 || die "a write is still active; retry the update when it has finished"
+    check_update_locks
+    if [ -f "$ENV_FILE" ]; then
+      PREVIOUS_VERSION="$(sed -n 's/^SENA_VERSION=//p' "$ENV_FILE" | tail -n 1 | tr -d '\042\047\r')"
+    fi
+  fi
+  stop_service_if_exists
+  if [ -d "$APP_DIR" ]; then
+    ROLLBACK_ARMED=true
+    update_snapshot backup
+    SNAPSHOT_READY=true
+    if [ -f "$APP_DIR/config.yaml" ]; then
+      cp -a --remove-destination "$APP_DIR/config.yaml" "$NEXT_SERVER/config.yaml"
+    fi
   fi
 }
 
 cleanup_previous_release() {
-  rm -rf "$PREV_VENV"
-  rm -f "$ENV_BACKUP"
   if [ -e "$PREV_SERVER" ]; then
-    log "previous release kept at $PREV_SERVER"
+    rm -rf -- "$INSTALL_ROOT/server.prev"
+    mv -- "$PREV_SERVER" "$INSTALL_ROOT/server.prev"
+    log "previous release kept at $INSTALL_ROOT/server.prev"
   fi
 }
 
 rollback_update() {
-  [ -e "$PREV_SERVER" ] || return 1
   log "restoring the previous release"
-  systemctl stop "$SERVICE_NAME.service" >/dev/null 2>&1 || true
-  rm -rf "$APP_DIR"
-  mv "$PREV_SERVER" "$APP_DIR"
-  if [ "$REUSE_VENV" != true ] && [ -e "$PREV_VENV" ]; then
-    rm -rf "$VENV_DIR"
-    mv "$PREV_VENV" "$VENV_DIR"
+  [ -d "$ROLLBACK_DIR" ] || return 1
+  if [ -e "$PREV_SERVER" ]; then
+    stop_service_if_exists || return 1
+    if [ -e "$APP_DIR" ]; then mv -- "$APP_DIR" "$ROLLBACK_DIR/server.failed" || return 1; fi
+    mv -- "$PREV_SERVER" "$APP_DIR" || return 1
+    if [ -e "$PREV_VENV" ]; then
+      if [ -e "$VENV_DIR" ]; then mv -- "$VENV_DIR" "$ROLLBACK_DIR/venv.failed" || return 1; fi
+      mv -- "$PREV_VENV" "$VENV_DIR" || return 1
+    fi
+    if [ "$SNAPSHOT_READY" = true ]; then
+      update_snapshot restore || return 1
+    fi
   fi
-  restore_environment_file
-  write_systemd_service && install_control_scripts && install_cli_command && start_service && wait_for_health
+  start_service && wait_for_health "$PREVIOUS_VERSION"
+}
+
+check_health_response() {
+  if [ -f "$ROLLBACK_DIR/update_files.py" ]; then
+    "$PYTHON_BIN" -I -B "$ROLLBACK_DIR/update_files.py" health "$1"
+  else
+    # An older release selected for a fresh install predates the snapshot helper.
+    "$PYTHON_BIN" -I -B -c 'import json, sys
+body = json.load(sys.stdin)
+sys.exit(0 if body.get("status") == "ok" and body.get("version") == sys.argv[1] else 1)' "$1"
+  fi
 }
 
 wait_for_health() {
-  local deadline url
+  local deadline url response expected="${1:-}"
   url="http://127.0.0.1:$PORT_VALUE/api/health"
   log "waiting for service health on port $PORT_VALUE"
-  if ! command -v curl >/dev/null 2>&1; then
+  if ! command -v curl >/dev/null 2>&1 && [ -z "$expected" ]; then
     deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do
       if systemctl is-active --quiet "$SERVICE_NAME.service"; then
@@ -1105,8 +1157,10 @@ wait_for_health() {
   fi
   deadline=$((SECONDS + 120))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
-      return 0
+    if response="$(curl -fsS --noproxy '*' --max-time 3 "$url" 2>/dev/null)"; then
+      if [ -z "$expected" ]; then return 0; fi
+      if check_health_response "$expected" <<<"$response" 2>/dev/null &&
+        systemctl is-active --quiet "$SERVICE_NAME.service"; then return 0; fi
     fi
     sleep 1
   done
@@ -1131,10 +1185,12 @@ check_update_locks() {
 }
 
 install_control_scripts() {
+  local name
   log "installing persistent control scripts to $INSTALL_ROOT"
-  cp "$APP_DIR/install.sh" "$CONTROL_INSTALLER"
-  cp "$APP_DIR/uninstall.sh" "$CONTROL_UNINSTALLER"
-  chmod 0755 "$CONTROL_INSTALLER" "$CONTROL_UNINSTALLER"
+  for name in install.sh uninstall.sh; do
+    install -m 0755 "$APP_DIR/$name" "$ROLLBACK_DIR/$name.new"
+    mv -f -- "$ROLLBACK_DIR/$name.new" "$INSTALL_ROOT/$name"
+  done
 }
 
 install_cli_command() {
@@ -1314,18 +1370,19 @@ install_or_update() {
   prepare_next_tree "$source_dir" \
     || die "failed to prepare the new release; the running server was not touched"
 
-  stop_service_if_exists
+  prepare_switch
   activate_next_tree
-  backup_environment_file
   write_environment_file
   install_control_scripts
   install_cli_command
   write_systemd_service
-  if start_service && wait_for_health; then
-    ensure_firewall_port
+  if start_service && wait_for_health "$VERSION_VALUE"; then
     write_version_metadata "$source_dir"
+    ROLLBACK_ARMED=false
+    exec 7>&-
     configure_update_access
     cleanup_previous_release
+    ensure_firewall_port
     log "done"
     log "server URL: http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT_VALUE"
     log "config file: $ENV_FILE"
@@ -1333,10 +1390,7 @@ install_or_update() {
   fi
 
   service_log_tail >&2 || true
-  if rollback_update; then
-    die "health check failed; the previous release was restored and restarted. See: journalctl -u $SERVICE_NAME -n 100"
-  fi
-  die "update failed and the previous service could not be verified. See: journalctl -u $SERVICE_NAME -n 100"
+  die "service start or health check failed. See: journalctl -u $SERVICE_NAME -n 100"
 }
 
 uninstall_service() {

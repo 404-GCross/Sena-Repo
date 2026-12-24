@@ -6,7 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cli import operations, versions
+from cli import operations
+from services import versions
 
 
 class VersionDisplayTests(unittest.TestCase):

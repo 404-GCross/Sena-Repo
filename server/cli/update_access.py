@@ -11,8 +11,9 @@ import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
-from cli.common import DEFAULT_ENV_FILE, audit, echo, fail, in_docker, install_root, read_version_metadata
-from cli.versions import source_version
+from cli.common import audit, echo, fail
+from services.host_install import DEFAULT_ENV_FILE, in_docker, install_root, read_version_metadata
+from services.versions import source_version
 from config import load_config
 from services.server_update import (ACCESS_FILE, PENDING_FIRST, SOCKET, UpdateError, atomic_write,
                                     database, identity, installed, read_record)

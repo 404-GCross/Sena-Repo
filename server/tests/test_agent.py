@@ -32,7 +32,8 @@ from services.agent.inventory import (
     relative_path,
     InventoryStopped,
 )
-from services.agent.jobs import run_job, collect_inventory
+from services.agent.job_records import collect_inventory
+from services.agent.jobs import run_job
 from services.agent.providers import ModelClient, ModelError, tool_spec
 from services.agent.runtime import AgentBudget, AgentStopped, Runtime, object_schema
 from services.agent.settings import client_options, load_settings, save_settings
@@ -322,7 +323,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             mocked.assert_not_awaited()
 
     async def test_backup_omits_agent_secrets_and_disables_restored_config(self):
-        from cli.backup import build_payload, SCOPE_LIBRARY
+        from services.backup import SCOPE_LIBRARY
+        from services.backup.export import build_payload
 
         await self.configure(
             api_key="private-key", proxy_password="private-proxy-password"
@@ -561,7 +563,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 return []
 
             with (
-                patch("services.agent.jobs.inventory", side_effect=fake_inventory),
+                patch("services.agent.job_records.inventory", side_effect=fake_inventory),
                 patch.object(ModelClient, "turn", new_callable=AsyncMock) as model,
             ):
                 self.assertEqual(
@@ -724,7 +726,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     job = AgentJob(kind='game', actor_id=self.user_id,
                                    request={'root_ids': [root.id], 'clear_existing': clear})
                     s.add(job)
-                with self.assertLogs('services.agent.jobs', level='INFO') as logs:
+                with self.assertLogs('services.agent.discovery', level='INFO') as logs:
                     self.assertEqual(await run_job(job.id), 'completed')
                 self.assertTrue(any('skipped nested EXE backups' in line and 'count=2' in line for line in logs.output))
                 async with self.sessions() as s:
@@ -802,7 +804,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             patch(
                 "services.agent.metadata._build_scrapers", return_value=[FakeScraper()]
             ),
-            patch("scan_patches._steam_name_for_app_id", return_value="Steam中文名称"),
+            patch("services.patch_discovery.steam_name_for_app_id", return_value="Steam中文名称"),
         ):
             await run_job(job_id)
         async with self.sessions() as session:
@@ -1054,19 +1056,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_skipped_regular_scan_does_not_remain_pending(self):
         with (
-            patch.dict(roots._scan_state, {"status": "pending"}),
+            patch.dict(roots.scan_state, {"status": "pending"}),
             patch.object(roots, "_background_tasks", set()),
             patch.object(
                 roots,
-                "_run_scan",
+                "run_scan",
                 new_callable=AsyncMock,
                 return_value={"skipped": True},
             ),
         ):
             roots._bg_scan(self.config, [])
             await next(iter(roots._background_tasks))
-            self.assertEqual(roots._scan_state["status"], "failed")
-            self.assertIn("未启动", roots._scan_state["message"])
+            self.assertEqual(roots.scan_state["status"], "failed")
+            self.assertIn("未启动", roots.scan_state["message"])
 
     async def test_pending_agent_stop_is_idempotent_and_never_starts_model(self):
         async with self.sessions() as s:
@@ -1120,7 +1122,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         for status, key in [("cancelled", "same"), ("completed", "different")]:
             with (
                 self.subTest(status=status),
-                patch.dict(roots._scan_state, {"status": status, "run_id": key}),
+                patch.dict(roots.scan_state, {"status": status, "run_id": key}),
             ):
                 r = await self.client.post(
                     "/api/scrape/batch",
@@ -1156,13 +1158,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             return ScanResult(self.tmp.name)
 
         with (
-            patch.dict(roots._scan_state, {"status": "idle"}),
+            patch.dict(roots.scan_state, {"status": "idle"}),
             patch("services.importer.scan_root", side_effect=scan),
         ):
-            run = asyncio.create_task(roots._run_scan(self.config))
+            run = asyncio.create_task(roots.run_scan(self.config))
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                key = roots._scan_state["run_id"]
+                key = roots.scan_state["run_id"]
                 url = "/api/roots/scan-status/"
                 self.assertEqual(
                     (
@@ -1182,7 +1184,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 result = await run
             self.assertEqual(result["status"], "cancelled")
-            self.assertEqual(roots._scan_state["roots_completed"], 0)
+            self.assertEqual(roots.scan_state["roots_completed"], 0)
             async with self.sessions() as s:
                 self.assertFalse((await s.get(Game, game_id)).is_deleted)
 
@@ -1198,14 +1200,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             release.wait(4)
             return []
 
-        index = steam_patch._get_patch_index_dir(self.config)
+        index = steam_patch.get_patch_index_dir(self.config)
         index.mkdir(parents=True, exist_ok=True)
         path = index / "patches.json"
         path.write_text('{"patches":[{"file":"keep.zip","locked":true}]}')
         old = path.read_bytes()
         with (
-            patch.dict(steam_patch._patch_scan_state, {"status": "idle"}),
-            patch("scan_patches.scan_patches_dir", side_effect=scan),
+            patch.dict(steam_patch.patch_scan_state, {"status": "idle"}),
+            patch("services.patch_discovery.scan_patches_dir", side_effect=scan),
         ):
             task = asyncio.create_task(
                 self.client.post(
@@ -1214,7 +1216,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             )
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                key = steam_patch._patch_scan_state["run_id"]
+                key = steam_patch.patch_scan_state["run_id"]
                 r = await self.client.post(
                     f"/api/steam/scan-patches/{key}/stop", headers=self.headers
                 )

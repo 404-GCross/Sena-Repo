@@ -169,7 +169,10 @@ async def dispatch(args: argparse.Namespace) -> int:
     with write_lease() as idle:
         if not idle:
             raise CliError('服务端正在更新，请稍后再试', 2)
-        return await _dispatch_idle(args)
+        if args.command != 'update':
+            return await _dispatch_idle(args)
+    # The installer takes the exclusive side of this lease at cutover.
+    return await _dispatch_idle(args)
 
 
 async def _dispatch_idle(args: argparse.Namespace) -> int:

@@ -1,14 +1,14 @@
 """Diagnostic: dump shortcuts.vdf entries for comparison."""
 import os, sys
 
-_script_dir = os.path.dirname(os.path.abspath(__file__))
+_script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _vdf_path = os.path.join(_script_dir, "vdf")
 if os.path.isdir(_vdf_path):
     sys.path.insert(0, _script_dir)
 import vdf
 
 if len(sys.argv) < 3:
-    print("Usage: python dump_vdf.py <shortcuts.vdf path> <entry_name>")
+    print("Usage: python tools/dump_vdf.py <shortcuts.vdf path> <entry_name>")
     sys.exit(1)
 
 path = sys.argv[1]

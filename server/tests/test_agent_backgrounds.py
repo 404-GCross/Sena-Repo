@@ -15,7 +15,7 @@ from models.agent import AgentJob
 from models.game import Game
 from schemas.agent import AgentSettings
 from services.agent.backgrounds import ranked_backgrounds
-from services.agent.jobs import scrape_game
+from services.agent.game_jobs import scrape_game
 from services.agent.providers import ModelError
 from services.scraper.base import ScraperResult
 from services.scraper.nextmoe import _parse_work
@@ -74,7 +74,7 @@ class AgentBackgroundTests(unittest.IsolatedAsyncioTestCase):
             return self.result, 'Verified game'
 
         with patch('services.agent.metadata._build_scrapers', return_value=[self.source]), \
-             patch('services.agent.jobs.select_metadata', side_effect=select):
+             patch('services.agent.game_jobs.select_metadata', side_effect=select):
             await scrape_game(self.runtime, self.game, self.client)
 
     async def test_switching_preference_changes_actual_image_without_vision(self):

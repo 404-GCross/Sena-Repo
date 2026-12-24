@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cli import backup
+from services import backup
 from cli.common import CliError
 from utils import backup_limits as limits
 

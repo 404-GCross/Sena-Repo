@@ -126,7 +126,11 @@ def inventory(
 
 
 def archive_inventory(path: Path, limit=2500) -> list[dict]:
-    from api.steam_patch import _list_zip_entries, _parse_7z_slt, _seven_zip_executable
+    from services.patch_archive import (
+        list_zip_entries,
+        parse_7z_slt,
+        seven_zip_executable,
+    )
 
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
@@ -140,9 +144,9 @@ def archive_inventory(path: Path, limit=2500) -> list[dict]:
                 ):
                     raise ValueError("压缩包包含特殊文件")
                 relative_path(entry.filename.rstrip("/"))
-        tree, risks = _list_zip_entries(path)
+        tree, risks = list_zip_entries(path)
     else:
-        exe = _seven_zip_executable()
+        exe = seven_zip_executable()
         if not exe:
             raise ValueError("服务端未安装压缩包目录工具")
         listing = bounded_tool(
@@ -159,7 +163,7 @@ def archive_inventory(path: Path, limit=2500) -> list[dict]:
                 raise ValueError('压缩包包含链接或特殊文件')
             if field == 'Attributes' and ('Reparse' in value or 'L' in value.partition(' ')[0]):
                 raise ValueError('压缩包包含链接或特殊文件')
-        tree, risks = _parse_7z_slt(listing, path)
+        tree, risks = parse_7z_slt(listing, path)
     if len(tree) >= limit or any(r.get("level") in {"danger", "error"} for r in risks):
         raise ValueError("压缩包清单不完整或不安全")
     return tree
@@ -195,9 +199,9 @@ def archive_evidence(path: Path) -> dict:
                 if body:
                     text.append({"path": item.filename, "text": body})
     else:
-        from api.steam_patch import _seven_zip_executable
+        from services.patch_archive import seven_zip_executable
 
-        exe = _seven_zip_executable()
+        exe = seven_zip_executable()
         if exe:
             for entry in tree:
                 name = entry["path"]
@@ -266,6 +270,7 @@ async def inspect_file(root, source, item, settings):
             }
         return await asyncio.to_thread(archive_evidence, path)
     import tempfile
+
     import httpx
 
     limit = settings.remote_archive_mb * 1024 * 1024

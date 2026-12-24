@@ -18,7 +18,9 @@ from models.agent import AgentJob, AgentResult
 from models.game import Game, GameVersion, PlatformCategory, PlatformCategoryRule
 from models.root_directory import RootDirectory
 from schemas.agent import AgentSettings
-from services.agent.jobs import discovery_batches, discovery_digest, legacy_game_digest, scrape_game, start_item
+from services.agent.discovery import discovery_batches, discovery_digest
+from services.agent.game_jobs import scrape_game
+from services.agent.job_records import legacy_game_digest, start_item
 from services.agent.covers import CoverAsset, CoverDecision, PREVIOUS_COVER_POLICY_VERSION
 from services.agent.cover_history import CoverHistory
 from services.agent.game_scan import GameScanState
@@ -118,7 +120,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_configuration_pause_blocks_all_stages_until_probe_or_revision(self):
         self.error = ModelHTTPError(400, 'chat', 'model_not_found', 'fixture')
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             first, row = await self.scan()
             self.assertEqual(first.job.calls, 1)
             self.assertFalse(row.data['scan_state']['bad_requests'])
@@ -132,7 +134,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater((await self.scan())[0].job.calls, 0)
 
     async def test_temporary_failures_obey_retry_after_and_count_only_real_attempts(self):
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             self.error = ModelHTTPError(429, 'chat', 'rate_limit_exceeded', 'fixture', 120)
             self.assertEqual((await self.scan())[0].job.calls, 1)
             self.assertEqual((await self.scan())[0].job.calls, 0)
@@ -146,7 +148,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
         self.game.bg_path = None
         await self.session.commit()
         now = int(time.time())
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             for days in [1, 3, 7, 30, 30]:
                 with patch('services.agent.game_scan.time.time', return_value=now):
                     runtime, row = await self.scan()
@@ -198,7 +200,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_400s_defer_only_bad_item_and_do_not_run_fallback_again(self):
         self.error = ModelHTTPError(400, 'chat', 'invalid_request_error', '工具调用无效')
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock) as fallback:
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock) as fallback:
             await self.scan()
             await self.scan()
             runtime, row = await self.scan()
@@ -216,7 +218,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status, 'cached')
 
     async def test_non_400_breaks_streak_and_changed_config_or_expiry_retries(self):
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             for code in (400, 429, 400, 503, 400, 400):
                 self.error = ModelHTTPError(code, 'chat', 'fixture', 'fixture')
                 runtime, _ = await self.scan()
@@ -231,7 +233,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_artwork_waits_then_only_checks_bound_edition(self):
         self.game.cover_path = None
         await self.session.commit()
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             await self.scan()
             calls = self.calls['metadata']
             self.source.search.reset_mock()
@@ -289,7 +291,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_only_retry_writes_verified_bytes_without_touching_text_or_background(self):
         self.game.cover_path = None
         await self.session.commit()
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             await self.scan()
         calls = self.calls['metadata']
         candidate = ScraperResult(source_name='steam', source_id='42', title='Changed upstream title',
@@ -314,7 +316,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
         self.game.cover_path = None
         await self.session.commit()
         with patch('services.agent.game_scan.COVER_POLICY_VERSION', PREVIOUS_COVER_POLICY_VERSION), \
-             patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock):
+             patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock):
             runtime, previous = await self.scan()
         self.assertGreater(previous.data['scan_state']['cover']['retry_at'], time.time())
         metadata_calls = self.calls['metadata']
@@ -374,7 +376,7 @@ class IncrementalScanTests(unittest.IsolatedAsyncioTestCase):
         self.game.steam_id = self.game.cover_path = None
         self.source.search.return_value = []
         await self.session.commit()
-        with patch('services.agent.jobs.scrape_single_game', new_callable=AsyncMock), \
+        with patch('services.agent.game_jobs.scrape_single_game', new_callable=AsyncMock), \
              patch('services.agent.covers.CoverChecker.choose', new_callable=AsyncMock) as covers:
             for _ in range(2):
                 runtime, record = await self.scan()

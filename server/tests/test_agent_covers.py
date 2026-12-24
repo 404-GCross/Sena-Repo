@@ -19,7 +19,7 @@ from schemas.agent import AgentSettings
 from services.agent.covers import CoverAsset, CoverChecker
 from services.agent.cover_history import CoverHistory
 from services.agent.images import image_preview
-from services.agent.jobs import scrape_game
+from services.agent.game_jobs import scrape_game
 from services.agent.metadata import Catalog, select_metadata
 from services.agent.providers import ModelError
 from services.agent.runtime import AgentBudget, AgentStopped
@@ -785,11 +785,11 @@ class AgentCoverApplyTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("services.agent.metadata._build_scrapers", return_value=[]),
             patch(
-                "services.agent.jobs.select_metadata",
+                "services.agent.game_jobs.select_metadata",
                 side_effect=ModelError("Unavailable"),
             ),
             patch(
-                "services.agent.jobs.scrape_single_game", new_callable=AsyncMock
+                "services.agent.game_jobs.scrape_single_game", new_callable=AsyncMock
             ) as fallback,
         ):
             await scrape_game(runtime, self.game, self.client)
@@ -831,7 +831,7 @@ class AgentCoverApplyTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("services.agent.metadata._build_scrapers", return_value=[source]),
             patch(
-                "services.agent.jobs.select_metadata", side_effect=metadata
+                "services.agent.game_jobs.select_metadata", side_effect=metadata
             ) as select_metadata,
             patch(
                 "services.scraper.orchestrator._download_cover", new_callable=AsyncMock

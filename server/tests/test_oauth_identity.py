@@ -509,7 +509,8 @@ class OAuthIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.api.get("/api/auth/users", headers=self.auth)).status_code, 401)
 
     async def test_pending_and_bound_ids_survive_backup_restore(self):
-        from cli.backup import _export_accounts, _restore_user_bindings
+        from services.backup.export import _export_accounts
+        from services.backup.accounts import _restore_user_bindings
 
         async with self.sessions() as session:
             session.add(UserOAuthBinding(user_id=self.user_id, provider="hikarinagi", oauth_user_id=456))

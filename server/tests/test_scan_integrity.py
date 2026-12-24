@@ -122,8 +122,8 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             patch.object(config, "_cached_config", self.cfg),
             patch.object(database, "_engine", self.engine),
             patch.object(database, "_session_factory", self.sessions),
-            patch.dict(roots._scan_state, {"status": "idle"}),
-            patch.dict(steam_patch._patch_scan_state, {"status": "idle"}),
+            patch.dict(roots.scan_state, {"status": "idle"}),
+            patch.dict(steam_patch.patch_scan_state, {"status": "idle"}),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -162,15 +162,15 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
         for create in (False, True):
             if create:
                 directory.mkdir()
-            result = await roots._run_scan(self.cfg, [rid])
+            result = await roots.run_scan(self.cfg, [rid])
             self.assertEqual(result["failed_roots"], [rid])
             self.assertEqual(await self.visible(), before)
-            self.assertEqual(roots._scan_state["empty_roots"], [rid] if create else [])
+            self.assertEqual(roots.scan_state["empty_roots"], [rid] if create else [])
         directory.rmdir()
         (self.path / "unmounted").rename(directory)
         (directory / "a.zip").unlink()
         (directory / "new.zip").touch()
-        await roots._run_scan(self.cfg, [rid])
+        await roots.run_scan(self.cfg, [rid])
         visible = await self.visible()
         self.assertEqual(len(visible), 2)
         self.assertEqual(len(set(visible) & set(before)), 1)
@@ -179,7 +179,7 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
         rid, directory = await self.seed()
         for f in directory.iterdir():
             f.unlink()
-        result = await roots._run_scan(self.cfg, [rid])
+        result = await roots.run_scan(self.cfg, [rid])
         self.assertEqual(result["status"], "failed")
         async with self.sessions() as s:
             with self.assertRaises(HTTPException):
@@ -192,13 +192,13 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
                 User(id=1),
                 s,
                 confirm_empty=True,
-                after_run=roots._scan_state["run_id"],
+                after_run=roots.scan_state["run_id"],
             )
             await next(iter(roots._background_tasks))
         self.assertEqual(len(await self.visible()), 2)
         directory.mkdir()
-        await roots._run_scan(self.cfg, [rid])
-        key = roots._scan_state["run_id"]
+        await roots.run_scan(self.cfg, [rid])
+        key = roots.scan_state["run_id"]
         async with self.sessions() as s:
             await roots.refresh_root(
                 rid, User(id=1), s, confirm_empty=True, after_run=key
@@ -221,7 +221,7 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             return real_iterdir(path)
 
         with patch.object(Path, "iterdir", listing):
-            result = await roots._run_scan(self.cfg, [rid])
+            result = await roots.run_scan(self.cfg, [rid])
             self.assertEqual(result["failed_roots"], [rid])
         self.assertEqual(await self.visible(), before)
         source = object.__new__(OpenListFileSource)
@@ -244,7 +244,7 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             s.add(old)
             await s.commit()
             with patch("services.importer.adapter_from_source", return_value=source):
-                result = await roots._run_scan(self.cfg, [root.id])
+                result = await roots.run_scan(self.cfg, [root.id])
                 self.assertEqual(result["failed_roots"], [root.id])
             await s.refresh(old)
             self.assertFalse(old.is_deleted)
@@ -259,7 +259,7 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             s.add(root)
             await s.commit()
             other = root.id
-        resp = await roots._run_scan(self.cfg, [rid, other], clear_existing=True)
+        resp = await roots.run_scan(self.cfg, [rid, other], clear_existing=True)
         self.assertEqual(resp["status"], "failed")
         self.assertEqual(before, await self.visible())
         (self.path / "other").mkdir()
@@ -272,8 +272,8 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
                 raise OSError("fixture write failed")
             return await import_from_root(key, cfg, s, **kw)
 
-        with patch("api.roots.import_from_root", side_effect=mixed):
-            resp = await roots._run_scan(self.cfg, [rid, other], clear_existing=True)
+        with patch("services.root_scan.import_from_root", side_effect=mixed):
+            resp = await roots.run_scan(self.cfg, [rid, other], clear_existing=True)
         self.assertEqual(resp["failed_roots"], [rid])
         async with self.sessions() as s:
             names = set(await s.scalars(select(Game.name)))
@@ -281,7 +281,7 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len((await s.scalars(select(GameVersion))).all()), 3)
 
     async def test_patch_all_modes_keep_bytes_until_every_root_verified(self):
-        index = steam_patch._get_patch_index_dir(self.cfg)
+        index = steam_patch.get_patch_index_dir(self.cfg)
         index.mkdir()
         f = index / "patches.json"
         old = b'{"patches":[{"file":"keep.zip", "locked":true,"manifest_status":"confirmed"}]}'
@@ -301,8 +301,8 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             for invalid in (b"{", b"{}", b'{"patches":[{}]}'):
                 f.write_bytes(invalid)
                 with (
-                    patch("scan_patches._guess_app_id", return_value=None),
-                    patch("scan_patches._enrich_identity", return_value=(None, "")),
+                    patch("services.patch_discovery.guess_app_id", return_value=None),
+                    patch("services.patch_discovery.enrich_identity", return_value=(None, "")),
                 ):
                     with self.assertRaises(HTTPException):
                         await steam_patch.scan_patches_endpoint("reset", None, s)
@@ -317,15 +317,15 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(f.read_bytes(), old)
             (self.path / "absent").mkdir()
             with (
-                patch("scan_patches._guess_app_id", return_value=None),
-                patch("scan_patches._enrich_identity", return_value=(None, "")),
+                patch("services.patch_discovery.guess_app_id", return_value=None),
+                patch("services.patch_discovery.enrich_identity", return_value=(None, "")),
             ):
                 await steam_patch.scan_patches_endpoint("merge", None, s)
             self.assertEqual(f.with_suffix(".last-good.json").read_bytes(), old)
             self.assertTrue(json.loads(f.read_bytes())["patches"][0]["locked"])
 
     async def test_confirm_empty_patch_root_does_not_clear_another_roots_rules(self):
-        index = steam_patch._get_patch_index_dir(self.cfg)
+        index = steam_patch.get_patch_index_dir(self.cfg)
         index.mkdir()
         directory = Path(self.cfg.patch_dir)
         directory.mkdir()
@@ -341,8 +341,8 @@ class ScanIntegrity(unittest.IsolatedAsyncioTestCase):
             s.add(SteamPatchRoot(path=str(other), source_type="local"))
             await s.commit()
             with (
-                patch("scan_patches._guess_app_id", return_value=None),
-                patch("scan_patches._enrich_identity", return_value=(None, "")),
+                patch("services.patch_discovery.guess_app_id", return_value=None),
+                patch("services.patch_discovery.enrich_identity", return_value=(None, "")),
             ):
                 with self.assertRaises(HTTPException) as err:
                     await steam_patch.scan_patches_endpoint("merge", None, s)

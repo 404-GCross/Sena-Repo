@@ -9,12 +9,11 @@ import os
 import secrets
 import shutil
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 
 if __name__ == '__main__':
@@ -22,16 +21,15 @@ if __name__ == '__main__':
 
 import httpx
 
-from cli.common import DEFAULT_ENV_FILE, install_root, mirror_candidates, read_version_metadata
-from cli.versions import installed_version, project_version
+from services.host_install import DEFAULT_ENV_FILE, install_root, mirror_candidates, read_version_metadata
+from services.versions import installed_version, project_version
 from services import server_update as updates
 from services.server_update import LocalRequest, UpdateError, atomic_write
+from services.update_files import CONFIG_FILES, copy_database, healthy
 from utils.process_lock import process_lock, scan_lock_path
 
 logger = logging.getLogger('sena.updater')
 SERVICE = 'sena-repo.service'
-CONFIG_FILES = ('.secrets_key', 'scraper_config.json', 'scan_settings.json', 'backup_settings.json',
-                'config.yaml', 'steam_patch_index/patches.json')
 STAGES = {
     'check': '核实部署权限、版本和运行任务', 'backup': '创建并校验更新前备份',
     'download': '下载并核对目标提交', 'prepare': '准备新版本和运行环境',
@@ -121,10 +119,7 @@ def snapshot(root: Path, data: Path, folder: Path, env: Path) -> None:
 
 
 def save_database(data: Path, folder: Path) -> None:
-    with updates.database(data) as db, closing(sqlite3.connect(folder / 'sena_repo.db')) as copy:
-        db.backup(copy)
-        if copy.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
-            raise UpdateError('数据库快照未通过完整性检查')
+    copy_database(data / 'sena_repo.db', folder / 'sena_repo.db')
 
 
 def restore(folder: Path, root: Path, data: Path, env: Path) -> None:
@@ -145,10 +140,7 @@ def restore(folder: Path, root: Path, data: Path, env: Path) -> None:
     db_path = data / 'sena_repo.db'
     if db_path.is_symlink():
         raise UpdateError('数据库路径异常，请手动恢复')
-    with closing(sqlite3.connect(folder / 'sena_repo.db')) as source, closing(sqlite3.connect(db_path)) as db:
-        source.backup(db)
-        if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
-            raise UpdateError('恢复后的数据库未通过校验')
+    copy_database(folder / 'sena_repo.db', db_path)
 
 
 def control(action: str) -> None:
@@ -162,7 +154,7 @@ def wait_ready(version: str) -> None:
         while time.monotonic() < deadline:
             try:
                 status = client.get(f'http://127.0.0.1:{port}/api/health').raise_for_status().json()
-                if isinstance(status, dict) and status.get('status') == 'ok' and status.get('version') == version:
+                if healthy(status, version):
                     control('is-active')
                     return
             except (httpx.HTTPError, ValueError, subprocess.SubprocessError):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class GameVersionOut(BaseModel):
@@ -78,15 +78,6 @@ class GameDetail(BaseModel):
     tags: list["TagOut"] = []
 
     model_config = {"from_attributes": True}
-
-
-class GameSearchParams(BaseModel):
-    q: str | None = None
-    tag: str | None = None
-    platform: str | None = None
-    root_id: int | None = None
-    page: int = Field(default=1, ge=1)
-    page_size: int = Field(default=50, ge=1, le=200)
 
 
 # Nested TagOut for GameDetail

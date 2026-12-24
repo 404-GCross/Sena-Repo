@@ -12,8 +12,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.responses import JSONResponse
 
 from api.auth import require_admin, require_request_session
-from cli.common import read_version_metadata
-from cli.versions import installed_version
+from services.host_install import read_version_metadata
+from services.versions import installed_version
 from config import load_config
 from models.user import User
 from services import server_update as updates

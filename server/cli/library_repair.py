@@ -5,25 +5,24 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-from sqlalchemy import select, text
-
 import database
-from cli import backup
 from cli.common import audit, echo, fail, load_environment_file
 from config import load_config
 from models.agent import AgentJob
 from models.scrape_job import ACTIVE_SCRAPE, ScrapeJob
+from services.backup import common, journal
 from services.library_repair import apply_plan, preview_id, repair_plan
+from sqlalchemy import select, text
 from utils.process_lock import process_lock, scan_lock_path
 
 
 def repair_snapshot(config, media):
-    directory = backup._private_directory(backup.backups_root(config) / 'library-repair')
-    target = directory / backup.backup_file_name('.zip', 'pre-repair')
+    directory = common.private_directory(common.backups_root(config) / 'library-repair')
+    target = directory / common.backup_file_name('.zip', 'pre-repair')
     # A portable library export omits historical job IDs and model request records.
-    with backup.staged_backup(target) as staged, tempfile.TemporaryDirectory(dir=directory) as work:
+    with common.staged_backup(target) as staged, tempfile.TemporaryDirectory(dir=directory) as work:
         snapshot = Path(work) / 'sena_repo.db'
-        backup._snapshot_database(config, snapshot)
+        journal.snapshot_database(config, snapshot)
         with zipfile.ZipFile(staged, 'w') as archive:
             archive.write(snapshot, snapshot.name)
             for kind, name in sorted(media):
@@ -40,7 +39,7 @@ def repair_snapshot(config, media):
 async def cmd_repair(args):
     load_environment_file()
     config = load_config()
-    if not backup._database_path(config).is_file():
+    if not journal.database_path(config).is_file():
         fail('未找到服务端数据库，请先检查数据目录')
     database.init_database(config)
     with process_lock(scan_lock_path(config.data_path), blocking=False) as idle:

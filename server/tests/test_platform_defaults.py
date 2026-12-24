@@ -11,13 +11,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import config
 import database
 from api import games, platforms
-from cli import backup
+from services.backup import export as backup_export
+from services.backup import library as backup_library
 from models.agent import AgentJob
 from models.game import Game, GameVersion, PlatformCategory, PlatformCategoryRule
 from models.root_directory import RootDirectory
 from models.user import User
 from schemas.agent import AgentSettings
-from services.agent.jobs import scrape_game
+from services.agent.game_jobs import scrape_game
 from services.file_source import FileEntry
 from services.importer import import_from_root
 from services.platforms import load_platform_rules
@@ -355,9 +356,9 @@ class PlatformDefaultsTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("services.agent.metadata._build_scrapers", return_value=[]),
                 patch(
-                    "services.agent.jobs.select_metadata", side_effect=select_metadata
+                    "services.agent.game_jobs.select_metadata", side_effect=select_metadata
                 ),
-                patch("services.agent.jobs._apply_result", new_callable=AsyncMock),
+                patch("services.agent.game_jobs._apply_result", new_callable=AsyncMock),
             ):
                 await scrape_game(runtime, game, None)
                 self.assertEqual(
@@ -402,9 +403,9 @@ class PlatformDefaultsTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("services.agent.metadata._build_scrapers", return_value=[]),
                 patch(
-                    "services.agent.jobs.select_metadata", side_effect=select_metadata
+                    "services.agent.game_jobs.select_metadata", side_effect=select_metadata
                 ),
-                patch("services.agent.jobs._apply_result", side_effect=apply),
+                patch("services.agent.game_jobs._apply_result", side_effect=apply),
             ):
                 await scrape_game(runtime, game, None)
             await session.refresh(versions[0])
@@ -417,8 +418,8 @@ class PlatformDefaultsTests(unittest.IsolatedAsyncioTestCase):
             _, versions = await self.seed_game(
                 session, [("PC", True), ("PC", False), ("PC", True)]
             )
-            library = await backup._export_library(session)
-            library["platform_categories"] = await backup._export_platform_categories(
+            library = await backup_export._export_library(session)
+            library["platform_categories"] = await backup_export._export_platform_categories(
                 session
             )
             self.assertEqual(
@@ -429,7 +430,7 @@ class PlatformDefaultsTests(unittest.IsolatedAsyncioTestCase):
             library["platform_categories"].append(
                 {"name": "未分类", "is_system": True, "rules": []}
             )
-            await backup.import_library(
+            await backup_library.import_library(
                 self.config,
                 session,
                 library,

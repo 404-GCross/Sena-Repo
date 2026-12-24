@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import config
 import database
 from api import setup
-from cli import backup
+from services import backup
+from services.backup import journal as backup_journal
+from services.backup import restore as backup_restore
 from cli.common import CliError
 from models.user import User
 from utils import backup_limits as limits
@@ -108,7 +110,7 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(entered.wait(), 2)
             await self.initialize()
             original_settings = (self.root / "config.yaml").read_bytes()
-            with patch.object(backup._RestoreJournal, "begin") as journal:
+            with patch.object(backup_journal._RestoreJournal, "begin") as journal:
                 release.set()
                 with self.assertRaises(HTTPException) as rejected:
                     await task
@@ -156,7 +158,7 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_restore_rechecks_before_journal_and_media(self):
         await self.initialize()
         path, payload = self.make_archive(images=True)
-        with patch.object(backup._RestoreJournal, "begin") as journal:
+        with patch.object(backup_journal._RestoreJournal, "begin") as journal:
             with self.assertRaises(backup.SetupAlreadyInitialized):
                 await backup.apply_restore(self.config, path, payload,
                     scope=backup.SCOPE_ALL, mode=backup.MODE_MERGE,
@@ -179,7 +181,7 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_low_disk_is_rejected_before_snapshot(self):
         path, payload = self.make_archive()
         with patch.object(limits, "check_restore_space", side_effect=limits.BackupLimitError("no space")):
-            with patch.object(backup._RestoreJournal, "begin") as journal:
+            with patch.object(backup_journal._RestoreJournal, "begin") as journal:
                 with self.assertRaises(CliError):
                     await backup.apply_restore(self.config, path, payload,
                         scope=backup.SCOPE_ALL, mode=backup.MODE_MERGE,
@@ -198,7 +200,7 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
             return original(archive, name, destination, limit, budget)
 
         with patch.object(limits, "copy_zip_entry", side_effect=fail_second), patch.object(
-            backup, "_restore_database", side_effect=AssertionError("uncommitted DB must not be restored")
+            backup_journal, "_restore_database", side_effect=AssertionError("uncommitted DB must not be restored")
         ):
             with self.assertRaises(CliError):
                 await backup.apply_restore(self.config, path, payload,
@@ -221,7 +223,7 @@ class SetupSecurityTests(unittest.IsolatedAsyncioTestCase):
             release.wait(3)
             finished.set()
 
-        task = asyncio.create_task(backup._restore_thread(writer))
+        task = asyncio.create_task(backup_restore._restore_thread(writer))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
         await asyncio.sleep(0)

@@ -493,9 +493,3 @@ async def create_tables():
             async with AsyncSession(bind=conn) as session:
                 await reconcile_library(session, roots)
                 await session.commit()
-
-
-async def get_engine():
-    if _engine is None:
-        raise RuntimeError("Database not initialized.")
-    return _engine

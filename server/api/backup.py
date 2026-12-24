@@ -12,17 +12,16 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from api.auth import require_admin
+from config import load_config
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
-
-from api.auth import require_admin
-from cli import backup as backup_cli
-from cli.common import CliError
-from config import load_config
 from models.user import User
-from utils.log_redaction import redact_exception
+from pydantic import BaseModel
+from services import backup
 from utils import backup_limits
+from utils.log_redaction import redact_exception
+from utils.operation_error import OperationError
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +40,7 @@ def _backup_source(name: str) -> str:
 
 
 def _backups_root() -> Path:
-    return backup_cli.backups_root(load_config())
+    return backup.backups_root(load_config())
 
 
 def _is_backup_file(path: Path) -> bool:
@@ -99,7 +98,7 @@ async def list_backups(user: User = Depends(require_admin)):
 
 
 class ExportRequest(BaseModel):
-    scope: str = backup_cli.SCOPE_ALL  # all | library | patch
+    scope: str = backup.SCOPE_ALL  # all | library | patch
     include_media: bool = True
 
 
@@ -107,13 +106,13 @@ class ExportRequest(BaseModel):
 async def export_backup(body: ExportRequest, user: User = Depends(require_admin)):
     """Create a backup archive on the server; the client downloads it afterwards."""
     config = load_config()
-    scope = (body.scope or backup_cli.SCOPE_ALL).strip().lower()
-    if scope not in backup_cli.EXPORT_SCOPES:
+    scope = (body.scope or backup.SCOPE_ALL).strip().lower()
+    if scope not in backup.EXPORT_SCOPES:
         raise HTTPException(status_code=400, detail="未知的备份范围")
     # Media only exists in the library part of a backup.
-    include_media = body.include_media and scope != backup_cli.SCOPE_PATCH
+    include_media = body.include_media and scope != backup.SCOPE_PATCH
     suffix = ".zip" if include_media else ".json"
-    output = backup_cli.new_backup_path(config, suffix, scope)
+    output = backup.new_backup_path(config, suffix, scope)
 
     logger.info(
         "Backup export started: actor_id=%s scope=%s media=%s",
@@ -122,11 +121,11 @@ async def export_backup(body: ExportRequest, user: User = Depends(require_admin)
         include_media,
     )
     try:
-        payload, media = await backup_cli.prepare_backup(config, scope, include_media)
+        payload, media = await backup.prepare_backup(config, scope, include_media)
         await asyncio.to_thread(
-            backup_cli.write_backup, output, payload, media, include_media=include_media
+            backup.write_backup, output, payload, media, include_media=include_media
         )
-    except (CliError, backup_limits.BackupLimitError) as exc:
+    except (OperationError, backup_limits.BackupLimitError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     library = payload["library"]
@@ -179,16 +178,16 @@ async def store_uploaded_backup(file: UploadFile, destination: Path):
              else backup_limits.MAX_ARCHIVE_BYTES)
     size = 0
     try:
-        with backup_cli.staged_backup(destination) as tmp:
+        with backup.staged_backup(destination) as tmp:
             with tmp.open("wb") as handle:
                 while chunk := await file.read(1024 * 1024):
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(status_code=413, detail="备份文件大小超过限制")
                     handle.write(chunk)
-            payload = backup_cli.normalise_payload(backup_cli.read_backup_payload(tmp))
+            payload = backup.normalise_payload(backup.read_backup_payload(tmp))
         return size, payload
-    except CliError as exc:
+    except OperationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail="备份文件写入失败") from exc
@@ -201,17 +200,17 @@ async def store_uploaded_backup(file: UploadFile, destination: Path):
 @router.post("/import")
 async def import_backup(
     file: UploadFile = File(...),
-    scope: str = Form(backup_cli.SCOPE_ALL),
-    mode: str = Form(backup_cli.MODE_MERGE),
-    media_policy: str = Form(backup_cli.MEDIA_SKIP),
+    scope: str = Form(backup.SCOPE_ALL),
+    mode: str = Form(backup.MODE_MERGE),
+    media_policy: str = Form(backup.MEDIA_SKIP),
     user: User = Depends(require_admin),
 ):
     """Restore a backup archive uploaded from the client."""
-    if scope not in {backup_cli.SCOPE_ALL, backup_cli.SCOPE_PATCH, backup_cli.SCOPE_LIBRARY}:
+    if scope not in {backup.SCOPE_ALL, backup.SCOPE_PATCH, backup.SCOPE_LIBRARY}:
         raise HTTPException(status_code=400, detail="未知的恢复范围")
-    if mode not in {backup_cli.MODE_MERGE, backup_cli.MODE_REPLACE}:
+    if mode not in {backup.MODE_MERGE, backup.MODE_REPLACE}:
         raise HTTPException(status_code=400, detail="未知的恢复方式")
-    if media_policy not in {backup_cli.MEDIA_SKIP, backup_cli.MEDIA_OVERWRITE}:
+    if media_policy not in {backup.MEDIA_SKIP, backup.MEDIA_OVERWRITE}:
         raise HTTPException(status_code=400, detail="未知的同名文件策略")
 
     suffix = Path(file.filename or "backup.zip").suffix.lower() or ".zip"
@@ -220,16 +219,16 @@ async def import_backup(
 
     config = load_config()
     stored = _backups_root() / (
-        f"uploaded-{backup_cli.utc_timestamp()}-{user.id}-{secrets.token_hex(3)}{suffix}"
+        f"uploaded-{backup.utc_timestamp()}-{user.id}-{secrets.token_hex(3)}{suffix}"
     )
     size, payload = await store_uploaded_backup(file, stored)
 
     try:
-        result = await backup_cli.apply_restore(
+        result = await backup.apply_restore(
             config, stored, payload,
             scope=scope, mode=mode, media_policy=media_policy,
         )
-    except (CliError, backup_limits.BackupLimitError) as exc:
+    except (OperationError, backup_limits.BackupLimitError) as exc:
         stored.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

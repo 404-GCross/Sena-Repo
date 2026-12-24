@@ -9,26 +9,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from api.auth import require_admin
 from config import load_config
 from database import get_session
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from models.agent import AgentJob, AgentResult
 from models.user import User
 from schemas.agent import AgentRequest, AgentSettings, IgnoreResults
-from services.agent.jobs import launch
-from services.agent.results import REVIEW_STATUSES, item_index, item_page, public_result_data
-from services.agent.providers import ModelClient, ModelError, tool_spec
 from services.agent.inventory import archive_inventory
+from services.agent.jobs import launch
 from services.agent.patch_alignment import PatchInventories, copy_candidate, file_digest
-from services.agent.runtime import set_model_pause, object_schema
+from services.agent.providers import ModelClient, ModelError, tool_spec
+from services.agent.results import (
+    REVIEW_STATUSES,
+    item_index,
+    item_page,
+    public_result_data,
+)
+from services.agent.runtime import object_schema, set_model_pause
 from services.agent.settings import load_settings, public_settings, save_settings
 from services.task_stop import signal_stop
-from utils.process_lock import process_lock
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from utils.log_redaction import redact_text
+from utils.process_lock import process_lock
 
 logger = logging.getLogger(__name__)
 
@@ -114,19 +118,19 @@ async def configure_local_patch(
 
 
 async def _configure_patch(key, body, session, diagnostics):
-    from api import steam_patch as patches
+    from services import patch_records as patches
 
     settings = await configured(session)
-    index = patches._get_patch_index_dir()
-    record = patches._find_patch_entry(index, key)
-    if record is None or key != patches._make_patch_id(record):
+    index = patches.get_patch_index_dir()
+    record = patches.find_patch_entry(index, key)
+    if record is None or key != patches.make_patch_id(record):
         raise HTTPException(404, "未找到对应的补丁条目，请刷新补丁索引")
     if str(record.get("app_id")) != body.app_id:
         raise HTTPException(409, "游戏 AppID 尚未确认或已变化，请手动配置")
     if (
         record.get("locked")
         or record.get("metadata_locked")
-        or patches._manifest_status(record) == "confirmed"
+        or patches.manifest_status(record) == "confirmed"
     ):
         raise HTTPException(409, "已有规则或补丁已锁定，已保留原配置")
     local_path = None
@@ -134,8 +138,8 @@ async def _configure_patch(key, body, session, diagnostics):
     digest = body.sha256
     diagnostics["stage"] = "archive_inventory"
     if (record.get("source_type") or "local") == "local":
-        local_path = await patches._local_patch_file_from_entry(
-            record, patches._get_patches_dir(), session
+        local_path = await patches.local_patch_file_from_entry(
+            record, patches.get_patches_dir(), session
         )
         if local_path is None:
             raise HTTPException(404, "服务端本地补丁不存在或不在已配置的来源目录内")
@@ -223,10 +227,10 @@ async def _configure_patch(key, body, session, diagnostics):
         except OSError:
             raise HTTPException(409, "服务端补丁文件已移除，请刷新") from None
     current, _ = await load_settings(session)
-    if not current.enabled or patches._find_patch_entry(index, key) != record:
+    if not current.enabled or patches.find_patch_entry(index, key) != record:
         raise HTTPException(409, "分析期间配置已变化，请刷新")
     values = {k: candidate[k] for k in ("patch_dir", "target_dir")}
-    patches._update_patch_record(
+    patches.update_patch_record(
         index,
         key,
         {
@@ -303,13 +307,13 @@ def job_out(job):
 
 async def create_job(body, actor_id, session):
     await configured(session)
-    from api.roots import _scan_active
+    from services.root_scan import scan_active
 
-    if _scan_active():
+    if scan_active():
         raise HTTPException(409, "扫描正在运行，请结束后再启动智能体任务")
     if body.clear_existing:
-        from models.scrape_job import ACTIVE_SCRAPE, ScrapeJob
         from models.root_directory import RootDirectory
+        from models.scrape_job import ACTIVE_SCRAPE, ScrapeJob
 
         roots = select(RootDirectory.id)
         if body.root_ids:

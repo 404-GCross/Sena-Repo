@@ -10,22 +10,20 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-
 from config import load_config
 from database import create_tables, init_database
-from utils.log_redaction import redact_exception
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from services.steam_names import SteamNameResolver
+from utils.log_redaction import redact_exception
 
 _initial_scan_tasks: set[asyncio.Task] = set()
 
 
 async def _fail_interrupted_scrape_jobs(logger):
-    from sqlalchemy import select
-
     from database import get_session
     from models.scrape_job import ACTIVE_SCRAPE, JobStatus, ScrapeJob
+    from sqlalchemy import select
 
     async for session in get_session():
         result = await session.execute(
@@ -62,8 +60,8 @@ async def _auto_scan_task(config, logger):
     while True:
         await asyncio.sleep(300)  # check every 5 minutes
         try:
-            from api.settings import _load_scan_settings
-            _load_scan_settings(config)
+            from services.scan_settings import load_scan_settings
+            load_scan_settings(config)
             if not getattr(config, "_auto_scan", False):
                 continue
             # Check if enough time has passed since last scan
@@ -99,7 +97,7 @@ async def _auto_backup_task(config, logger):
                     ).timestamp()
                     sched.save_backup_settings(config, settings)
                 elif sched.is_due(settings, now):
-                    from cli.backup import run_auto_backup
+                    from services.backup import run_auto_backup
 
                     result = await run_auto_backup(config)
                     if result.get("skipped"):
@@ -138,7 +136,7 @@ async def lifespan(app: FastAPI):
     configure_logging("server", config.data_path)
     logger = logging.getLogger("sena-repo")
     logger.info("Starting Sena Repo server...")
-    from cli.backup import backup_dir
+    from services.backup import backup_dir
 
     if (Path(config.data_path) / "backups").is_dir():
         try:
@@ -173,20 +171,20 @@ async def lifespan(app: FastAPI):
 
     # Auto-scan on first start if roots exist but no games yet
     try:
-        from sqlalchemy import select, func
         from database import get_session as _get_session
         from models.game import Game
         from models.root_directory import RootDirectory
+        from sqlalchemy import func, select
         async for _s in _get_session():
             root_count = (await _s.execute(select(func.count()).select_from(RootDirectory))).scalar()
             game_count = (await _s.execute(select(func.count()).select_from(Game).where(Game.is_deleted == False))).scalar()
             if root_count > 0 and game_count == 0:
                 logger.info(f"Found {root_count} roots, 0 games — triggering initial scan")
-                from api.roots import _run_scan
+                from services.root_scan import run_scan
 
                 async def _initial_scan():
                     try:
-                        stats = await _run_scan(config)
+                        stats = await run_scan(config)
                         logger.info(
                             "Initial scan complete: %s games",
                             stats.get("total_games", 0),
@@ -204,8 +202,8 @@ async def lifespan(app: FastAPI):
         logger.error("Initial auto-scan failed: %s", redact_exception(e))
 
     # Restore persisted auto-scan settings before starting background task
-    from api.settings import _load_scan_settings
-    _load_scan_settings(config)
+    from services.scan_settings import load_scan_settings
+    load_scan_settings(config)
 
     # Start auto-scan background task
     task = asyncio.create_task(_auto_scan_task(config, logger))
@@ -255,21 +253,23 @@ app.add_middleware(
 )
 
 # Register API routers
-from api.games import router as games_router
-from api.tags import router as tags_router
-from api.platforms import router as platforms_router
-from api.roots import router as roots_router
+from api.auth import router as auth_router
+from api.backup import router as backup_router
 from api.download import router as download_router
 from api.file_sources import router as file_sources_router
-from api.settings import router as settings_router
-from api.scraper import router as scraper_router
 from api.files import router as files_router
-from api.steam_patch import router as steam_patch_router, signed_router as steam_patch_signed_router
-from api.setup import router as setup_router
-from api.auth import router as auth_router
+from api.games import router as games_router
 from api.oauth import router as oauth_router
-from api.backup import router as backup_router
-from api.server_update import MaintenanceGate, router as server_update_router
+from api.platforms import router as platforms_router
+from api.roots import router as roots_router
+from api.scraper import router as scraper_router
+from api.server_update import MaintenanceGate
+from api.server_update import router as server_update_router
+from api.settings import router as settings_router
+from api.setup import router as setup_router
+from api.steam_patch import router as steam_patch_router
+from api.steam_patch import signed_router as steam_patch_signed_router
+from api.tags import router as tags_router
 
 app.add_middleware(MaintenanceGate)
 app.include_router(server_update_router)
@@ -289,6 +289,7 @@ app.include_router(files_router)
 app.include_router(steam_patch_router)
 app.include_router(setup_router)
 from api.agent import router as agent_router
+
 app.include_router(agent_router)
 app.include_router(auth_router)
 app.include_router(oauth_router)

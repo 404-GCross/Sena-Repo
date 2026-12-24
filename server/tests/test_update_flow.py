@@ -43,6 +43,7 @@ class InstallerUpdateTests(unittest.TestCase):
     script = Path(__file__).resolve().parents[1] / "install.sh"
 
     def run_shell(self, body, **env):
+        env.setdefault('HELPER', str(self.script.parent / 'services' / 'update_files.py'))
         # Exercise the shipped functions without running the host installer entry point.
         functions = self.script.read_text().split('\ncase "$ACTION" in\n')[0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -51,6 +52,11 @@ INSTALL_ROOT="$PWD/install"
 DATA_PATH="$PWD/data"
 validate_paths
 ENV_FILE="$PWD/config.env"
+SERVICE_FILE="$PWD/service"
+CLI_BIN="$PWD/senacli"
+ENV_DIR="$PWD"
+GAMES_PATH="$PWD/games"
+PATCH_DIR="$PWD/patch"
 ACTION=update
 '''
             return subprocess.run(["bash", "-c", functions + prefix + body], cwd=tmp,
@@ -118,6 +124,91 @@ if fetch_source_via_archive main; then exit 10; fi
 ''', SENA_PYTHON_BIN=sys.executable)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_inflight_write_prevents_cutover(self):
+        result = self.run_shell('''
+mkdir -p "$APP_DIR/services"
+cp "$HELPER" "$APP_DIR/services/update_files.py"
+exec 6>>"$INSTALL_ROOT/.update-gate"
+flock -s 6
+stop_service_if_exists() { echo STOPPED; }
+prepare_switch
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('a write is still active', result.stderr)
+        self.assertNotIn('STOPPED', result.stdout)
+
+    def test_health_waits_for_expected_release(self):
+        result = self.run_shell('''
+ROLLBACK_DIR=$(mktemp -d "$PWD/recovery-XXXXXXXX")
+cp "$HELPER" "$ROLLBACK_DIR/update_files.py"
+systemctl() { return 0; }
+sleep() { SECONDS=9999; }
+curl() { echo '{"status":"ok","version":"old"}'; }
+if wait_for_health new; then exit 7; fi
+wait_for_health old
+''', SENA_PYTHON_BIN=sys.executable)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fresh_install_of_an_older_tag_can_verify_health(self):
+        result = self.run_shell('''
+mkdir -p "$NEXT_SERVER"
+stop_service_if_exists() { :; }
+prepare_switch
+check_health_response old <<<'{"status":"ok","version":"old"}'
+if check_health_response new <<<'{"status":"ok","version":"old"}'; then exit 9; fi
+''', SENA_PYTHON_BIN=sys.executable)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_switch_errors_restore_the_old_installation(self):
+        for fail in ('before_move', 'half_move', 'write_environment_file', 'install_control_scripts',
+                     'install_cli_command', 'write_systemd_service', 'start_service', 'wait_for_health',
+                     'write_version_metadata'):
+            with self.subTest(fail=fail):
+                result = self.run_shell('''
+mkdir -p "$APP_DIR/services" "$VENV_DIR" "$DATA_PATH"
+cp "$HELPER" "$APP_DIR/services/update_files.py"
+echo old > "$APP_DIR/revision"
+echo old > "$VENV_DIR/revision"
+echo old > "$CONTROL_INSTALLER"
+echo old > "$CLI_BIN"
+echo old > "$SERVICE_FILE"
+echo old > "$VERSION_FILE"
+echo SENA_VERSION=old > "$ENV_FILE"
+echo old > "$DATA_PATH/config.yaml"
+"$PYTHON_BIN" -c 'import sqlite3; sqlite3.connect("data/sena_repo.db").execute("create table original(x)")'
+require_root() { :; }; require_systemd() { :; }; validate_paths() { :; }
+detect_arch() { :; }; install_system_dependencies() { :; }; resolve_source_server_dir() { echo source; }
+installed_version_value() { echo new; }; systemctl() { :; }; service_log_tail() { :; }
+prepare_next_tree() { mkdir -p "$NEXT_SERVER" "$NEXT_VENV"; echo new > "$NEXT_SERVER/revision"; }
+stop_service_if_exists() { :; }
+if [[ $FAIL == before_move ]]; then activate_next_tree() { return 72; }; fi
+if [[ $FAIL == half_move ]]; then activate_next_tree() { mv "$APP_DIR" "$PREV_SERVER"; return 72; }; fi
+step() { [[ "$1" != "$FAIL" ]]; }
+install_control_scripts() { echo new > "$CONTROL_INSTALLER"; step install_control_scripts; }
+install_cli_command() { echo new > "$CLI_BIN"; step install_cli_command; }
+write_systemd_service() { echo new > "$SERVICE_FILE"; step write_systemd_service; }
+write_environment_file() { echo SENA_VERSION=new > "$ENV_FILE"; step write_environment_file; }
+start_service() {
+  if [[ $(cat "$APP_DIR/revision") == old ]]; then return 0; fi
+  echo new > "$DATA_PATH/config.yaml"
+  "$PYTHON_BIN" -c 'import sqlite3; sqlite3.connect("data/sena_repo.db").execute("drop table original")'
+  step start_service
+}
+wait_for_health() {
+  if [[ "$1" == new ]]; then step wait_for_health; return; fi
+  [[ "$1" == old && $(cat "$ENV_FILE") == SENA_VERSION=old ]] || return 1
+  for path in "$APP_DIR/revision" "$VENV_DIR/revision" "$CONTROL_INSTALLER" "$SERVICE_FILE" "$CLI_BIN" "$VERSION_FILE" "$DATA_PATH/config.yaml"; do
+    [[ $(cat "$path") == old ]] || return 1
+  done
+  "$PYTHON_BIN" -c 'import sqlite3; sqlite3.connect("data/sena_repo.db").execute("select * from original")' || return 1
+  echo VERIFIED
+}
+write_version_metadata() { echo new > "$VERSION_FILE"; step write_version_metadata; }
+install_or_update
+''', SENA_PYTHON_BIN=sys.executable, FAIL=fail)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('VERIFIED', result.stdout, result.stderr)
+
     def test_code_only_switch_and_rollback_keep_venv(self):
         result = self.run_shell('''
 mkdir -p "$APP_DIR" "$VENV_DIR/bin" "$PWD/source"
@@ -146,6 +237,7 @@ rm broken
 if SENA_REBUILD_VENV=1 can_reuse_venv; then exit 11; fi
 echo dependency >> "$NEXT_SERVER/requirements.txt"
 if can_reuse_venv; then exit 12; fi
+ROLLBACK_DIR="$PWD/install"
 activate_next_tree
 [[ $(cat "$APP_DIR/revision") == after && ! -e "$PREV_VENV" ]]
 systemctl() { :; }; write_systemd_service() { :; }; install_cli_command() { :; }

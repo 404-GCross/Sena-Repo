@@ -8,8 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from cli.common import fail
-
+from utils.operation_error import fail
 
 RULE_FIELDS = (
     "app_id",

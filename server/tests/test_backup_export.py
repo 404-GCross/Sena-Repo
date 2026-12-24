@@ -15,7 +15,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import config
 import database
 from api import backup as api, setup
-from cli import backup, patch_rules
+from services import backup
+from services.backup import journal as backup_journal
+from services.backup import automatic, export, patch_rules
 from cli.common import CliError
 from models.file_source import FileSource, SteamPatchRoot
 from models.game import Game, PlatformCategory, PlatformCategoryRule
@@ -59,7 +61,7 @@ class BackupExportTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_tracks_only_selected_data_and_media(self):
         run = backup.run_auto_backup
         await run(self.cfg)
-        with patch.object(backup, "utc_iso", return_value="another export time"):
+        with patch.object(export, "utc_iso", return_value="another export time"):
             self.assertEqual(await run(self.cfg), {"skipped": "unchanged"})
         async with self.sessions.begin() as session:
             rule = await session.scalar(select(PlatformCategoryRule))
@@ -106,7 +108,7 @@ class BackupExportTests(unittest.IsolatedAsyncioTestCase):
             self.cover.write_bytes(b"third  image")
             original_write(*args, **kwargs)
 
-        with patch.object(backup, "write_backup", side_effect=change_during_write):
+        with patch.object(automatic, "write_backup", side_effect=change_during_write):
             with self.assertRaises(CliError):
                 await backup.run_auto_backup(self.cfg)
         self.assertEqual(list(output_dir.iterdir()), [last])
@@ -196,7 +198,7 @@ class BackupExportTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("abort")
             self.assertEqual(backup.read_backup_payload(output), payload)
         self.assertEqual(stat.S_IMODE(custom.stat().st_mode), 0o755)
-        journal = backup._RestoreJournal.begin(self.cfg)
+        journal = backup_journal._RestoreJournal.begin(self.cfg)
         settings = self.directory / "settings.json"
         settings.write_text(json.dumps({"old": True}))
         journal.record_file(settings)

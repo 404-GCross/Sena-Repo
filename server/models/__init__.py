@@ -19,3 +19,27 @@ from .user import (
     hash_password,
     verify_password,
 )
+
+__all__ = [
+    "Company",
+    "Game",
+    "GameVersion",
+    "GameTag",
+    "PlatformCategory",
+    "PlatformCategoryRule",
+    "Tag",
+    "AgentConfig",
+    "AgentJob",
+    "AgentResult",
+    "RootDirectory",
+    "FileSource",
+    "SteamPatchRoot",
+    "IgnoreList",
+    "ScrapeJob",
+    "JobStatus",
+    "User",
+    "UserOAuthBinding",
+    "UserSession",
+    "hash_password",
+    "verify_password",
+]

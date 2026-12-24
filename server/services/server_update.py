@@ -18,8 +18,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from cli.common import DEFAULT_GH_MIRROR, gh_mirror_base, in_docker, install_root, read_version_metadata
-from cli.versions import project_version, source_version
+from services.host_install import DEFAULT_GH_MIRROR, gh_mirror_base, in_docker, install_root, read_version_metadata
+from services.versions import project_version, source_version
 
 logger = logging.getLogger(__name__)
 Channel = Literal['dev', 'beta', 'release']

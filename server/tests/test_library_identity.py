@@ -12,7 +12,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import database
 from api.download import _get_game_and_version, _manager_install_checksum
 from api.games import _library_relative_path, get_game, merge_games
-from cli import backup, library_repair
+from cli import library_repair
+from services import backup
+from services.backup import export as backup_export
+from services.backup import library as backup_library
+from services.backup import restore as backup_restore
+from services.backup import journal
 from cli.common import CliError
 from config import Config
 from models.game import Game, GameVersion
@@ -70,11 +75,11 @@ class LibraryIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertCountEqual([(v.id, v.library_relative_path) for v in detail.versions], [
                 (101, '会社/作品2/作品2.rar'), (102, '会社/作品2/作品2 安卓直装版1.0.apk')])
             self.assertEqual((await _get_game_and_version(2, 102, s))[1].id, 102)
-            library = await backup._export_library(s)
+            library = await backup_export._export_library(s)
             self.assertEqual(library['games'][1]['merged_into_key'], library['games'][0]['key'])
             backup.normalise_payload({'library': library})
-            await backup._clear_selected(s, wants_patch=False, wants_library=True, wipe_accounts=False)
-            await backup.import_library(self.cfg, s, library, replace=True, source_map={}, available_media={k:set() for k in backup.MEDIA_KINDS}, overwrite_media=False)
+            await backup_restore._clear_selected(s, wants_patch=False, wants_library=True, wipe_accounts=False)
+            await backup_library.import_library(self.cfg, s, library, replace=True, source_map={}, available_media={k:set() for k in backup.MEDIA_KINDS}, overwrite_media=False)
             await s.commit()
         async with self.sessions() as s:
             alias = await s.scalar(select(Game).where(Game.folder_path == path))
@@ -216,7 +221,7 @@ class LibraryIdentityTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(stamp, output.call_args.args[0])
             with self.assertRaises(CliError):
                 await library_repair.cmd_repair(SimpleNamespace(apply='stale'))
-            with patch.object(backup, '_snapshot_database', side_effect=OSError()), self.assertRaises(CliError):
+            with patch.object(journal, 'snapshot_database', side_effect=OSError()), self.assertRaises(CliError):
                 await library_repair.cmd_repair(SimpleNamespace(apply=stamp))
             with patch.object(library_repair, 'apply_plan', side_effect=abort_after_merge), self.assertRaises(RuntimeError):
                 await library_repair.cmd_repair(SimpleNamespace(apply=stamp))

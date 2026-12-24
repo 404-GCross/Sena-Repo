@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from api import agent, steam_patch
+from api import agent
+from services import patch_records as steam_patch
 from schemas.agent import AgentSettings
 from services.agent.patch_alignment import PatchInventories, copy_candidate
 
@@ -59,7 +60,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
             path = index / "patches.json"
             row = {"file": "archive.zip", "app_id": 42, "source_type": "openlist"}
             path.write_text(json.dumps({"patches": [row]}))
-            key = steam_patch._make_patch_id(row)
+            key = steam_patch.make_patch_id(row)
             body = trees(["wrapper/a", "wrapper/b"], ["data/a", "data/b"])
             settings = AgentSettings(enabled=True, model="test")
             model = AsyncMock(
@@ -69,7 +70,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             with (
-                patch.object(steam_patch, "_get_patch_index_dir", return_value=index),
+                patch.object(steam_patch, "get_patch_index_dir", return_value=index),
                 patch.object(
                     agent,
                     "load_settings",
@@ -134,10 +135,10 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
                 game_dirs=["data"],
             )
             with (
-                patch.object(steam_patch, "_get_patch_index_dir", return_value=root),
-                patch.object(steam_patch, "_get_patches_dir", return_value=root),
+                patch.object(steam_patch, "get_patch_index_dir", return_value=root),
+                patch.object(steam_patch, "get_patches_dir", return_value=root),
                 patch.object(
-                    steam_patch, "_patch_roots", new=AsyncMock(return_value=[])
+                    steam_patch, "patch_roots", new=AsyncMock(return_value=[])
                 ),
                 patch.object(
                     agent,
@@ -162,7 +163,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 result = await agent.configure_local_patch(
-                    steam_patch._make_patch_id(row), body, None
+                    steam_patch.make_patch_id(row), body, None
                 )
             self.assertEqual(
                 (result["patch_dir"], result["target_dir"]), ("wrapper", "data")

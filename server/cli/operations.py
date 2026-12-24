@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 import stat
+import subprocess
 import tempfile
 import time
 from datetime import datetime
@@ -19,22 +19,19 @@ from cli.common import (
     confirm_phrase,
     echo,
     fail,
-    in_docker,
-    install_root,
     installer_path,
     is_interactive,
-    mirror_candidates,
     prepare_app,
     print_kv,
     print_table,
-    read_version_metadata,
     remote_refs_via_git,
     remote_refs_via_http,
     run_command,
     short_sha,
     uninstaller_path,
 )
-from cli.versions import installed_version, source_version
+from services.host_install import in_docker, install_root, mirror_candidates, read_version_metadata
+from services.versions import installed_version, source_version
 from config import Config
 from models.file_source import FileSource
 from models.game import Game, GameVersion
@@ -47,7 +44,6 @@ from services.scraper.orchestrator import run_batch_scrape
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from utils.process_lock import process_lock, scan_lock_path
-
 
 DEFAULT_REPO_URL = "https://github.com/404-GCross/Sena-Repo.git"
 CHANNELS = ("dev", "beta", "release")
@@ -206,9 +202,9 @@ async def _run_scan(
     update_last: bool,
     clear_existing: bool = False,
 ) -> int:
-    from api.settings import _load_scan_settings, _mark_auto_scan
+    from services.scan_settings import load_scan_settings, mark_auto_scan
 
-    _load_scan_settings(config)
+    load_scan_settings(config)
     lock_path = scan_lock_path(config.data_path)
     with process_lock(lock_path, blocking=False) as locked:
         if not locked:
@@ -261,7 +257,7 @@ async def _run_scan(
 
             if update_last:
                 try:
-                    _mark_auto_scan(config, time.time())
+                    mark_auto_scan(config, time.time())
                 except Exception as exc:
                     echo(f"记录自动扫描时间失败: {exc}", err=True)
 

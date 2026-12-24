@@ -334,13 +334,6 @@ class OpenListFileSource:
     def download_url(self, path: str) -> str:
         return self._download_url(path, "d")
 
-    def proxy_download_url(self, path: str) -> str:
-        return self._download_url(path, "p")
-
-    def raw_download_url(self, path: str) -> str:
-        raw_url = (self._file_info(path).get("raw_url") or "").strip()
-        return raw_url or self.download_url(path)
-
 
 def adapter_from_source(source: FileSource | None, source_type: str = "local") -> FileSourceAdapter:
     if source_type == "openlist":

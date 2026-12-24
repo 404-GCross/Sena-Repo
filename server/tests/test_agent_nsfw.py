@@ -17,13 +17,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import config
 import database
 from api import games
-from cli import backup
+from services.backup import export as backup_export
+from services.backup import library as backup_library
 from models.agent import AgentJob, AgentResult
 from models.game import Game
 from models.root_directory import RootDirectory
 from models.user import User
 from schemas.agent import AgentSettings
-from services.agent.jobs import check_game_nsfw, scrape_game
+from services.agent.game_jobs import check_game_nsfw, scrape_game
 from services.agent.nsfw import inspect_game_images
 from services.agent.providers import ModelClient, ModelError
 from services.agent.runtime import AgentStopped, Runtime
@@ -242,9 +243,9 @@ class AgentNsfwTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("services.agent.metadata._build_scrapers", return_value=[]),
             patch(
-                "services.agent.jobs.select_metadata", side_effect=metadata
+                "services.agent.game_jobs.select_metadata", side_effect=metadata
             ) as selector,
-            patch("services.agent.jobs._apply_result", new_callable=AsyncMock),
+            patch("services.agent.game_jobs._apply_result", new_callable=AsyncMock),
             patch.object(
                 ModelClient,
                 "turn",
@@ -412,16 +413,16 @@ class AgentNsfwTests(unittest.IsolatedAsyncioTestCase):
         await games.update_game(
             self.game.id, games.GameUpdate(is_nsfw=False), self.user, self.session
         )
-        library = await backup._export_library(self.session)
+        library = await backup_export._export_library(self.session)
         self.assertTrue(library["games"][0]["nsfw_manual"])
         self.game.nsfw_image_checked = True
         await self.session.commit()
-        library = await backup._export_library(self.session)
+        library = await backup_export._export_library(self.session)
         self.assertTrue(library["games"][0]["nsfw_image_checked"])
         self.game.nsfw_manual = False
         self.game.nsfw_image_checked = False
         await self.session.commit()
-        await backup.import_library(
+        await backup_library.import_library(
             self.config,
             self.session,
             library,
