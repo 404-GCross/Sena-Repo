@@ -30,9 +30,10 @@ const aria2HttpOnlyArguments = <String>[
 ];
 
 class Aria2ProgressReader {
+  int? connections;
   // With --human-readable=false, aria2 reports transferred bytes independently of sparse file length.
   static final _sample = RegExp(
-    r'\[#[0-9a-fA-F]+ (\d+)B/(\d+)B(?:\(\d+%\))? CN:\d+[^\]\r\n]*? DL:(\d+)B(?: [^\]\r\n]*)?\]',
+    r'\[#[0-9a-fA-F]+ (\d+)B/(\d+)B(?:\(\d+%\))? CN:(\d+)[^\]\r\n]*? DL:(\d+)B(?: [^\]\r\n]*)?\]',
   );
   String _partial = '';
 
@@ -47,7 +48,8 @@ class Aria2ProgressReader {
     final row = matches.last;
     final received = int.tryParse(row[1]!);
     final total = int.tryParse(row[2]!);
-    final speed = int.tryParse(row[3]!);
+    connections = int.tryParse(row[3]!);
+    final speed = int.tryParse(row[4]!);
     if (received == null || total == null || speed == null) return null;
     return (received: received, total: total, speed: speed);
   }

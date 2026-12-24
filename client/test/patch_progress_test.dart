@@ -36,6 +36,7 @@ void main() {
       total: 4194304,
       speed: 1196397,
     ));
+    expect(reader.connections, 1);
     expect(reader.add('FILE: fixture.zip\n'.codeUnits), isNull);
     expect(reader.add('[#abcd12 1024B/0B CN:1 DL:512B]'.codeUnits), (
       received: 1024,
@@ -128,6 +129,7 @@ void main() {
       final bytes = await archive.readAsBytes();
       final api = ApiClient();
       await api.connect('origin.test', useHttps: true, port: 443);
+      await ApiClient.persistSessionInfo(accessToken: 'fixture', userId: 7, serverBaseUrl: api.baseUrl);
       final agent = AgentService(api);
       final updates = <PatchProgress>[];
       final requests = <String>[];

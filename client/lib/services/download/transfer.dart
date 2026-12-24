@@ -1,193 +1,279 @@
 part of '../download_service.dart';
 
 extension _Transfer on DownloadService {
+  Map<String, String> _downloadAuthHeaders(DownloadTask task) =>
+      task.headersForUrl(task.serverBaseUrl ?? '');
+
+  bool _ownsSession(DownloadTask task) =>
+      task.authUserId != null &&
+      tokenForServer(task.serverBaseUrl, userId: task.authUserId) != null;
+
+  void _pauseForLogin(DownloadTask task) {
+    if (_stopped(task)) return;
+    task.downloadUrl = '';
+    task.error = '请先登录原服务器和账号再继续下载';
+    task.state = DownloadStatus.paused;
+    _closeTaskClients(task);
+    _logTaskEvent('download.session_required', task.error!, task);
+    _emit();
+  }
+
   Future<void> _refreshSignedDownloadLink(DownloadTask task) async {
     final origin = serverOrigin(task.serverBaseUrl);
-    final patchKey = task.patchLookupKey;
-    if (origin == null || (patchKey == null && (task.gameId <= 0 || task.versionId <= 0))) {
-      throw DownloadHttpException(401, "下载链接已过期，无法刷新");
+    final key = task.patchLookupKey;
+    if (origin == null || (key == null && (task.gameId <= 0 || task.versionId <= 0))) {
+      throw DownloadHttpException(401, '下载链接已过期，无法刷新');
     }
+    task.phase = '正在重新获取下载地址';
+    task.refreshCount++;
+    _emit(save: false);
     final client = http.Client();
+    _trackTaskClient(task, client);
     try {
       final uri = Uri.parse(
-        patchKey == null
-            ? "$origin/api/download/${task.gameId}/${task.versionId}/link"
-            : "$origin/api/steam/patches/${Uri.encodeComponent(patchKey)}/link",
+        key == null
+            ? '$origin/api/download/${task.gameId}/${task.versionId}/link'
+            : '$origin/api/steam/patches/${Uri.encodeComponent(key)}/link',
       );
-      final response = await client
-          .post(uri, headers: _downloadAuthHeaders(task))
+      final req = http.Request('POST', uri)..followRedirects = false;
+      req.headers.addAll(_downloadAuthHeaders(task));
+      final response = await http
+          .sendLogged(client, req, label: 'download.refresh')
           .timeout(_downloadConnectTimeout);
       if (response.statusCode != 200) {
         throw DownloadHttpException(
           response.statusCode,
-          "刷新下载链接失败: HTTP ${response.statusCode}",
-          retryAfterSeconds: _retryAfterSeconds(response.headers["retry-after"]),
-        );
-      }
-      final payload = jsonDecode(response.body) as Map<String, dynamic>;
-      final url = payload["url"]?.toString() ?? "";
-      if (url.isEmpty) throw DownloadHttpException(502, "服务器返回空下载链接");
-      task.downloadUrl = url;
-      task.expiresAt = int.tryParse("${payload["expires_at"] ?? 0}") ?? 0;
-      task.serverBaseUrl = origin;
-      LoggerService().info(
-        patchKey == null
-            ? "download link refreshed gameId=${task.gameId} versionId=${task.versionId}"
-            : "patch download link refreshed lookupKey=$patchKey",
-      );
-    } finally {
-      client.close();
-    }
-  }
-
-  Map<String, String> _downloadAuthHeaders(DownloadTask task) =>
-      task.headersForUrl(task.serverBaseUrl ?? "");
-
-  int? _retryAfterSeconds(String? value) {
-    if (value == null) return null;
-    final seconds = int.tryParse(value.trim());
-    return seconds != null && seconds >= 0 ? seconds : null;
-  }
-
-  Future<void> _download(DownloadTask t, File dest) async {
-    var refreshedLink = false;
-    for (int attempt = 0; attempt <= _maxRetries; attempt++) {
-      if (_stopped(t)) return;
-
-      try {
-        t.headersReceived = false;
-        await _prepareTransfer(t, dest);
-        if (_stopped(t)) return;
-        if (t.streamPrefix && t.totalBytes > 0 && t.receivedBytes == t.totalBytes) return;
-        final usedAria2 = t.receivedBytes == 0 && await _attemptAria2(t, dest);
-        if (!usedAria2) {
-          if (await File('${dest.path}.aria2').exists()) await _discardAria2Partial(t, dest);
-          final usedParallel = t._etag != null && await _attemptParallel(t, dest);
-          if (!usedParallel) {
-            await _attempt(t, dest);
-          }
-        }
-        if (!_stopped(t)) t.streamPrefix = true;
-        return; // success
-      } on DownloadHttpException catch (e) {
-        if (_stopped(t)) return;
-        if ((e.statusCode == 401 || e.statusCode == 403) && !refreshedLink) {
-          refreshedLink = true;
-          await _refreshSignedDownloadLink(t);
-          continue;
-        }
-        if (attempt >= _maxRetries) {
-          throw Exception("HTTP ${e.statusCode}: ${e.message}");
-        }
-        _setStatus(t, DownloadStatus.retrying);
-        final delay = e.retryAfterSeconds ?? _retryDelays[attempt];
-        await Future.delayed(Duration(seconds: delay.clamp(1, 120).toInt()));
-        if (_stopped(t)) return;
-        _setStatus(t, DownloadStatus.downloading);
-      } on http.ClientException catch (e) {
-        if (_stopped(t)) return;
-        if (attempt >= _maxRetries) throw Exception("网络中断（重试$_maxRetries次后仍失败）: $e");
-        _setStatus(t, DownloadStatus.retrying);
-        await Future.delayed(Duration(seconds: _retryDelays[attempt]));
-        if (_stopped(t)) return;
-        _setStatus(t, DownloadStatus.downloading);
-      } on SocketException catch (e) {
-        if (_stopped(t)) return;
-        if (attempt >= _maxRetries) throw Exception("网络不通（重试$_maxRetries次后仍失败）: $e");
-        _setStatus(t, DownloadStatus.retrying);
-        await Future.delayed(Duration(seconds: _retryDelays[attempt]));
-        if (_stopped(t)) return;
-        _setStatus(t, DownloadStatus.downloading);
-      } on TimeoutException catch (e) {
-        if (_stopped(t)) return;
-        if (attempt >= _maxRetries) {
-          throw Exception("下载超时（重试$_maxRetries次后仍失败）: ${e.message ?? e}");
-        }
-        _setStatus(t, DownloadStatus.retrying);
-        await Future.delayed(Duration(seconds: _retryDelays[attempt]));
-        if (_stopped(t)) return;
-        _setStatus(t, DownloadStatus.downloading);
-      }
-    }
-  }
-
-  Future<void> _prepareTransfer(DownloadTask task, File dest) async {
-    final client = http.Client();
-    _trackTaskClient(task, client);
-    Uri? resolved;
-    String? fingerprint;
-    int? length;
-    task._etag = null;
-    try {
-      final response = await _sendDownloadRequest(task, client, task.downloadUrl, {
-        'Range': 'bytes=0-0',
-      }, onFinalUri: (uri) => resolved = uri);
-      if (response.statusCode == 401 || response.statusCode == 403) {
-        throw DownloadHttpException(response.statusCode, '下载链接失效');
-      }
-      length = response.statusCode == 206
-          ? _parseContentRangeTotal(response.headers['content-range'])
-          : response.contentLength;
-      final tag = response.headers['etag'];
-      if (response.statusCode >= 400 && response.statusCode != 416) {
-        throw DownloadHttpException(
-          response.statusCode,
-          '无法确认远端文件',
+          '刷新下载链接失败',
           retryAfterSeconds: _retryAfterSeconds(response.headers['retry-after']),
         );
       }
-      if ((response.statusCode == 200 || response.statusCode == 206) && resolved != null) {
-        fingerprint = downloadEntityFingerprint(resolved!, tag, length);
-        if (fingerprint != null) task._etag = tag;
+      final payload =
+          jsonDecode(await response.stream.bytesToString().timeout(_downloadConnectTimeout))
+              as Map<String, dynamic>;
+      final url = payload['url']?.toString() ?? '';
+      if (serverOrigin(url) == null || (origin.startsWith('https:') && !url.startsWith('https:'))) {
+        throw DownloadHttpException(502, '服务器返回无效下载链接');
       }
-      await response.stream.listen((_) {}).cancel();
+      final digest = payload['sha256']?.toString().toLowerCase();
+      if (digest != null && digest.isNotEmpty) {
+        if (task.expectedSha256 != null && task.expectedSha256 != digest) {
+          throw Exception('远端文件校验值已变化，请重新选择版本');
+        }
+        task.expectedSha256 = digest;
+      }
+      task.downloadUrl = url;
+      task.expiresAt = int.tryParse('${payload['expires_at']}') ?? 0;
+      _logTaskEvent('download.refreshed', '已获取新下载地址', task, fields: {'count': task.refreshCount});
     } finally {
       client.close();
       _untrackTaskClient(task, client);
     }
-    final size = await dest.exists() ? await dest.length() : 0;
-    final sameEntity = fingerprint != null && task.entityFingerprint == fingerprint;
-    final control = File('${dest.path}.aria2');
-    final ariaResume = sameEntity && await control.exists() && size > 0 && size <= length!;
-    final streamResume =
-        sameEntity && task.streamPrefix && !await control.exists() && size > 0 && size <= length!;
-    final parts = sameEntity ? await _readParallelDownloadState(dest) : null;
-    if (parts != null && parts.totalBytes == length && !ariaResume) {
-      await _fallbackParallelToStream(task, dest, parts.parts, parts.totalBytes, 'verified-resume');
-      task.streamPrefix = true;
-    } else if (!ariaResume && !streamResume) {
-      if (await dest.exists()) await dest.delete();
-      await _deleteParallelDownloadState(dest);
-      if (await control.exists()) await control.delete();
-      task.receivedBytes = 0;
-      task.streamPrefix = false;
-    } else {
-      task.streamPrefix = streamResume;
-      task.receivedBytes = streamResume ? size : 0;
-    }
-    task.totalBytes = fingerprint != null ? length! : 0;
-    task.entityFingerprint = fingerprint;
-    await _saveTasks();
   }
 
-  Future<void> _throttleDownload(int bytes) async {
-    final limitKbps = await downloadSpeedLimitKbps;
-    if (limitKbps <= 0) return;
+  int? _retryAfterSeconds(String? value) {
+    if (value == null) return null;
+    final seconds = int.tryParse(value.trim());
+    if (seconds != null) return max(0, seconds);
+    try {
+      return max(
+        0,
+        (HttpDate.parse(value).difference(DateTime.now()).inMilliseconds / 1000).ceil(),
+      );
+    } on Exception {
+      return null;
+    }
+  }
 
-    final limitBytesPerSecond = limitKbps * 1024;
-    _speedWindowBytes += bytes;
-    final now = DateTime.now();
-    final elapsedMs = now.difference(_speedWindowStart).inMilliseconds;
+  Future<void> _waitForRetry(DownloadTask task, String reason, int seconds) async {
+    task.retryCount++;
+    task.speedBytesPerSecond = 0;
+    task.phase = reason;
+    task._retryAt = DateTime.now().add(Duration(seconds: seconds));
+    _logTaskEvent(
+      'download.retry',
+      reason,
+      task,
+      level: LogLevel.warning,
+      fields: {'retry': task.retryCount, 'delay': seconds},
+    );
+    _setStatus(task, DownloadStatus.retrying);
+    while (!_stopped(task) && DateTime.now().isBefore(task._retryAt!)) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    task._retryAt = null;
+    if (!_stopped(task)) _setStatus(task, DownloadStatus.downloading);
+  }
 
-    if (elapsedMs >= 1000) {
-      _speedWindowStart = now;
-      _speedWindowBytes = 0;
+  void _tickTransfer(DownloadTask task) {
+    if (_stopped(task)) return;
+    if (!_ownsSession(task)) {
+      _pauseForLogin(task);
       return;
     }
+    if (task._awaitingChoice) return;
+    if (task.idleSeconds >= 10) {
+      task.speedBytesPerSecond = 0;
+      if (!task._stalled) {
+        task._stalled = true;
+        _logTaskEvent('download.stalled', '等待下载数据', task, level: LogLevel.warning);
+      }
+    } else if (task._stalled && task._lastData != null && !task._bandwidth.waiting) {
+      task._stalled = false;
+      _logTaskEvent('download.recovered', '下载传输已恢复', task);
+    }
+    if (task.activity != null) _emit(save: false);
+    final now = DateTime.now();
+    if (now.difference(task._lastNotifyTime).inSeconds >= 5) {
+      task._lastNotifyTime = now;
+      NotificationService().showDownloadProgress(
+        id: task.notificationId,
+        gameName: task.gameName,
+        progress: task.progress,
+        receivedBytes: task.checkedBytes ?? task.receivedBytes,
+        totalBytes: task.totalBytes,
+        status: task.activity,
+        speed: task.speedBytesPerSecond,
+      );
+    }
+  }
 
-    final expectedMs = (_speedWindowBytes * 1000 / limitBytesPerSecond).ceil();
-    if (expectedMs > elapsedMs) {
-      await Future.delayed(Duration(milliseconds: expectedMs - elapsedMs));
+  Future<void> _download(DownloadTask t, File dest) async {
+    await downloadSpeedLimitKbps;
+    final timer = Timer.periodic(const Duration(seconds: 1), (_) => _tickTransfer(t));
+    t.digestVerified = false;
+    t.checkedBytes = null;
+    var retries = 0;
+    var rebalance = false;
+    var refreshes = 0;
+    var lastRefreshProgress = -1;
+    var renew =
+        t.downloadUrl.isEmpty ||
+        (t.expiresAt > 0 && t.expiresAt <= DateTime.now().millisecondsSinceEpoch ~/ 1000 + 30);
+    try {
+      while (!_stopped(t)) {
+        if (!_ownsSession(t)) return _pauseForLogin(t);
+        t.headersReceived = false;
+        t.speedBytesPerSecond = 0;
+        t.connections = null;
+        try {
+          if (renew) {
+            await _refreshSignedDownloadLink(t);
+            renew = false;
+          }
+          if (_stopped(t)) return;
+          await _prepareTransfer(t, dest);
+          if (_stopped(t)) return;
+          if (!(t.streamPrefix && t.totalBytes > 0 && t.receivedBytes == t.totalBytes)) {
+            _transfers.add(t);
+            t._clock.start();
+            t._lastData = DateTime.now();
+            try {
+              final control = await File('${dest.path}.aria2').exists();
+              final aria =
+                  control ||
+                  (!t._useDart &&
+                      !t.streamPrefix &&
+                      !t._sequential &&
+                      t.supportsResume &&
+                      _transferBudget == 0 &&
+                      _canUseAria2Download(t));
+              if (aria && await _attemptAria2(t, dest, resume: control)) {
+                if (_stopped(t)) return;
+              } else if (!_stopped(t)) {
+                t._useDart = true;
+                if (!t.streamPrefix &&
+                    t.supportsResume &&
+                    !t._sequential &&
+                    (t.maxConnections > 1 || await _parallelDownloadStateFile(dest).exists())) {
+                  await _attemptParallel(t, dest);
+                } else {
+                  await _attempt(t, dest);
+                }
+              }
+            } on _BandwidthChanged {
+              rebalance = true;
+              rethrow;
+            } finally {
+              t._clock.stop();
+              if (!rebalance) _transfers.remove(t);
+              t._lastData = null;
+              t.connections = null;
+            }
+          }
+          if (_stopped(t)) return;
+          if (!_ownsSession(t)) return _pauseForLogin(t);
+          t.streamPrefix = true;
+          await _verifyDownload(t, dest);
+          if (!_ownsSession(t)) _pauseForLogin(t);
+          return;
+        } on _BandwidthChanged {
+          rebalance = false;
+          _logTaskEvent('download.rebalance', '正在重新分配下载带宽', t);
+          continue;
+        } catch (error) {
+          _transfers.remove(t);
+          if (_stopped(t)) return;
+          final httpError = error is DownloadHttpException ? error : null;
+          final code = httpError?.statusCode;
+          if (code == 401 || code == 403) {
+            if (renew && code == 401) return _pauseForLogin(t);
+            if (refreshes > 0 && t.receivedBytes > lastRefreshProgress) refreshes = 0;
+            if (renew || refreshes >= 2) throw Exception('下载授权失效或无权访问该资源（HTTP $code）');
+            refreshes++;
+            lastRefreshProgress = t.receivedBytes;
+            renew = true;
+            continue;
+          }
+          if (code == 404) throw Exception('下载文件不存在，请检查资源（HTTP 404）');
+          if (error is FileSystemException && const {28, 112}.contains(error.osError?.errorCode)) {
+            t.error = '磁盘空间不足，释放空间后可继续';
+            t.state = DownloadStatus.paused;
+            _emit();
+            return;
+          }
+          if (error is! SocketException &&
+              error is! http.ClientException &&
+              error is! TimeoutException &&
+              !const {408, 412, 416, 429, 500, 502, 503, 504}.contains(code)) {
+            rethrow;
+          }
+          final reason = code == null
+              ? (error is TimeoutException ? '连接超时' : '网络连接中断')
+              : '${httpError!.message}（HTTP $code）';
+          if (code == 429 || code == 503 || code == null) _reduceConnections(t, reason);
+          if (t.engine == 'Aria2' &&
+              retries == _maxRetries - 1 &&
+              (!await dest.exists() || await dest.length() == 0)) {
+            t._useDart = true;
+            _logTaskEvent('download.fallback', 'Aria2 未收到文件，切换 Dart 重试', t);
+          }
+          if (retries >= _maxRetries) {
+            if (t.engine == 'Aria2' &&
+                !t._pendingAriaCheck &&
+                await dest.exists() &&
+                await dest.length() > 0) {
+              await _restartOrPause(t, dest, '$reason，Aria2 无法继续，切换备用引擎需要重新下载', useDart: true);
+              if (!_stopped(t)) {
+                retries = 0;
+                continue;
+              }
+              return;
+            }
+            throw Exception('$reason，重试 $_maxRetries 次后仍失败');
+          }
+          final wait = httpError?.retryAfterSeconds ?? _retryDelays[retries];
+          if (wait > 3600) throw Exception('$reason，请在 $wait 秒后重试');
+          retries++;
+          await _waitForRetry(t, reason, wait);
+        }
+      }
+    } finally {
+      _transfers.remove(t);
+      timer.cancel();
+      t.phase = null;
+      t.checkedBytes = null;
+      t.speedBytesPerSecond = 0;
+      if (_stopped(t) || t.patchLookupKey != null) NotificationService().cancel(t.notificationId);
     }
   }
 }

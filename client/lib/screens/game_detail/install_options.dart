@@ -647,6 +647,7 @@ extension _InstallOptions on _GameDetailScreenState {
       fileName: v.filename,
       downloadUrl: link.url,
       expiresAt: link.expiresAt,
+      expectedSha256: link.sha256,
       gameName: game.name,
       companyName: game.companyName ?? "",
       sourceType: v.sourceType,

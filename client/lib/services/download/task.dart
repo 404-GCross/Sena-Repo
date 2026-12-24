@@ -23,6 +23,58 @@ class DownloadTask {
   final String taskId;
   String? entityFingerprint;
   String? _etag;
+  String? expectedSha256;
+  _DownloadProbe? _probe;
+  String get _targetUrl => _probe?.uri.toString() ?? downloadUrl;
+  bool get supportsResume => _probe?.resumable ?? false;
+  String get protocol => _probe?.uri.scheme.toUpperCase() ?? '未知';
+  String engine = '';
+  String? phase;
+  int retryCount = 0;
+  int refreshCount = 0;
+  int? connections;
+  int maxConnections = 1;
+  bool digestVerified = false;
+  int? checkedBytes;
+  bool _awaitingChoice = false;
+  bool _stalled = false;
+  bool _useDart = false;
+  bool _sequential = false;
+  bool _pendingAriaCheck = false;
+  DateTime? _lastData;
+  DateTime? _retryAt;
+  final _clock = Stopwatch();
+  int _transferred = 0;
+  final _bandwidth = _Bandwidth();
+  int get notificationId => taskId.hashCode & 0x3fffffff;
+  Duration get elapsed => _clock.elapsed;
+  int get averageSpeed =>
+      elapsed.inMilliseconds == 0 ? 0 : (_transferred * 1000 ~/ elapsed.inMilliseconds);
+  int get idleSeconds =>
+      _lastData == null || _bandwidth.waiting ? 0 : DateTime.now().difference(_lastData!).inSeconds;
+  String? get activity {
+    if (!state.transferring) return null;
+    if (_retryAt != null) {
+      return '$phase · ${max(0, _retryAt!.difference(DateTime.now()).inSeconds + 1)} 秒后重试';
+    }
+    if (phase != null) return phase;
+    if (idleSeconds >= 10) {
+      return '已 $idleSeconds 秒未收到数据，${max(0, _downloadIdleTimeout.inSeconds - idleSeconds)} 秒后尝试重连';
+    }
+    return null;
+  }
+
+  String? get eta {
+    final remaining = totalBytes - (checkedBytes ?? receivedBytes);
+    if (speedBytesPerSecond <= 0 ||
+        remaining <= 0 ||
+        state != DownloadStatus.downloading ||
+        idleSeconds >= 10) {
+      return null;
+    }
+    return downloadDuration(Duration(seconds: (remaining / speedBytesPerSecond).ceil()));
+  }
+
   bool streamPrefix = false;
   bool _resumeRequested = false;
   static String newTaskId() {
@@ -47,6 +99,7 @@ class DownloadTask {
       targetDir: data['targetDir'],
       patchLookupKey: data['patchLookupKey'],
       expectedBytes: data['expectedBytes'] ?? 0,
+      expectedSha256: data['expectedSha256'] as String?,
       status: data['status'] ?? 'failed',
       outputPath: data['outputPath'],
       installRelative: data['installRelative'] == null
@@ -60,6 +113,8 @@ class DownloadTask {
       task.entityFingerprint = data['entityFingerprint'];
       task.streamPrefix = data['streamPrefix'] == true;
       task.needsPassword = data['needsPassword'] == true;
+      task._pendingAriaCheck = data['pendingAriaCheck'] == true;
+      task._useDart = data['useDart'] == true;
     }
     return task;
   }
@@ -127,6 +182,7 @@ class DownloadTask {
     this.authToken,
     this.authUserId,
     this.expectedBytes = 0,
+    this.expectedSha256,
     String status = "pending",
     this.progress = 0,
     this.receivedBytes = 0,
@@ -180,6 +236,9 @@ class DownloadTask {
     'installRelative': installRelative,
     "patchLookupKey": patchLookupKey,
     "expectedBytes": expectedBytes,
+    'expectedSha256': expectedSha256,
+    'pendingAriaCheck': _pendingAriaCheck,
+    'useDart': _useDart,
     "status": status,
     "progress": progress,
     "receivedBytes": receivedBytes,
@@ -188,4 +247,11 @@ class DownloadTask {
     "outputPath": outputPath,
     "startedAt": startedAt.toIso8601String(),
   };
+}
+
+String downloadDuration(Duration duration) {
+  final h = duration.inHours;
+  final m = duration.inMinutes % 60;
+  final s = duration.inSeconds % 60;
+  return '${h > 0 ? '$h 小时 ' : ''}${m > 0 ? '$m 分 ' : ''}$s 秒';
 }

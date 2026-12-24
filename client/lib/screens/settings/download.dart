@@ -187,8 +187,8 @@ class _DownloadSettingsPageState extends State<_DownloadSettingsPage> {
                         Divider(height: 1, color: cardBorder(context)),
                         ListTile(
                           leading: const Icon(Icons.speed),
-                          title: const Text("下载限速"),
-                          subtitle: const Text("留空或 0 表示不限速"),
+                          title: const Text("全局下载限速"),
+                          subtitle: const Text("游戏与补丁任务共享，留空或 0 不限速"),
                           trailing: SizedBox(
                             width: 132,
                             child: TextField(

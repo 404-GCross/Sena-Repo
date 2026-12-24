@@ -3,10 +3,9 @@ part of '../download_service.dart';
 class _PausedPatch {
   final (String, String, String, String, String, String?, String?) key;
   final File file;
-  final String? fingerprint;
-  final bool streamPrefix;
+  final DownloadTask task;
 
-  const _PausedPatch(this.key, this.file, this.fingerprint, this.streamPrefix);
+  const _PausedPatch(this.key, this.file, this.task);
 }
 
 extension _PatchInstall on DownloadService {
@@ -28,6 +27,7 @@ extension _PatchInstall on DownloadService {
   }) async {
     final taskToken = tokenForServer(serverBaseUrl);
     final taskUserId = userIdForServer(serverBaseUrl);
+    if (taskUserId == null || taskToken == null) return ('请先登录原服务器和账号', null);
     final dir = await downloadDir;
     if (_patchInjections.containsKey(appId)) return ('此游戏已有补丁任务', null);
     final cacheKey = sha256
@@ -43,7 +43,9 @@ extension _PatchInstall on DownloadService {
     if (!RegExp(r'^\.[A-Za-z0-9]{1,8}$').hasMatch(ext)) return ('补丁扩展名无效', null);
     final preparedFile = File("$dir${Platform.pathSeparator}.patch_$cacheKey$ext");
     final resumeKey = (cacheKey, dir, expectedSha256, sourceType, installDir, patchDir, targetDir);
-    final previous = inspectOnly == null ? _pausedPatches.remove(appId) : null;
+    final previous = inspectOnly == null && _pausedPatches[appId]?.key.$1 == cacheKey
+        ? _pausedPatches.remove(appId)
+        : null;
     final resume = previous?.key == resumeKey ? previous : null;
     final task = DownloadTask(
       taskId: taskId,
@@ -59,10 +61,17 @@ extension _PatchInstall on DownloadService {
       serverBaseUrl: serverBaseUrl,
       authToken: taskToken,
       authUserId: taskUserId,
+      expectedSha256: expectedSha256.isEmpty ? null : expectedSha256,
     );
     final tmp = resume?.file ?? File("$dir${Platform.pathSeparator}.patch_${task.fileKey}$ext");
-    task.entityFingerprint = resume?.fingerprint;
-    task.streamPrefix = resume?.streamPrefix ?? false;
+    if (resume != null) {
+      task.entityFingerprint = resume.task.entityFingerprint;
+      task.streamPrefix = resume.task.streamPrefix;
+      task._pendingAriaCheck = resume.task._pendingAriaCheck;
+      task.receivedBytes = resume.task.receivedBytes;
+      task.totalBytes = resume.task.totalBytes;
+      task.progress = resume.task.progress;
+    }
     _patchInjections[appId] = task;
     String? patchExtractDir;
     String? patchBackupDir;
@@ -97,18 +106,22 @@ extension _PatchInstall on DownloadService {
       if (verifiedDigest == null) {
         _preparedPatches.remove(cacheKey);
         task.state = DownloadStatus.downloading;
+        _onDownloadStarted();
         onProgress?.call(const PatchProgress(PatchStage.downloading));
         final updates = onProgress == null
             ? null
             : _controller.stream.listen((_) {
+                if (task._awaitingChoice || task._probe == null) return;
                 if (task.state == DownloadStatus.downloading ||
                     task.state == DownloadStatus.retrying) {
                   onProgress(
                     PatchProgress(
-                      task.state == DownloadStatus.retrying
+                      task.checkedBytes != null
+                          ? PatchStage.hashing
+                          : task.state == DownloadStatus.retrying
                           ? PatchStage.retrying
                           : PatchStage.downloading,
-                      received: task.receivedBytes,
+                      received: task.checkedBytes ?? task.receivedBytes,
                       total: task.totalBytes,
                       speed: task.speedBytesPerSecond,
                     ),
@@ -143,7 +156,10 @@ extension _PatchInstall on DownloadService {
       );
       if (inspectOnly != null || expectedSha256.isNotEmpty) {
         final digest =
-            verifiedDigest ?? await _patchDigest(tmp, task, PatchStage.hashing, onProgress);
+            verifiedDigest ??
+            (task.digestVerified
+                ? task.expectedSha256!
+                : await _patchDigest(tmp, task, PatchStage.hashing, onProgress));
         if (_stopped(task)) throw StateError('补丁任务已停止');
         if (expectedSha256.isNotEmpty && digest != expectedSha256) {
           throw const ArchiveSafetyException('补丁文件与配置时不同，请管理员重新核对规则');
@@ -221,18 +237,25 @@ extension _PatchInstall on DownloadService {
     } finally {
       try {
         await cleanupPatchTempDirs();
-        if (task.state == DownloadStatus.paused && inspectOnly == null) {
-          _pausedPatches[appId] = _PausedPatch(
-            resumeKey,
-            tmp,
-            task.entityFingerprint,
-            task.streamPrefix,
-          );
+        if (inspectOnly == null &&
+            (task.state == DownloadStatus.paused ||
+                task.state.transferring &&
+                    task.supportsResume &&
+                    !task.digestVerified &&
+                    (task.streamPrefix ||
+                        await File('${tmp.path}.aria2').exists() ||
+                        await _parallelDownloadStateFile(tmp).exists()))) {
+          task.downloadUrl = '';
+          task.authToken = null;
+          task._probe = null;
+          _pausedPatches[appId] = _PausedPatch(resumeKey, tmp, task);
         } else {
           await _discardPatchFiles(tmp);
         }
       } finally {
         _patchInjections.remove(appId);
+        NotificationService().cancel(task.notificationId);
+        _onDownloadEnded();
       }
     }
   }

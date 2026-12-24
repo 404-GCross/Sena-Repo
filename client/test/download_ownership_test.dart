@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -29,6 +30,7 @@ void main() {
     root = await Directory.systemTemp.createTemp('sena-tasks-');
     PathProviderPlatform.instance = _Paths(root.path);
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
   });
   tearDownAll(() async {
     await LoggerService().flush();
@@ -74,12 +76,15 @@ void main() {
     'paused patches retain verified bytes, invalidate changed entities and clean up on cancel',
     () async {
       final service = DownloadService();
+      await ApiClient.persistSessionInfo(accessToken: 'fixture', userId: 7, serverBaseUrl: 'https://origin.test');
+      service.confirmRestart = (_, reason) async => reason.contains('版本');
       final directory = Directory(await service.downloadDir);
       final ranges = <String?>[];
       var tag = '"one"';
       Future<void> pauseAfterChunk({String target = 'game', int prefix = 0}) async {
         final result = await service.downloadPatch(
           appId: '100',
+          serverBaseUrl: 'https://origin.test',
           installDir: root.path,
           targetDir: target,
           patchFilename: 'patch.zip',

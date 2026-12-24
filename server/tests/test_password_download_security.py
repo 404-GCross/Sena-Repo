@@ -21,6 +21,7 @@ from cli import users
 from cli.common import CliError
 from database import Base, get_session
 from models.user import PASSWORD_SCHEME, User, UserOAuthBinding, UserSession, hash_password, verify_password
+from services.file_source import local_revision
 
 
 class PasswordPrimitiveTests(unittest.TestCase):
@@ -150,6 +151,48 @@ class PasswordAndSignedDownloadTests(unittest.IsolatedAsyncioTestCase):
         response = await self.api.post("/api/download/7/11/link", headers=self.headers(token or self.token_a))
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["url"]
+
+    async def test_download_range_requires_current_file_and_digest(self):
+        self.version.source_revision = local_revision(self.file.stat())
+        self.version.checksum_algo = 'sha256'
+        self.version.checksum = hashlib.sha256(self.file.read_bytes()).hexdigest()
+        url = '/api/download/7/11/link'
+        self.assertIn((await self.api.post(url)).status_code, (401, 403))
+        link = (await self.api.post(url, headers=self.headers(self.token_a))).json()
+        self.assertEqual(link['sha256'], self.version.checksum)
+        full = await self.api.get(link['url'])
+        tag = full.headers['etag']
+        head = await self.api.head(link['url'], headers={'if-match': tag})
+        self.assertEqual((head.status_code, head.content, head.headers['etag']), (200, b'', tag))
+        self.assertEqual(head.headers['content-length'], str(len(full.content)))
+        self.assertEqual(full.headers['x-sena-download-head'], '1')
+        self.assertEqual((await self.api.head(self.alter(link['url'], signature='invalid'))).status_code, 403)
+        headers = {'range': 'bytes=2-4', 'if-match': tag}
+        part = await self.api.get(link['url'], headers=headers)
+        self.assertEqual((part.status_code, part.content, part.headers['etag']), (206, full.content[2:5], tag))
+        self.assertEqual(part.headers['content-range'], f'bytes 2-4/{len(full.content)}')
+        self.assertEqual((await self.api.get(link['url'], headers={'range': 'bytes=999-'})).status_code, 416)
+        self.assertEqual((await self.api.get(link['url'], headers={'if-match': f'W/{tag}'})).status_code, 412)
+        replacement = self.root / 'replacement'
+        replacement.write_bytes(b'x' * len(full.content))
+        replacement.replace(self.file)
+        self.assertEqual((await self.api.head(link['url'], headers=headers)).status_code, 412)
+        self.assertEqual((await self.api.get(link['url'], headers=headers)).status_code, 412)
+        self.assertIsNone((await self.api.post(url, headers=self.headers(self.token_a))).json()['sha256'])
+        self.assertNotEqual((await self.api.get(link['url'])).headers['etag'], tag)
+
+    async def test_patch_range_uses_same_conditional_contract(self):
+        with patch.object(steam_patch, 'find_patch_entry', return_value={'file': self.file.name}), \
+                patch.object(steam_patch, '_enrich_patch_record', side_effect=lambda entry: entry), \
+                patch.object(steam_patch, 'local_patch_file_from_entry', new=AsyncMock(return_value=self.file)):
+            headers = self.headers(self.admin_token)
+            url = '/api/steam/patches/test/download'
+            response = await self.api.get(url, headers={**headers, 'range': 'bytes=0-0'})
+            self.assertEqual(response.status_code, 206, response.text)
+            self.assertEqual(response.content, self.file.read_bytes()[:1])
+            self.assertEqual(response.headers['etag'], (await self.api.get(url, headers=headers)).headers['etag'])
+            changed = await self.api.get(url, headers={**headers, 'if-match': '"old"'})
+            self.assertEqual(changed.status_code, 412)
 
     @staticmethod
     def alter(url, **changes):

@@ -11,6 +11,7 @@ from typing import Annotated
 
 from api.auth import get_current_user, require_admin, require_request_session
 from api.download import (
+    _serve_local_file,
     build_signed_patch_url,
     patch_download_ttl,
     signed_download_session,
@@ -19,7 +20,6 @@ from api.download import (
 from config import load_config
 from database import get_session
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
 from models.file_source import FileSource, SteamPatchRoot
 from models.user import User
@@ -721,12 +721,7 @@ async def serve_patch_file(lookup_key: str, request: Request, session: AsyncSess
         patch_file = await local_patch_file_from_entry(entry, patches_dir, session)
         if patch_file and patch_file.is_file():
             logger.info("Patch download (local): lookup_key=%s file=%s", lookup_key, patch_file.name)
-            return FileResponse(
-                path=str(patch_file),
-                filename=patch_file.name,
-                media_type="application/octet-stream",
-                headers={"Accept-Ranges": "bytes"},
-            )
+            return _serve_local_file(request, patch_file, patch_file.name)
 
     if not is_admin or not patches_dir.exists():
         raise HTTPException(status_code=404, detail="Patch directory not found")
@@ -735,14 +730,10 @@ async def serve_patch_file(lookup_key: str, request: Request, session: AsyncSess
         logger.warning("Patch download failed, file not found: lookup_key=%s", lookup_key)
         raise HTTPException(status_code=404, detail=f"Patch file for {lookup_key} not found")
     logger.info("Patch download (fallback): lookup_key=%s file=%s", lookup_key, patch_file.name)
-    return FileResponse(
-        path=str(patch_file),
-        filename=patch_file.name,
-        media_type="application/octet-stream",
-        headers={"Accept-Ranges": "bytes"},
-    )
+    return _serve_local_file(request, patch_file, patch_file.name)
 
 
+@router.head('/patches/{lookup_key}/download', name='head_patch')
 @router.get("/patches/{lookup_key}/download")
 async def download_patch(
     lookup_key: str,
@@ -782,6 +773,7 @@ async def create_patch_download_link(
 signed_router = APIRouter(prefix="/api/download", tags=["steam-patch"])
 
 
+@signed_router.head('/signed/steam-patch/{lookup_key}', name='head_signed_patch')
 @signed_router.get("/signed/steam-patch/{lookup_key}", name="download_signed_patch")
 async def download_signed_patch(
     lookup_key: str,

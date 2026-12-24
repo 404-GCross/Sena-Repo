@@ -31,9 +31,9 @@ extension _GameInstall on DownloadService {
       t.outputPath = "$outDir${Platform.pathSeparator}$gameDir";
       _logTaskEvent('download.completed', '已使用密码完成解压', t, origin: origin);
       _emit();
-      NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
+      NotificationService().showCompleted(id: t.notificationId, gameName: t.gameName);
     } catch (e) {
-      NotificationService().cancel(t.gameId);
+      NotificationService().cancel(t.notificationId);
       if (e is! ArchiveRollbackException && _stopped(t)) return;
       final errStr = "$e";
       if (_isEncryptedError(errStr)) {
@@ -65,16 +65,8 @@ extension _GameInstall on DownloadService {
       final (outDir, gameDir) = await _installLocation(t, dir);
       if (_stopped(t)) return;
 
-      if (t.downloadUrl.isEmpty) {
-        if (t.authUserId == null || tokenForServer(t.serverBaseUrl, userId: t.authUserId) == null) {
-          t.state = DownloadStatus.paused;
-          t.error = '请先登录原服务器和账号再继续下载';
-          _emit();
-          return;
-        }
-        await _refreshSignedDownloadLink(t);
-        await refreshPasswordFromServer(t);
-      }
+      if (!_ownsSession(t)) return _pauseForLogin(t);
+      if (t.downloadUrl.isEmpty) await refreshPasswordFromServer(t);
       if (t.expectedBytes > 0 &&
           !await _ensureFreeSpace(t, dir, t.expectedBytes * 2 + 512 * 1024 * 1024)) {
         return;
@@ -96,7 +88,7 @@ extension _GameInstall on DownloadService {
         _onDownloadStarted();
         _emit();
         NotificationService().showDownloadProgress(
-          id: t.gameId,
+          id: t.notificationId,
           gameName: t.gameName,
           progress: 0,
           receivedBytes: 0,
@@ -179,12 +171,14 @@ extension _GameInstall on DownloadService {
             origin: origin,
           );
           _emit();
-          NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
+          NotificationService().showCompleted(id: t.notificationId, gameName: t.gameName);
           return;
         }
 
         // Phase 2: extract
         t.state = DownloadStatus.extracting;
+        NotificationService().showDownloadProgress(id: t.notificationId, gameName: t.gameName,
+            progress: 0, receivedBytes: 0, totalBytes: 0, status: '正在解压');
         t.progress = 0.0;
         _emit();
         await Future.delayed(const Duration(milliseconds: 100));
@@ -264,7 +258,7 @@ extension _GameInstall on DownloadService {
         fields: {"game": t.gameName, "bytes": t.receivedBytes},
         origin: origin,
       );
-      NotificationService().showCompleted(id: t.gameId, gameName: t.gameName);
+      NotificationService().showCompleted(id: t.notificationId, gameName: t.gameName);
     } catch (e) {
       if (e is ArchiveRollbackException) {
         _logTaskEvent(
@@ -274,7 +268,7 @@ extension _GameInstall on DownloadService {
           level: LogLevel.error,
           origin: origin,
         );
-        NotificationService().cancel(t.gameId);
+        NotificationService().cancel(t.notificationId);
         t.state = DownloadStatus.failed;
         t.needsPassword = false;
         t.error = "$e";
@@ -282,11 +276,11 @@ extension _GameInstall on DownloadService {
         return;
       }
       if (t._cancelled) {
-        NotificationService().cancel(t.gameId);
+        NotificationService().cancel(t.notificationId);
         return;
       }
       if (t.state == DownloadStatus.paused) return;
-      NotificationService().cancel(t.gameId);
+      NotificationService().cancel(t.notificationId);
       final errStr = "$e";
       LoggerService().record(
         LogLevel.error,

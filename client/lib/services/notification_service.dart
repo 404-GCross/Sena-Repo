@@ -62,6 +62,8 @@ class NotificationService {
     required double progress,
     required int receivedBytes,
     required int totalBytes,
+    String? status,
+    int speed = 0,
   }) async {
     if (!Platform.isAndroid || !_initialized) return id;
     if (!await ensurePermission()) return id;
@@ -80,10 +82,9 @@ class NotificationService {
     try {
       await _plugin.show(
         id,
-        "正在下载: $gameName",
-        totalBytes > 0
-            ? "${(progressRatio * 100).toStringAsFixed(0)}% · ${_fmtSize(receivedBytes)} / ${_fmtSize(totalBytes)}"
-            : "下载中...",
+        "${status ?? '正在下载'}: $gameName",
+        [if (totalBytes > 0) '${(progressRatio * 100).toStringAsFixed(0)}% · ${_fmtSize(receivedBytes)} / ${_fmtSize(totalBytes)}'
+         else _fmtSize(receivedBytes), if (speed > 0) '${_fmtSize(speed)}/s'].join(' · '),
         NotificationDetails(
           android: AndroidNotificationDetails(
             "download_progress",

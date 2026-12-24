@@ -310,10 +310,31 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
     WidgetsBinding.instance.scheduleFrame();
   }
 
+  Future<bool> _confirmDownloadRestart(DownloadTask task, String reason) async {
+    final context = _navigator.currentState?.overlay?.context;
+    if (!mounted || context == null) return false;
+    String size(int bytes) => '${(bytes / 1048576).toStringAsFixed(1)} MB';
+    return await showAppDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('无法继续原下载任务'),
+        content: Text('${task.fileName}\n\n$reason。\n'
+            '已记录进度：${size(task.receivedBytes)}${task.totalBytes > 0 ? ' / ${size(task.totalBytes)}' : ''}\n\n'
+            '重新下载会清除当前任务的临时数据。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('重新下载')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('保留断点')),
+        ],
+      ),
+    ) ?? false;
+  }
+
   @override
   void initState() {
     super.initState();
     SecureStore.unavailable.addListener(_storageChanged);
+    DownloadService().confirmRestart = _confirmDownloadRestart;
     _storageChanged();
     unawaited(SecureStore.migrateLegacy());
     if (Platform.isWindows || Platform.isLinux) {
@@ -468,6 +489,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
 
   @override
   void dispose() {
+    DownloadService().confirmRestart = null;
     SecureStore.unavailable.removeListener(_storageChanged);
     windowManager.removeListener(this);
     super.dispose();

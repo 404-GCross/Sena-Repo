@@ -1,4 +1,4 @@
-"""File download API - uses FileResponse for reliable async file serving."""
+"""Signed downloads with conditional single-range transfers."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +31,7 @@ from models.file_source import FileSource
 from models.game import Game, GameVersion
 from models.root_directory import RootDirectory
 from models.user import User, UserSession
-from services.file_source import adapter_from_source, matches_local_revision
+from services.file_source import adapter_from_source, local_revision, matches_local_revision
 from utils.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,7 @@ class ManagerInstallLinkResponse(BaseModel):
 class DownloadLinkResponse(BaseModel):
     url: str
     expires_at: int
+    sha256: str | None = None
 
 
 async def _get_game_and_version(
@@ -434,40 +435,58 @@ def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
     return start, min(end, file_size - 1)
 
 
-async def _iter_file_range(file_path: Path, start: int, end: int):
+def _check_if_match(request: Request, tag: str | None):
+    condition = request.headers.get('if-match')
+    if condition is not None and condition.strip() != '*':
+        if not tag or tag not in [item.strip() for item in condition.split(',')]:
+            raise HTTPException(412, '文件版本已变化，请重新确认下载')
+
+
+def _local_tag(info: os.stat_result) -> str | None:
+    if not info.st_ino or not info.st_mtime_ns or not info.st_ctime_ns:
+        return None
+    revision = f'{local_revision(info)}:{info.st_size}'
+    return '"' + hashlib.sha256(revision.encode()).hexdigest() + '"'
+
+
+async def _iter_file_range(file_path: Path, start: int, end: int, info: os.stat_result):
     with file_path.open("rb") as handle:
         handle.seek(start)
         remaining = end - start + 1
         while remaining > 0:
             chunk = await asyncio.to_thread(handle.read, min(1024 * 1024, remaining))
-            if not chunk:
-                break
+            current = os.fstat(handle.fileno())
+            if not chunk or current.st_size != info.st_size or local_revision(current) != local_revision(info):
+                # Headers may already be sent. End the transfer short rather than mixing revisions.
+                raise OSError('Download source changed during transfer')
             remaining -= len(chunk)
             yield chunk
 
 
 def _serve_local_file(request: Request, file_path: Path, filename: str):
     range_header = request.headers.get("range")
-    file_size = file_path.stat().st_size
+    info = file_path.stat()
+    file_size = info.st_size
+    tag = _local_tag(info)
+    _check_if_match(request, tag)
+    headers = _download_headers(filename)
+    headers['X-Sena-Download-Head'] = '1'
+    if tag:
+        headers['ETag'] = tag
+    if request.headers.get('if-range') and request.headers['if-range'] != tag:
+        range_header = None
+    start, end = 0, file_size - 1
     if range_header:
         start, end = _parse_range_header(range_header, file_size)
-        headers = {
-            **_download_headers(filename),
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Content-Length": str(end - start + 1),
-        }
-        return StreamingResponse(
-            _iter_file_range(file_path, start, end),
-            status_code=206,
-            media_type="application/octet-stream",
-            headers=headers,
-        )
-
-    return FileResponse(
-        path=str(file_path),
-        filename=filename,
+        headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
+    headers['Content-Length'] = str(end - start + 1)
+    if request.method == 'HEAD':
+        return Response(headers=headers, media_type='application/octet-stream', status_code=206 if range_header else 200)
+    return StreamingResponse(
+        _iter_file_range(file_path, start, end, info),
+        status_code=206 if range_header else 200,
         media_type="application/octet-stream",
-        headers=_download_headers(filename),
+        headers=headers,
     )
 
 
@@ -522,13 +541,13 @@ async def _open_openlist_proxy_stream(
     version: GameVersion,
     range_header: str | None,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
-    headers = {"User-Agent": "Mozilla/5.0 Sena-Repo Manager Proxy"}
+    headers = {"User-Agent": "Mozilla/5.0 Sena-Repo Manager Proxy", "Accept-Encoding": "identity"}
     if range_header:
         headers["Range"] = range_header
-    timeout = httpx.Timeout(None, connect=20.0)
+    timeout = httpx.Timeout(45.0, connect=20.0)
     last_error: Exception | None = None
     force_refresh_url = False
-    for attempt in range(5):
+    for attempt in range(2):
         client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
         try:
             raw_url = await _cached_openlist_proxy_url(
@@ -538,12 +557,17 @@ async def _open_openlist_proxy_stream(
             )
             request = client.build_request("GET", raw_url, headers=headers)
             response = await client.send(request, stream=True)
+            if response.status_code in {404, 412, 416, 429}:
+                await response.aclose()
+                retry = response.headers.get('retry-after')
+                raise HTTPException(response.status_code, 'OpenList 文件请求失败',
+                                    headers={'Retry-After': retry} if retry else None)
             if response.status_code in _OPENLIST_PROXY_RETRYABLE_STATUSES:
                 status_code = response.status_code
                 await response.aclose()
                 await client.aclose()
                 force_refresh_url = status_code in {401, 403}
-                if attempt < 4:
+                if attempt == 0:
                     logger.warning(
                         "OpenList proxy upstream retry gid=%s vid=%s status=%s range=%s attempt=%s",
                         version.game_id,
@@ -573,22 +597,24 @@ async def _open_openlist_proxy_stream(
                     status_code=502,
                     detail=f"OpenList 下载失败: {status_code}",
                 )
-            if range_header and response.status_code != 206:
+            if (response.status_code not in {200, 206}
+                    or response.headers.get('content-encoding', 'identity') != 'identity'
+                    or 'text/html' in response.headers.get('content-type', '').lower()):
                 await response.aclose()
                 await client.aclose()
                 logger.warning(
-                    "OpenList proxy upstream ignored range gid=%s vid=%s status=%s range=%s",
+                    "OpenList proxy invalid response gid=%s vid=%s status=%s range=%s",
                     version.game_id,
                     version.id,
                     response.status_code,
                     range_header,
                 )
-                raise HTTPException(status_code=502, detail="OpenList 未返回有效分块响应")
+                raise HTTPException(status_code=502, detail="OpenList 未返回有效文件响应")
             return client, response
         except HTTPException as exc:
             await client.aclose()
             last_error = exc
-            if exc.status_code in _OPENLIST_PROXY_RETRYABLE_STATUSES and attempt < 4:
+            if exc.status_code in {401, 403, 500, 502, 503, 504} and attempt == 0:
                 logger.warning(
                     "OpenList proxy URL retry gid=%s vid=%s status=%s range=%s attempt=%s",
                     version.game_id,
@@ -604,7 +630,7 @@ async def _open_openlist_proxy_stream(
         except httpx.HTTPError as exc:
             await client.aclose()
             last_error = exc
-            if attempt < 4:
+            if attempt == 0:
                 logger.warning(
                     "OpenList proxy transport retry gid=%s vid=%s error=%s range=%s attempt=%s",
                     version.game_id,
@@ -618,6 +644,21 @@ async def _open_openlist_proxy_stream(
     raise HTTPException(status_code=502, detail="OpenList 下载请求失败，请稍后重试") from last_error
 
 
+def _proxy_tag(response: httpx.Response) -> str | None:
+    tag = response.headers.get('etag', '')
+    if not re.fullmatch(r'"[!#-~]+"', tag):
+        return None
+    target = response.url.copy_with(query=None, fragment=None)
+    return '"' + hashlib.sha256(f'{target}\n{tag}'.encode()).hexdigest() + '"'
+
+
+def _check_proxy_range(response: httpx.Response, start: int, end: int, size: int):
+    if (response.status_code != 206 or
+            response.headers.get('content-range') != f'bytes {start}-{end}/{size}' or
+            response.headers.get('content-length', str(end - start + 1)) != str(end - start + 1)):
+        raise HTTPException(502, 'OpenList 分块范围不匹配')
+
+
 async def _iter_openlist_proxy_range(
     adapter,
     version: GameVersion,
@@ -625,6 +666,7 @@ async def _iter_openlist_proxy_range(
     end: int,
     lock: asyncio.Lock,
     semaphore: asyncio.Semaphore,
+    tag: str,
 ):
     cursor = start
     while cursor <= end:
@@ -642,17 +684,24 @@ async def _iter_openlist_proxy_range(
                             version,
                             f"bytes={cursor}-{segment_end}",
                         )
+                        _check_proxy_range(upstream, cursor, segment_end, version.file_size)
+                        if _proxy_tag(upstream) != tag:
+                            raise HTTPException(412, 'OpenList 文件版本变化')
                         await asyncio.sleep(_OPENLIST_PROXY_OPEN_COOLDOWN_SECONDS)
 
                     async for chunk in upstream.aiter_bytes(1024 * 1024):
                         if not chunk:
                             continue
+                        if cursor + len(chunk) > segment_end + 1:
+                            raise HTTPException(502, 'OpenList 分块长度异常')
                         cursor += len(chunk)
                         yield chunk
 
                     if cursor <= segment_end:
                         raise httpx.RemoteProtocolError("upstream closed before segment completed")
             except (HTTPException, httpx.HTTPError) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code in {404, 412, 416, 429}:
+                    raise
                 failures += 1
                 if failures >= 4:
                     logger.error(
@@ -710,8 +759,49 @@ async def _serve_openlist_proxy_download(
     lock = await _openlist_proxy_lock(version)
     semaphore = await _openlist_proxy_semaphore(version)
 
+    async with semaphore, lock:
+        client, response = await _open_openlist_proxy_stream(adapter, version, 'bytes=0-0')
+        try:
+            tag = _proxy_tag(response)
+            if response.status_code == 206:
+                _check_proxy_range(response, 0, 0, file_size)
+            else:
+                tag = None
+            _check_if_match(request, tag)
+            if response.status_code == 206 and range_header == 'bytes=0-0':
+                if tag:
+                    headers['ETag'] = tag
+                value = await anext(response.aiter_bytes(2), b'')
+                if len(value) != 1:
+                    raise HTTPException(502, 'OpenList 探测长度不匹配')
+                return Response(value, status_code=206, headers=headers, media_type='application/octet-stream')
+        finally:
+            await response.aclose()
+            await client.aclose()
+    if tag:
+        headers['ETag'] = tag
+    else:
+        # Without a stable validator never assemble a file from several upstream requests.
+        headers.pop('Content-Range', None)
+        headers['Accept-Ranges'] = 'none'
+        status_code = 200
+        if file_size:
+            headers['Content-Length'] = str(file_size)
+
     async def stream_body():
-        if file_size <= 0:
+        if request.method == 'HEAD':
+            return
+        if not tag:
+            async with semaphore:
+                client, response = await _open_openlist_proxy_stream(adapter, version, None)
+                try:
+                    if response.status_code != 200:
+                        raise HTTPException(502, 'OpenList 未返回完整文件')
+                    async for chunk in response.aiter_bytes(1024 * 1024):
+                        yield chunk
+                finally:
+                    await response.aclose()
+                    await client.aclose()
             return
         async for chunk in _iter_openlist_proxy_range(
             adapter,
@@ -720,6 +810,7 @@ async def _serve_openlist_proxy_download(
             end,
             lock,
             semaphore,
+            tag,
         ):
             yield chunk
 
@@ -842,6 +933,7 @@ async def _manager_download_url(
     )
 
 
+@router.head('/signed/{game_id}/{version_id}', name='head_signed_game_version')
 @router.get("/signed/{game_id}/{version_id}", name="download_signed_game_version")
 async def download_signed_game_version(
     game_id: int,
@@ -909,11 +1001,17 @@ async def create_download_link(
         version.id,
         version.source_type or "local",
     )
+    checksum = _cached_version_sha256(version)
+    if version.source_type == 'openlist' and checksum:
+        checksum = await _openlist_metadata_sha256(version, session)
+    elif checksum and not await asyncio.to_thread(matches_local_revision, version):
+        checksum = None
     return DownloadLinkResponse(
         url=_build_signed_download_url(
             request, game_id, version_id, expires_at, auth_session=require_request_session(request, user)
         ),
         expires_at=expires_at,
+        sha256=checksum,
     )
 
 
@@ -1019,6 +1117,7 @@ async def create_manager_install_link(
     )
 
 
+@router.head('/{game_id}/{version_id}', name='head_game_version')
 @router.get("/{game_id}/{version_id}")
 async def download_game_version(
     game_id: int,

@@ -39,23 +39,23 @@ part 'download/aria2.dart';
 part 'download/parallel.dart';
 part 'download/http.dart';
 part 'download/transfer.dart';
+part 'download/probe.dart';
+part 'download/bandwidth.dart';
+part 'download/integrity.dart';
 part 'download/game_install.dart';
 part 'download/patch_install.dart';
 
 const _maxRetries = 3;
-const _retryDelays = [1, 3, 7]; // seconds
+const _retryDelays = [2, 5, 15];
 const _downloadConnectTimeout = Duration(seconds: 20);
 const _downloadIdleTimeout = Duration(seconds: 45);
 const _downloadUserAgent = "Sena-Repo Downloader";
 const _browserDownloadUserAgent =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
-const List<int> _openListAria2SplitCandidates = [4, 2, 1];
 const _parallelDownloadMinSize = 32 * 1024 * 1024;
 const _parallelDownloadMinPartSize = 8 * 1024 * 1024;
 const _parallelDownloadMaxParts = 8;
-const _parallelDownloadMax429RetriesAtOne = 5;
-const _parallelDownloadMaxTransientRetriesAtOne = 3;
 
 class DownloadService {
   static final DownloadService _instance = DownloadService._();
@@ -76,26 +76,30 @@ class DownloadService {
   static const _foregroundChannel = MethodChannel("com.github.senarepo/foreground");
   static const _storageChannel = MethodChannel("com.github.senarepo/storage");
 
-  Future<void> _startForegroundService() async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _foregroundChannel.invokeMethod("start");
-    } catch (_) {}
+  bool _foreground = false;
+  Future<void> _foregroundChanges = Future.value();
+
+  void _setForeground(bool active) {
+    if (!Platform.isAndroid || _foreground == active) return;
+    _foreground = active;
+    _foregroundChanges = _foregroundChanges.then((_) async {
+      try {
+        await _foregroundChannel.invokeMethod(active ? 'start' : 'stop');
+      } catch (error) {
+        if (_foreground == active) _foreground = !active;
+        LoggerService().warn('Android 下载服务状态同步失败：${error.runtimeType}');
+      }
+    });
   }
 
-  Future<void> _stopForegroundService() async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _foregroundChannel.invokeMethod("stop");
-    } catch (_) {}
-  }
+  bool _hasActiveDownloads() =>
+      _tasks.any((task) => task.state.active) ||
+      _patchInjections.values.any((task) => task.state.active);
 
-  bool _hasActiveDownloads() => _tasks.any((task) => task.state.active);
-
-  void _onDownloadStarted() => _startForegroundService();
+  void _onDownloadStarted() => _setForeground(true);
 
   void _onDownloadEnded() {
-    if (!_hasActiveDownloads()) _stopForegroundService();
+    if (!_hasActiveDownloads()) _setForeground(false);
   }
 
   Future<void> get ready => _ready;
@@ -106,15 +110,20 @@ class DownloadService {
   int? _maxConcurrentDownloads;
   int? _downloadSpeedLimitKbps;
   bool _schedulingDownloads = false;
-  DateTime _speedWindowStart = DateTime.now();
-  int _speedWindowBytes = 0;
+  final _transfers = <DownloadTask>{};
+  final _sourceLimits = <String, (int, DateTime)>{};
+  Future<bool> Function(DownloadTask task, String reason)? confirmRestart;
+  Future<void> _dialogs = Future.value();
 
   final _patchInjections = <String, DownloadTask>{};
   final _pausedPatches = <String, _PausedPatch>{};
 
   void cancelPatchInjection(String appId) {
-    final paused = _pausedPatches.remove(appId);
-    if (paused != null) unawaited(_discardPatchFiles(paused.file));
+    final paused = _pausedPatches[appId];
+    if (paused != null && _ownsSession(paused.task)) {
+      _pausedPatches.remove(appId);
+      unawaited(_discardPatchFiles(paused.file));
+    }
     final task = _patchInjections[appId];
     if (task == null || task.state == DownloadStatus.done) return;
     task.state = DownloadStatus.cancelled;
@@ -132,7 +141,8 @@ class DownloadService {
   }
 
   Stream<List<DownloadTask>> get tasks => _controller.stream;
-  List<DownloadTask> get currentTasks => List.unmodifiable(_tasks);
+  List<DownloadTask> get currentTasks =>
+      List.unmodifiable(_tasks.where((task) => task.serverBaseUrl != null && _ownsSession(task)));
 
   // ── download directory ──
 
@@ -194,7 +204,7 @@ class DownloadService {
     final free = await _availableBytes(path);
     if (_stopped(t)) return false;
     if (free == null || free >= needed) return true;
-    t.state = DownloadStatus.failed;
+    t.state = DownloadStatus.paused;
     t.error =
         "存储空间不足：需要约 ${_formatSize(needed)}，剩余 ${_formatSize(free)}。"
         "请清理空间或更换下载目录。";
@@ -255,8 +265,6 @@ class DownloadService {
 
   Future<void> setDownloadSpeedLimitKbps(int value) async {
     _downloadSpeedLimitKbps = value < 0 ? 0 : value;
-    _speedWindowStart = DateTime.now();
-    _speedWindowBytes = 0;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt("download_speed_limit_kbps", _downloadSpeedLimitKbps!);
     await LoggerService().record(
@@ -370,6 +378,7 @@ class DownloadService {
     String? bgUrl,
     String? extractPassword,
     int expectedBytes = 0,
+    String? expectedSha256,
   }) {
     final task =
         DownloadTask(
@@ -378,6 +387,7 @@ class DownloadService {
             fileName: fileName,
             downloadUrl: downloadUrl,
             expiresAt: expiresAt,
+            expectedSha256: expectedSha256,
             serverBaseUrl: serverOrigin(serverBaseUrl),
             authUserId: authUserId,
             gameName: gameName,
@@ -409,6 +419,7 @@ class DownloadService {
     if (task.state == DownloadStatus.downloading || task.state == DownloadStatus.retrying) {
       _closeTaskClients(task);
       task.state = DownloadStatus.paused;
+      NotificationService().cancel(task.notificationId);
       _emit();
       _scheduleDownloads();
       _logTaskEvent("download.paused", "已暂停下载", task);
@@ -427,6 +438,7 @@ class DownloadService {
         task._resumeRequested = true;
         return;
       }
+      task.error = null;
       task.state = DownloadStatus.pending;
       _emit();
       _scheduleDownloads();
@@ -466,7 +478,7 @@ class DownloadService {
 
   Future<void> refreshPasswordFromServer(DownloadTask task) async {
     final base = task.serverBaseUrl;
-    if (base == null || base.isEmpty) return;
+    if (base == null || base.isEmpty || !_ownsSession(task)) return;
     try {
       final resp = await http.get(
         Uri.parse("$base/api/games/${task.gameId}"),
@@ -510,14 +522,14 @@ class DownloadService {
       _closeTaskClients(task);
       task.state = DownloadStatus.cancelled;
       task.error = "已取消";
-      NotificationService().cancel(task.gameId);
+      NotificationService().cancel(task.notificationId);
       _emit();
       if (!_runningTasks.contains(task)) unawaited(_cleanupTemp(task));
       _scheduleDownloads();
       _logTaskEvent("download.cancelled", "已取消下载", task);
     } else if (task.state == DownloadStatus.failed) {
       task.state = DownloadStatus.cancelled;
-      NotificationService().cancel(task.gameId);
+      NotificationService().cancel(task.notificationId);
       _emit();
       _cleanupTemp(task);
       _logTaskEvent("download.cancelled", "已取消失败任务", task);
@@ -535,6 +547,8 @@ class DownloadService {
   String? _extractorProbeOk;
   String? _extractorFailure;
   String? _aria2Path;
+  String? _ariaCa;
+  Future<String?>? _ariaSetup;
   bool _userSkippedSetup = false;
   Future<bool> Function()? onSetupNeeded;
 
@@ -643,8 +657,8 @@ class DownloadService {
   }
 
   void _emit({bool save = true}) {
-    _controller.add(List.unmodifiable(_tasks));
+    _controller.add(currentTasks);
     if (save) _saveTasks();
-    if (!_hasActiveDownloads()) _stopForegroundService();
+    _onDownloadEnded();
   }
 }

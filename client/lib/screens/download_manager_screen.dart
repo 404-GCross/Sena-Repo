@@ -31,6 +31,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
   List<DownloadTask> _tasks = [];
   StreamSubscription? _sub;
   final _pwdCtrls = <int, TextEditingController>{};
+  final _expanded = <String>{};
 
   @override
   void initState() {
@@ -180,6 +181,7 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
                 style: AppText.label.copyWith(color: hintColor(context)),
               ),
               if (_isActiveTask(t)) _progressSection(t, compact: compact),
+              if (t.engine.isNotEmpty) _details(t),
               if (t.status == "done" && t.outputPath != null)
                 _completedSection(t),
               if (t.error != null) _errorSection(t.error!),
@@ -194,6 +196,36 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
       t.state.transferring ||
       t.status == "paused" ||
       t.status == "extracting";
+
+  Widget _details(DownloadTask task) {
+    final expanded = _expanded.contains(task.taskId);
+    final caption = AppText.caption.copyWith(color: hintColor(context));
+    final source = task.sourceType == 'openlist' ? 'OpenList' : 'Sena 本地文件';
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      TextButton.icon(
+        onPressed: () => setState(() {
+          if (expanded) {
+            _expanded.remove(task.taskId);
+          } else {
+            _expanded.add(task.taskId);
+          }
+        }),
+        icon: Icon(expanded ? Icons.expand_less : Icons.expand_more, size: 17),
+        label: Text('下载详情 · ${task.engine}', style: AppText.caption),
+        style: TextButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
+      ),
+      if (expanded)
+        Wrap(spacing: 18, runSpacing: 6, children: [
+          Text('$source · ${task.protocol}', style: caption),
+          Text('当前连接 ${task.connections ?? '未知'} · 上限 ${task.maxConnections}', style: caption),
+          Text(task.supportsResume ? '强 ETag · 支持续传' : '单次传输 · 不支持断点续传', style: caption),
+          if (task.digestVerified) Text('SHA-256 校验通过', style: caption),
+          if (task.averageSpeed > 0) Text('平均 ${_formatSpeed(task.averageSpeed)}', style: caption),
+          Text('传输用时 ${downloadDuration(task.elapsed)}', style: caption),
+          Text('重试 ${task.retryCount} 次 · 刷新链接 ${task.refreshCount} 次', style: caption),
+        ]),
+    ]);
+  }
 
   Widget? _taskActions(DownloadTask t, {required bool compact}) {
     if (t.state.transferring || t.state == DownloadStatus.extracting) {
@@ -334,14 +366,14 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
     final statusText = t.status == "extracting"
         ? "解压中..."
         : t.totalBytes > 0
-            ? "${(t.progress * 100).toStringAsFixed(0)}% · ${_fmtSize(t.receivedBytes)} / ${_fmtSize(t.totalBytes)}"
+            ? "${(t.progress * 100).toStringAsFixed(0)}% · ${_fmtSize(t.checkedBytes ?? t.receivedBytes)} / ${_fmtSize(t.totalBytes)}"
             : t.receivedBytes > 0
                 ? "已下载 ${_fmtSize(t.receivedBytes)}"
                 : t.headersReceived
                     ? "已连接，等待数据..."
                     : "正在连接...";
-    final trailingText = t.state == DownloadStatus.retrying ? '正在重试...' : t.status == "downloading"
-        ? _formatSpeed(t.speedBytesPerSecond)
+    final trailingText = t.status == "downloading" && t.speedBytesPerSecond > 0
+        ? [_formatSpeed(t.speedBytesPerSecond), if (t.eta != null) '剩余 ${t.eta}'].join(' · ')
         : t.status == "paused"
             ? "已暂停"
             : null;
@@ -362,6 +394,11 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
             ),
           ),
           const SizedBox(height: 6),
+          if (t.activity != null) Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(t.activity!, style: AppText.caption.copyWith(color:
+                t.idleSeconds >= 10 || t.state == DownloadStatus.retrying ? Colors.orange : hintColor(context))),
+          ),
           if (compact)
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,

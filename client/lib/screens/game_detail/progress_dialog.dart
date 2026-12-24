@@ -195,7 +195,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
             ],
           ),
         if (_task.status == "paused")
-          Row(
+          Wrap(
             children: [
               FilledButton(
                 onPressed: () => DownloadService().resumeTask(_task),
@@ -208,6 +208,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
                 onPressed: _cancelAndClose,
                 child: const Text("取消", style: TextStyle(color: Colors.red)),
               ),
+              TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
             ],
           ),
         if (_task.state.transferring || _task.state == DownloadStatus.extracting)
@@ -300,6 +301,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
   }
 
   String _downloadProgressLabel() {
+    if (_task.checkedBytes != null) return '校验 ${(100 * _task.progress).toStringAsFixed(0)}%';
     if (_task.totalBytes > 0) {
       return "${(_task.progress * 100).toStringAsFixed(0)}%";
     }
@@ -327,6 +329,8 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
               ),
             ),
             const SizedBox(height: 8),
+            if (_task.activity != null) Text(_task.activity!, style: AppText.bodySmall),
+            if (_task.eta != null) Text('预计剩余 ${_task.eta}', style: AppText.bodySmall),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -337,7 +341,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
                   ),
                 ),
                 Text(
-                  _formatSpeed(_task.speedBytesPerSecond),
+                  _task.speedBytesPerSecond <= 0 && _task.activity != null ? '' : _formatSpeed(_task.speedBytesPerSecond),
                   style: AppText.bodySmall.copyWith(
                     color: subTextColor(context),
                   ),
@@ -416,7 +420,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                "${(_task.progress * 100).toStringAsFixed(0)}% · 已暂停",
+                _task.error ?? "${(_task.progress * 100).toStringAsFixed(0)}% · 已暂停",
                 style: AppText.bodyMedium.copyWith(color: Colors.orange[300]),
               ),
             ),

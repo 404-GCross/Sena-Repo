@@ -55,13 +55,15 @@ class ManagerInstallLink {
 class DownloadLink {
   final String url;
   final int expiresAt;
+  final String? sha256;
 
-  DownloadLink({required this.url, required this.expiresAt});
+  DownloadLink({required this.url, required this.expiresAt, this.sha256});
 
   factory DownloadLink.fromJson(Map<String, dynamic> json) {
     return DownloadLink(
       url: json["url"]?.toString() ?? "",
       expiresAt: json["expires_at"] ?? 0,
+      sha256: json['sha256'] as String?,
     );
   }
 }
