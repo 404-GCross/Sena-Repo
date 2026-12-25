@@ -18,13 +18,21 @@ jobs:
   # ── Android APK ──────────────────────────────────
   build-android:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version_code: ${{ steps.apk.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve version
-        run: bash ../.github/scripts/resolve_release_version.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash ../.github/scripts/resolve_release_version.sh
+          bash ../.github/scripts/android_version.sh resolve
       - name: Sync version into code
         run: |
-          sed -i "s/versionName = \".*\"/versionName = \"${VERSION}\"/" android/app/build.gradle.kts
           sed -i "s/const appVersion = \".*\"/const appVersion = \"${VERSION}\"/" lib/utils/version.dart
           sed -i "s/^version: .*/version: ${VERSION}/" pubspec.yaml
       - uses: actions/setup-java@v4
@@ -73,7 +81,10 @@ jobs:
       - name: Generate app icons
         run: dart run flutter_launcher_icons
       - name: Build APK
-        run: flutter build apk --release
+        run: flutter build apk --release --build-name "$VERSION" --build-number "$ANDROID_VERSION_CODE"
+      - name: Verify Android APK version
+        id: apk
+        run: bash ../.github/scripts/android_version.sh verify build/app/outputs/flutter-apk/app-release.apk
       - name: Rename APK
         run: |
           mkdir -p dist
@@ -428,6 +439,9 @@ jobs:
   # Publish Release
   publish:
     needs: [build-android, build-windows, build-linux, build-server]
+    concurrency:
+      group: sena-android-publication
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -570,6 +584,12 @@ jobs:
           printf '\n' >> release_notes.md
           cat release_notes_download.md >> release_notes.md
           cat release_notes.md
+      - name: Guard Android versionCode across release channels
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_VERSION_CODE: ${{ needs.build-android.outputs.version_code }}
+        run: bash .github/scripts/android_version.sh publish
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:

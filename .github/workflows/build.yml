@@ -109,21 +109,24 @@ jobs:
   build-android:
     needs: [server-checks, flutter-analyze]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version_code: ${{ steps.apk.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Resolve version
-        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          V="dev-${GITHUB_SHA::7}"
-          echo "VERSION=$V" >> "$GITHUB_ENV"
-          echo "PACKAGE_VERSION=0.0.0" >> "$GITHUB_ENV"
+          echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          bash ../.github/scripts/android_version.sh resolve
 
       - name: Sync dev version into source
         run: |
-          sed -i "s/versionName = \".*\"/versionName = \"${PACKAGE_VERSION}\"/" android/app/build.gradle.kts
           sed -i "s/const appVersion = \".*\"/const appVersion = \"${VERSION}\"/" lib/utils/version.dart
-          sed -i "s/^version: .*/version: ${PACKAGE_VERSION}/" pubspec.yaml
 
       - uses: actions/setup-java@v4
         with:
@@ -184,7 +187,11 @@ jobs:
         run: dart run flutter_launcher_icons
 
       - name: Build APK (release)
-        run: flutter build apk --release
+        run: flutter build apk --release --build-name "$VERSION" --build-number "$ANDROID_VERSION_CODE"
+
+      - name: Verify Android APK version
+        id: apk
+        run: bash ../.github/scripts/android_version.sh verify build/app/outputs/flutter-apk/app-release.apk
 
       - name: Rename APK
         run: |
@@ -807,6 +814,9 @@ jobs:
   publish-dev-pre-release:
     if: github.event_name != 'pull_request'
     needs: [build-android, build-windows, build-linux, build-linux-arm64, build-server]
+    concurrency:
+      group: sena-android-publication
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -921,6 +931,13 @@ jobs:
             printf '| `Sena-Repo_Server_amd64_%s.tar.gz` | Server AMD64 | 服务端 Docker 离线镜像 |\n' "$VERSION"
             printf '| `Sena-Repo_Server_arm64_%s.tar.gz` | Server ARM64 | 服务端 Docker 离线镜像 |\n' "$VERSION"
           } > release_notes.md
+
+      - name: Guard Android versionCode across release channels
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_VERSION_CODE: ${{ needs.build-android.outputs.version_code }}
+        run: bash .github/scripts/android_version.sh publish
 
       - name: Move dev pre-release tag
         working-directory: .
