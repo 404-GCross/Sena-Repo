@@ -25,9 +25,21 @@ file; keep a single copy of the rules here. Long-form documentation lives on the
    explicitly asks to commit or publish them; do not stage, commit, or push them by default.
 8. For UI or interaction changes, present the design first (mockup or written design) and wait
    for explicit approval before implementing. Never implement from an unapproved design.
-9. Confirm the permission scope of any new feature before implementing it. Ask which roles
-   (owner / admin / user / anonymous) may use the new endpoint, screen, or command, then
-   enforce that scope on the server, mirror it in the client, and document it.
+9. Confirm access requirements with the user before implementing a new feature (see Permissions).
+   Bug fixes preserve existing permissions unless the user explicitly requests a change.
+
+## Permissions
+
+- Sena Repo has exactly two account roles: `admin` and `user`. Do not restore the retired
+  `owner` role, add guest accounts, or introduce other roles without explicit approval.
+- Before adding a server-backed feature, confirm whether it is for admins only or all signed-in
+  users. Enforce access on the server, mirror it in the client, and document the scope.
+- Require authentication by default. Get separate explicit approval before exposing a new
+  endpoint or an existing protected operation to unauthenticated requests.
+- An unauthenticated request has no account role. OpenList guest mode controls access to the
+  external file source only; it grants no access to Sena Repo.
+- Check host privileges and deployment-specific grants separately. An `admin` account alone
+  does not confer OS root privileges or authorize server updates.
 
 ## Repository Shape
 
