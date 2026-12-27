@@ -32,7 +32,8 @@ import "../widgets/app_shell.dart";
 import "beautify_screen.dart";
 import "log_screen.dart";
 import "profile_edit_screen.dart";
-import 'server_update_screen.dart';
+import 'update_center_screen.dart';
+import '../services/client_update_service.dart';
 import '../widgets/source_dialogs.dart';
 import '../widgets/scraper_controls.dart';
 import '../services/api_response_utils.dart';
@@ -205,11 +206,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         MaterialPageRoute(builder: (_) => const LogScreen()),
                       ),
                     ),
+                    Consumer<ClientUpdateService>(builder: (context, client, _) =>
+                      ListenableBuilder(listenable: updates, builder: (context, _) {
+                        final authorized = _isAdmin && updates.visible;
+                        return _menuItem(
+                          Icons.system_update_alt_rounded,
+                          Theme.of(context).colorScheme.primary,
+                          '更新中心',
+                          client.busy || client.ready ? client.headline
+                              : client.available && !client.ignored ? '客户端有新版本 · ${client.release!.version}'
+                              : authorized && updates.running ? updates.task!.message
+                              : authorized && updates.available ? '服务端有新版本 · ${updates.target!.version}'
+                              : authorized ? '客户端与服务端更新、切换通道' : '检查客户端版本、切换更新通道',
+                          () async {
+                            await openUpdateCenter(context);
+                            if (mounted && updates.current) await _loadServerVersion();
+                          },
+                        );
+                      })),
                   ]),
                   const SizedBox(height: 24),
                   _sectionHeader("服务端", Icons.dns_outlined),
                   const SizedBox(height: 8),
-                  ListenableBuilder(listenable: updates, builder: (context, _) => _menuCard([
+                  _menuCard([
                     if (_isAdmin)
                       _menuItem(Icons.auto_awesome, Colors.deepPurple, "智能体", "模型、独立代理、游戏与补丁偏好、任务记录",
                         () => Navigator.push(context, MaterialPageRoute(builder: (_) => AgentScreen(api: _api)))),
@@ -280,24 +299,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         );
                       },
                     ),
-                    if (_isAdmin && updates.visible)
-                      _menuItem(
-                        Icons.system_update_alt_rounded,
-                        Theme.of(context).colorScheme.primary,
-                        '服务端更新',
-                        updates.running ? updates.task!.message
-                            : updates.deployment == 'docker' ? 'Docker 宿主机更新说明'
-                            : !updates.supported ? '查看首次启用说明'
-                            : updates.available && updates.target?.channel == updates.channel
-                                ? '有新版本 · ${updates.target!.version}' : '检查版本、切换更新通道',
-                        () async {
-                          await Navigator.push(context, MaterialPageRoute(
-                            builder: (_) => ServerUpdateScreen(service: updates),
-                          ));
-                          if (mounted && updates.current) await _loadServerVersion();
-                        },
-                      ),
-                  ])),
+                  ]),
                   const SizedBox(height: 32),
                   _buildStatusSummary(),
                   const SizedBox(height: 16),

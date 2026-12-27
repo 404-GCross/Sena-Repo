@@ -64,8 +64,9 @@ const _protection =
     '切换版本前在服务器本地备份数据库、配置及关联图片。备份校验失败时停止更新。新版本启动失败时会尝试回滚程序、数据库和配置。';
 
 class ServerUpdateScreen extends StatefulWidget {
-  const ServerUpdateScreen({super.key, required this.service});
+  const ServerUpdateScreen({super.key, required this.service, this.tabs});
   final ServerUpdateService service;
+  final Widget? tabs;
   @override
   State<ServerUpdateScreen> createState() => _ServerUpdateScreenState();
 }
@@ -593,7 +594,7 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
           child: Column(
             children: [
               AppPageHeader(
-                title: '服务端更新',
+                title: widget.tabs == null ? '服务端更新' : '更新中心',
                 showTitle: true,
                 showBack: true,
                 actions: [
@@ -609,6 +610,7 @@ class _ServerUpdateScreenState extends State<ServerUpdateScreen> {
                     ),
                 ],
               ),
+              if (widget.tabs != null) widget.tabs!,
               Expanded(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(16),

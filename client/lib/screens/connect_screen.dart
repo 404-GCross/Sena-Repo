@@ -27,6 +27,7 @@ import "../widgets/app_shell.dart";
 import "home_screen.dart";
 import "setup_wizard_screen.dart";
 import "beautify_screen.dart";
+import 'update_center_screen.dart';
 
 class ConnectScreen extends StatefulWidget {
   const ConnectScreen({super.key});
@@ -139,6 +140,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         _loading = false;
         _error = autoLoginError;
       });
+      startClientUpdates(context);
     }
   }
 
@@ -888,6 +890,11 @@ class _ConnectScreenState extends State<ConnectScreen> {
       scrollable: false,
       padding: EdgeInsets.zero,
       actions: [
+        AppActionButton(
+          icon: Icons.system_update_alt_rounded,
+          label: '更新中心',
+          onPressed: _loading ? null : () => openUpdateCenter(context, connected: false),
+        ),
         AppActionButton(
           icon: Icons.palette_outlined,
           label: "美化",

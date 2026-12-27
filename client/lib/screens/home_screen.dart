@@ -3,6 +3,7 @@
 library;
 
 import "dart:async";
+import 'update_center_screen.dart';
 import "agent_screen.dart";
 import "dart:io" show Platform;
 
@@ -95,6 +96,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _scrollController.addListener(_handleLibraryScroll);
     _pollBackground();
     _loadIsAdmin();
+    startClientUpdates(context);
     _downloadSub = DownloadService().tasks.listen((tasks) {
       final count = tasks.where((t) => t.state.unfinished).length;
       if (mounted && count != _downloadCount) {

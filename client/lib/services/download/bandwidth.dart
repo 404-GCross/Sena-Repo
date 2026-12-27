@@ -39,7 +39,7 @@ class _Bandwidth {
 extension _TransferRate on DownloadService {
   int get _transferBudget {
     final total = (_downloadSpeedLimitKbps ?? 0) * 1024;
-    return total == 0 ? 0 : max(1, total ~/ max(1, _transfers.length));
+    return total == 0 ? 0 : max(1, total ~/ max(1, _transfers.length + (_updatingClient ? 1 : 0)));
   }
 
   Future<void> _throttleDownload(DownloadTask task, int bytes) async {

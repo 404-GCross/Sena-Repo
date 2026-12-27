@@ -92,9 +92,32 @@ class DownloadService {
     });
   }
 
-  bool _hasActiveDownloads() =>
-      _tasks.any((task) => task.state.active) ||
-      _patchInjections.values.any((task) => task.state.active);
+  bool _hasActiveDownloads() => _updatingClient || _runningTasks.isNotEmpty ||
+      _tasks.any((task) => task.state.active) || _patchInjections.isNotEmpty;
+
+  Future<bool> readyForClientInstall() async {
+    await _ready;
+    await _writes;
+    // Paused patch jobs only have in-memory recovery state.
+    return !_hasActiveDownloads() && !_pausedPatches.values.any((p) => _ownsSession(p.task));
+  }
+
+  bool _updatingClient = false;
+  final _updateRate = _Bandwidth();
+
+  Future<void> withUpdateBandwidth(Future<void> Function(Future<void> Function(int) throttle) transfer,
+      bool Function() stopped) async {
+    await downloadSpeedLimitKbps;
+    if (_updatingClient) throw StateError('客户端更新包正在下载');
+    _updatingClient = true;
+    _onDownloadStarted();
+    try {
+      await transfer((bytes) => _updateRate.consume(bytes, () => stopped() ? 0 : _transferBudget));
+    } finally {
+      _updatingClient = false;
+      _onDownloadEnded();
+    }
+  }
 
   void _onDownloadStarted() => _setForeground(true);
 

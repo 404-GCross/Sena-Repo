@@ -28,6 +28,8 @@ import "services/tray_service.dart";
 import "services/logger_service.dart";
 import "services/notification_service.dart";
 import "services/download_service.dart";
+import 'services/client_update_service.dart';
+import 'screens/update_center_screen.dart';
 import "services/secure_store.dart";
 import "widgets/feedback_dialog.dart";
 import "widgets/app_dialog.dart";
@@ -372,6 +374,11 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
+        ChangeNotifierProvider(create: (_) => ClientUpdateService()
+          ..onNotice = (kind, message) async {
+            final context = _navigator.currentState?.overlay?.context;
+            if (mounted && context != null) await showClientUpdateNotice(context, kind, message);
+          }),
         ChangeNotifierProvider(
             create: (_) => SettingsProvider()..loadSettings()),
         ChangeNotifierProvider(create: (_) => GameProvider()),

@@ -19,6 +19,7 @@ import "../widgets/app_shell.dart";
 import "../widgets/app_dialog.dart";
 import "../widgets/feedback_dialog.dart";
 import "../widgets/server_address_text.dart";
+import 'update_center_screen.dart';
 
 const _repoUrl = "https://github.com/404-GCross/Sena-Repo";
 const _docsUrl = "https://sena-repo.github.io/";
@@ -521,7 +522,7 @@ class _AboutScreenState extends State<AboutScreen> {
                 "${Platform.operatingSystem} ${Platform.operatingSystemVersion}"
                     .trim(),
               ),
-              _infoRow("客户端", appVersionLabel),
+              _infoRow("客户端", appVersionLabel, update: true),
               _infoRow("服务端", _serverLabel),
             ],
           ),
@@ -677,6 +678,7 @@ class _AboutScreenState extends State<AboutScreen> {
     String label,
     String value, {
     bool isServerAddress = false,
+    bool update = false,
   }) {
     final displayValue = value.isEmpty ? "-" : value;
     final style = AppText.bodyMedium.copyWith(color: sectionTextColor(context));
@@ -692,7 +694,12 @@ class _AboutScreenState extends State<AboutScreen> {
             ),
           ),
           Expanded(
-            child: isServerAddress
+            child: update ? InkWell(
+              onTap: () => openUpdateCenter(context),
+              child: Padding(padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Wrap(spacing: 8, children: [Text(displayValue, style: style),
+                  Text('更新中心', style: AppText.label.copyWith(color: Theme.of(context).colorScheme.primary))])),
+            ) : isServerAddress
                 ? ServerAddressText(displayValue, style: style)
                 : Text(displayValue, style: style),
           ),

@@ -103,7 +103,7 @@ jobs:
         run: flutter pub get
 
       - name: Test Windows archive safety
-        run: flutter test --no-pub test/archive_safety_test.dart test/download_tool_policy_test.dart
+        run: flutter test --no-pub test/archive_safety_test.dart test/download_tool_policy_test.dart test/update_bundle_test.dart
 
   # ── Android APK ──────────────────────────────────
   build-android:
@@ -187,7 +187,7 @@ jobs:
         run: dart run flutter_launcher_icons
 
       - name: Build APK (release)
-        run: flutter build apk --release --build-name "$VERSION" --build-number "$ANDROID_VERSION_CODE"
+        run: flutter build apk --release --build-name "$VERSION" --build-number "$ANDROID_VERSION_CODE" --dart-define=SENA_COMMIT="$GITHUB_SHA"
 
       - name: Verify Android APK version
         id: apk
@@ -263,7 +263,9 @@ jobs:
         run: dart run flutter_launcher_icons
 
       - name: Build Windows
-        run: flutter build windows --release
+        run: flutter build windows --release --dart-define=SENA_COMMIT="$env:GITHUB_SHA"
+      - name: Build Windows update helper
+        run: dart compile exe tool/sena_update.dart -o build/windows/x64/runner/Release/sena_update.exe
 
       - name: Setup Inno Setup
         run: choco install innosetup -y --no-progress
@@ -402,7 +404,9 @@ jobs:
         run: dart run flutter_launcher_icons
 
       - name: Build Linux
-        run: flutter build linux --release
+        run: flutter build linux --release --dart-define=SENA_COMMIT="$GITHUB_SHA"
+      - name: Build Linux update helper
+        run: dart compile exe tool/sena_update.dart -o build/linux/x64/release/bundle/sena_update
 
       - name: Bundle add_steam_game.py + vdf
         run: |
@@ -597,7 +601,9 @@ jobs:
         run: dart run flutter_launcher_icons
 
       - name: Build Linux
-        run: flutter build linux --release
+        run: flutter build linux --release --dart-define=SENA_COMMIT="$GITHUB_SHA"
+      - name: Build Linux update helper
+        run: dart compile exe tool/sena_update.dart -o build/linux/arm64/release/bundle/sena_update
 
       - name: Bundle add_steam_game.py + vdf
         run: |
