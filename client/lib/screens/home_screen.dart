@@ -16,6 +16,7 @@ import "package:shared_preferences/shared_preferences.dart";
 import "package:font_awesome_flutter/font_awesome_flutter.dart";
 
 import "../providers/settings_provider.dart";
+import '../providers/theme_provider.dart';
 
 import "../providers/game_provider.dart";
 import '../models/game.dart' show GameSummary;
@@ -239,62 +240,69 @@ class _HomeScreenState extends State<HomeScreen> {
         gameProvider.filterHasCover != null ||
         gameProvider.sortBy != null;
     final cs = Theme.of(context).colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    final wallpaperOpacity = context.select<ThemeProvider, double>((theme) {
+      final background = theme.backgroundFor(theme.isMobilePlatform);
+      return background.hasImage ? background.opacity : 0.0;
+    });
+    final tint = (dark ? 0.50 : 0.38) + (wallpaperOpacity - 0.5).clamp(0.0, 0.5) * 0.5;
 
     return AnimatedSize(
       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
       curve: AppMotion.curve,
       child: _toolbarVisible
-          ? Container(
-              height: 62,
-              padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
-              decoration: BoxDecoration(
-                color: cardBg(context).withValues(alpha: 0.96),
-                border: Border(
-                  bottom: BorderSide(
-                    color: cardBorder(context).withValues(alpha: 0.7),
-                  ),
+          ? Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: AppSurface(
+                height: 54,
+                radius: 18,
+                padding: const EdgeInsets.symmetric(horizontal: 5),
+                blur: wallpaperOpacity > 0,
+                color: cs.surface.withValues(alpha: tint),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: dark ? 0.14 : 0.40),
                 ),
-              ),
-              child: Row(
-                children: [
-                  Expanded(child: _inlineSearchField(gameProvider)),
-                  const SizedBox(width: 8),
-                  Text(
-                    "${gameProvider.games.length} 款",
-                    style: AppText.label.copyWith(
-                      fontWeight: FontWeight.w600,
-                      color: subTextColor(context),
+                child: Row(
+                  children: [
+                    Expanded(child: _inlineSearchField(gameProvider)),
+                    const SizedBox(width: 8),
+                    Text(
+                      "${gameProvider.games.length} 款",
+                      style: AppText.label.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface.withValues(alpha: 0.84),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  _mobileToolbarButton(
-                    icon: Icons.refresh_rounded,
-                    tooltip: "刷新",
-                    onPressed: gameProvider.loadGames,
-                  ),
-                  _mobileToolbarButton(
-                    icon: Icons.tune_rounded,
-                    tooltip: "筛选与显示方式",
-                    active: hasFilters,
-                    onPressed: () => _showLibraryFilters(gameProvider),
-                  ),
-                  if (_isAdmin)
+                    const SizedBox(width: 4),
                     _mobileToolbarButton(
-                      icon: _multiSelect
-                          ? Icons.check_box_rounded
-                          : Icons.check_box_outline_blank_rounded,
-                      tooltip: "多选",
-                      active: _multiSelect,
-                      onPressed: _toggleMultiSelect,
+                      icon: Icons.refresh_rounded,
+                      tooltip: "刷新",
+                      onPressed: gameProvider.loadGames,
                     ),
-                  if (hasFilters)
-                    IconButton(
-                      icon: Icon(Icons.close_rounded, size: 19, color: cs.error),
-                      tooltip: "清除筛选",
-                      visualDensity: VisualDensity.compact,
-                      onPressed: gameProvider.clearFilters,
+                    _mobileToolbarButton(
+                      icon: Icons.tune_rounded,
+                      tooltip: "筛选与显示方式",
+                      active: hasFilters,
+                      onPressed: () => _showLibraryFilters(gameProvider),
                     ),
-                ],
+                    if (_isAdmin)
+                      _mobileToolbarButton(
+                        icon: _multiSelect
+                            ? Icons.check_box_rounded
+                            : Icons.check_box_outline_blank_rounded,
+                        tooltip: "多选",
+                        active: _multiSelect,
+                        onPressed: _toggleMultiSelect,
+                      ),
+                    if (hasFilters)
+                      IconButton(
+                        icon: Icon(Icons.close_rounded, size: 19, color: cs.error),
+                        tooltip: "清除筛选",
+                        visualDensity: VisualDensity.compact,
+                        onPressed: gameProvider.clearFilters,
+                      ),
+                  ],
+                ),
               ),
             )
           : const SizedBox.shrink(),
@@ -302,10 +310,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _inlineSearchField(GameProvider gameProvider) {
+    final cs = Theme.of(context).colorScheme;
     final radius = BorderRadius.circular(14);
     final border = OutlineInputBorder(
       borderRadius: radius,
-      borderSide: BorderSide(color: cardBorder(context)),
+      borderSide: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.38)),
     );
     return SizedBox(
       height: 40,
@@ -326,7 +335,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 )
               : null,
           filled: true,
-          fillColor: cardBg(context).withValues(alpha: 0.84),
+          fillColor: cardBg(context).withValues(alpha: 0.62),
           isDense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: 14),
           border: border,
@@ -334,10 +343,7 @@ class _HomeScreenState extends State<HomeScreen> {
           focusedBorder: OutlineInputBorder(
             borderRadius: radius,
             borderSide: BorderSide(
-              color: Theme.of(context)
-                  .colorScheme
-                  .primary
-                  .withValues(alpha: 0.5),
+              color: cs.primary.withValues(alpha: 0.5),
             ),
           ),
         ),
@@ -361,7 +367,7 @@ class _HomeScreenState extends State<HomeScreen> {
       icon: Icon(
         icon,
         size: 20,
-        color: active ? cs.primary : hintColor(context),
+        color: active ? cs.primary : cs.onSurface.withValues(alpha: 0.78),
       ),
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
