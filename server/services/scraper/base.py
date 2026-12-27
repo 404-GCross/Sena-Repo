@@ -120,6 +120,7 @@ class BaseScraper(ABC):
     retry_delay: float = 1.5
     max_retry_delay: float = 30.0
     throttle_interval: float = 1.0  # seconds between requests
+    last_issue: str = ''
 
     def __init__(self, proxy: str = "", client: httpx.AsyncClient | None = None):
         self.proxy = proxy
@@ -195,8 +196,10 @@ class BaseScraper(ABC):
                     )
                     await asyncio.sleep(delay)
                     continue
+                self.last_issue = '请求超时'
                 raise
             except Exception:
+                self.last_issue = '来源连接失败'
                 raise
             if self._should_retry(resp):
                 if attempt < self.max_retries:
@@ -211,6 +214,11 @@ class BaseScraper(ABC):
                     )
                     await asyncio.sleep(delay)
                     continue
+            if resp.is_error:
+                self.last_issue = ('来源额度已用完' if _is_quota_exceeded(resp) else
+                                   '来源限流' if resp.status_code == 429 else
+                                   '来源授权失败' if resp.status_code in (401, 403) else
+                                   f'来源响应 HTTP {resp.status_code}')
             resp.raise_for_status()
             return resp
         raise last_error or RuntimeError(f"Request failed: {method} {url}")
@@ -239,7 +247,16 @@ class BaseScraper(ABC):
         results = await self.search(name, company_hint, refs_hint)
         if _looks_like_source_id(name):
             return results[0] if results else None
-        return pick_best_scraper_result(name, results)
+        return self.pick(name, results, company_hint)
+
+    def pick(self, name, rows, company_hint=None):
+        result = pick_best_scraper_result(name, rows, company_hint=company_hint)
+        if rows and result is None and any(
+            title_search_key(name) in title_search_key(t) or title_search_key(t) in title_search_key(name)
+            for row in rows for t in [row.title, *row.cover_titles, *row.aliases] if t
+        ):
+            self.last_issue = '候选存在歧义或发行版本不符'
+        return result
 
 
 # ── Title cleaning utilities ──
@@ -254,7 +271,7 @@ def clean_title(title: str) -> str:
     if not t:
         return ""
     # Pure numeric → likely an app ID (Steam, VNDB, etc.), don't strip
-    if re.match(r"^\d+$", t):
+    if _looks_like_source_id(t):
         return t
     # Strip platform markers: [PC], (KRKR), 【Ty】, 直装_, etc.
     t = re.sub(r"^[\[\(（][A-Za-z]+[\]\)）]", "", t).strip()
@@ -262,21 +279,21 @@ def clean_title(title: str) -> str:
     # Strip common version/edition suffixes. Do not remove plain trailing
     # digits: they are often sequel numbers, e.g. 猫忍えくすはーと2.
     t = re.sub(
-        r"[-_ ]?(?:v|ver|version)\s*\d+(?:\.\d+)*$",
+        r"(?:[-_ ]|(?<![a-z]))(?:v|ver|version)\s*\d+(?:\.\d+)*$",
         "",
         t,
         flags=re.IGNORECASE,
     )
     t = re.sub(r"[-_ ]?\d+\.\d+(?:\.\d+)*$", "", t)
     t = re.sub(
-        r"[-_ ]?(汉化|中文|官方中文|完全版|DL版|体験版|体験版Ver[\d.]+).*$",
+        r"[-_ ]?(?:汉化|中文|官方中文|DL版)$",
         "",
         t,
         flags=re.IGNORECASE,
     )
     t = re.sub(
         r"[-_ ]?[（(](?:pc|krkr|ons|ty|android|直装|汉化|中文|官方中文|dl版|"
-        r"r18|r-18|成人|全年龄|全年齡|ver[\d.]+|v[\d.]+)[)）]$",
+        r"ver[\d.]+|v[\d.]+)[)）]$",
         "",
         t,
         flags=re.IGNORECASE,
@@ -287,6 +304,21 @@ def clean_title(title: str) -> str:
 def title_search_key(title: str) -> str:
     normalized = unicodedata.normalize("NFKC", title).casefold()
     return "".join(ch for ch in normalized if ch.isalnum())
+
+
+def edition_keys(text: str) -> set[str]:
+    normalized = unicodedata.normalize('NFKC', text or '').strip().casefold()
+    markers = {
+        'plus': r'\+|\bplus\b|プラス', 'trial': r'体[驗验験]版|试玩|試遊|\b(?:trial|demo)\b',
+        'collection': r'合集|合輯|セット版|\b(?:collection|bundle|pack)\b',
+        'side': r'外[传傳]|番外|\bside story\b', 'fd': r'(?<![a-z])fd(?![a-z])|fan\s*dis[ck]|ファンディスク',
+        'all_ages': r'全年[龄齡]|all ages', 'adult': r'r-?18|成人版',
+        'remake': r'重[制製]版|リメイク|remake', 'remaster': r'remaster|リマスター|高清版|\bhd\b',
+        'complete': r'完全版|完整版|complete edition', 'music': r'原声带|原聲帶|soundtrack|\bost\b',
+    }
+    found = {key for key, pattern in markers.items() if re.search(pattern, normalized)}
+    found.update(re.findall(r'(?<![a-z])(?:ii+|iv|vi*|ix|x)(?![a-z0-9])', normalized))
+    return found
 
 
 def normalized_title_search_key(title: str) -> str:
@@ -305,6 +337,8 @@ def title_number_groups(title: str) -> tuple[str, ...]:
 
 
 def title_match_score(query: str, title: str) -> int:
+    if edition_keys(query) != edition_keys(title):
+        return 0
     query_key = normalized_title_search_key(clean_title(query))
     title_key = normalized_title_search_key(title)
     if not query_key or not title_key:
@@ -317,10 +351,8 @@ def title_match_score(query: str, title: str) -> int:
 
     if query_key == title_key:
         score = 100
-    elif title_key.startswith(query_key) or query_key.startswith(title_key):
-        score = 92
     elif query_key in title_key or title_key in query_key:
-        score = 88
+        score = 65
     else:
         score = round(SequenceMatcher(None, query_key, title_key).ratio() * 86)
 
@@ -331,23 +363,45 @@ def title_match_score(query: str, title: str) -> int:
     return max(0, min(100, score))
 
 
+def result_score(query, result):
+    titles = [result.title, *result.cover_titles]
+    markers = edition_keys(query)
+    if any(edition_keys(t) - markers for t in titles):
+        return 0
+    numbers = title_number_groups(clean_title(query))
+    if any(title_number_groups(clean_title(t)) and title_number_groups(clean_title(t)) != numbers for t in titles):
+        return 0
+    return max((title_match_score(query, t) for t in [*titles, *result.aliases] if t), default=0)
+
+
 def pick_best_scraper_result(
     query: str,
     results: list[ScraperResult],
     *,
-    min_score: int = 70,
+    min_score: int = 78,
+    company_hint: str | None = None,
 ) -> ScraperResult | None:
     if not results:
         return None
-    ranked = sorted(
-        (
-            (title_match_score(query, result.title), index, result)
-            for index, result in enumerate(results)
-        ),
-        key=lambda item: (-item[0], item[1]),
-    )
-    score, _, result = ranked[0]
-    return result if score >= min_score else None
+    company = title_search_key(company_hint or '')
+    ranked = []
+    for result in results:
+        score = result_score(query, result)
+        if score < min_score:
+            continue
+        matched_company = bool(company and company in {
+            title_search_key(d) for d in re.split('[,、，]', result.developer or '')
+        })
+        if score < 100 and not matched_company:
+            continue
+        ranked.append(((score, matched_company), result))
+    if not ranked:
+        return None
+    best = max(pair for pair, _ in ranked)
+    winners = [r for pair, r in ranked if pair == best]
+    if len(winners) > 1 and (not winners[0].source_id or len({r.source_id for r in winners}) != 1):
+        return None
+    return winners[0]
 
 
 def cover_candidates(
@@ -385,7 +439,7 @@ def rank_scraper_results(
         result
         for _, _, result in sorted(
             (
-                (title_match_score(query, result.title), index, result)
+                (result_score(query, result), index, result)
                 for index, result in enumerate(results)
             ),
             key=lambda item: (-item[0], item[1]),

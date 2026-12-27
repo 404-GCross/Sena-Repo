@@ -14,7 +14,7 @@ from .base import (
     ScrapedTag,
     ScraperResult,
     clean_title,
-    title_match_score,
+    pick_best_scraper_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ class SteamScraper(BaseScraper):
 
         # If keyword is a numeric App ID, skip store search, go direct
         if keyword.isdigit():
-            return await self._get_details(keyword, keyword)
+            return await self._get_details(keyword)
 
         # Search all stores, then pick best App ID across all of them
         appid = await self._resolve_app_id(keyword)
@@ -48,7 +48,7 @@ class SteamScraper(BaseScraper):
             return []
 
         # Fetch details + cover + vendors
-        return await self._get_details(appid, keyword)
+        return await self._get_details(appid)
 
     async def _resolve_app_id(self, title: str) -> str | None:
         """Search all Steam stores and pick the best matching App ID.
@@ -85,6 +85,7 @@ class SteamScraper(BaseScraper):
             # Pick best match across ALL results
             picked = self._pick_best(all_items, title)
             if picked is None:
+                self.last_issue = '候选存在歧义或发行版本不符'
                 return None
 
             # Community results use "appid", store results use "id"
@@ -130,19 +131,12 @@ class SteamScraper(BaseScraper):
     @staticmethod
     def _pick_best(items: list[dict], title: str) -> dict | None:
         """Pick best match by title score without blindly accepting sequels."""
-        ranked = sorted(
-            (
-                (title_match_score(title, str(item.get("name", ""))), index, item)
-                for index, item in enumerate(items)
-            ),
-            key=lambda item: (-item[0], item[1]),
-        )
-        if not ranked:
-            return None
-        score, _, item = ranked[0]
-        return item if score >= 70 else None
+        rows = [ScraperResult(title=str(item.get('name') or ''), source_id=str(item.get('appid') or item.get('id') or ''))
+                for item in items]
+        best = pick_best_scraper_result(title, rows)
+        return items[rows.index(best)] if best else None
 
-    async def _get_details(self, appid: str, search_title: str = "") -> list[ScraperResult]:
+    async def _get_details(self, appid: str) -> list[ScraperResult]:
         """Fetch game details, cover, and vendors from App ID.
 
         Tries Chinese store first, falls back to English for region-locked games.
@@ -167,6 +161,9 @@ class SteamScraper(BaseScraper):
                     continue
 
             if not details:
+                return []
+            if details.get('type', 'game') != 'game' or str(details.get('steam_appid', appid)) != appid:
+                self.last_issue = '候选类型或编号不符'
                 return []
 
             title = details.get("name", "")
@@ -216,9 +213,11 @@ class SteamScraper(BaseScraper):
                 description=description,
                 release_date=(details.get("release_date") or {}).get("date", ""),
                 cover_url=cover_url,
-                cover_metadata={cover_url: {'official_work_id': appid}} if cover_url else {},
+                cover_metadata={cover_url: {'official_work_id': appid,
+                    'language': 'zh' if 'schinese' in cover_url else ''}} if cover_url else {},
                 hero_url=hero_url,
                 background_media=background_media,
+                screenshot_urls=[url for kind, url in background_media if kind == 'screenshot'],
                 source_id=appid,
                 source_name=self.source_name,
                 tags=tags,
@@ -284,7 +283,7 @@ class SteamScraper(BaseScraper):
                         if value is not None
                     }
             except Exception as e:
-                logger.debug(f"Steam asset lookup failed for app {appid} ({lang}): {e}")
+                logger.debug('Steam asset lookup failed: app=%s lang=%s reason=%s', appid, lang, type(e).__name__)
         return {}
 
     @staticmethod

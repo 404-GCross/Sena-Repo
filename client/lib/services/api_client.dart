@@ -548,13 +548,17 @@ class ApiClient {
   Future<List<Map<String, dynamic>>> searchMetadataCandidates({
     required String source,
     required String query,
+    Future<void>? abortTrigger,
   }) {
     var validList = false;
+    final scope = sessionScope;
     return LoggerService().action<List<Map<String, dynamic>>>(
       'scrape', 'scrape.search', '通过服务端查询游戏资料', () async {
         final uri = Uri.parse('$baseUrl/api/scrape/search').replace(queryParameters: {'q': query, 'source': source});
-        final resp = await _execute(() => _client.get(uri, headers: headers),
+        final req = http.AbortableRequest('GET', uri, abortTrigger: abortTrigger)..headers.addAll(headers);
+        final resp = await _execute(() async => http.Response.fromStream(await _client.send(req)),
             allowRetry: false, method: 'GET', uri: uri, label: 'search metadata source=$source');
+        if (scope != sessionScope) throw AuthException('连接或账号已变化，请重试');
         checkResponse(resp, fallbackMessage: '搜索元数据失败');
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         final rows = data['results'] as List?;
@@ -907,13 +911,30 @@ class ApiClient {
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
 
-  Future<Map<String, dynamic>> refreshAllRoots() async {
-    final uri = Uri.parse("$baseUrl/api/roots/refresh-all");
+  Future<Map<String, dynamic>> scrapeItems(int id, {int offset = 0}) async {
+    final uri = Uri.parse('$baseUrl/api/scrape/jobs/$id/items?offset=$offset&limit=20');
+    final resp = await _execute(() => _client.get(uri, headers: headers),
+        method: 'GET', uri: uri, label: 'scrape results job=$id');
+    checkResponse(resp, fallbackMessage: '读取刮削记录失败');
+    return jsonDecode(resp.body) as Map<String, dynamic>;
+  }
+
+  Future<int> retryScrape(int id) async {
+    final uri = Uri.parse('$baseUrl/api/scrape/jobs/$id/retry');
+    final resp = await _execute(() => _client.post(uri, headers: headers),
+        method: 'POST', uri: uri, allowRetry: false, label: 'retry scrape job=$id');
+    checkResponse(resp, fallbackMessage: '重试失败');
+    return jsonDecode(resp.body)['job_id'] as int;
+  }
+
+  Future<Map<String, dynamic>> refreshAllRoots({bool scrape = false}) async {
+    final uri = Uri.parse('$baseUrl/api/roots/refresh-all${scrape ? '?scrape=true' : ''}');
     final resp = await _execute(
       () => _client.post(uri, headers: headers),
       method: "POST",
       uri: uri,
       label: "refresh all roots",
+      allowRetry: false,
     );
     checkResponse(resp, fallbackMessage: '刷新目录失败');
     return jsonDecode(resp.body) as Map<String, dynamic>;

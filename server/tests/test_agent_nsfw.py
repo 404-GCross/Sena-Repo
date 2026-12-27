@@ -30,7 +30,7 @@ from services.agent.providers import ModelClient, ModelError
 from services.agent.runtime import AgentStopped, Runtime
 from services.agent.settings import load_settings, save_settings
 from services.scraper.base import ScraperResult
-from services.scraper.orchestrator import _apply_result, _reuse_existing_metadata
+from services.scraper.orchestrator import _apply_result, scrape_single_game
 
 
 def response(*values):
@@ -516,9 +516,8 @@ class AgentNsfwTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         await self.session.commit()
-        await _reuse_existing_metadata(
-            self.session, self.game, self.config.covers_path, self.config, "missing"
-        )
+        await scrape_single_game(self.game, [], self.client, self.config.covers_path,
+                                 self.session, self.config)
         await self.session.commit()
         await self.session.refresh(self.game)
         self.assertFalse(self.game.is_nsfw)

@@ -93,7 +93,7 @@ class AgentBackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), self.responses[self.shot])
         await scrape_single_game(self.game, [self.source], self.client, self.config.covers_path,
                                  self.session, self.config, mode='overwrite')
-        self.assertEqual(path.read_bytes(), self.responses[self.art])
+        self.assertEqual(Path(self.game.bg_path).read_bytes(), self.responses[self.art])
         self.assertEqual(self.requests, [self.shot, self.art])
 
     async def test_unusable_images_fall_back_without_damaging_existing_file(self):

@@ -12,7 +12,6 @@ from .base import (
     ScrapedTag,
     ScraperResult,
     clean_title,
-    pick_best_scraper_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,7 +54,10 @@ class BangumiScraper(BaseScraper):
                 if results:
                     return results
             except Exception as e:
-                logger.debug(f"Bangumi {endpoint} failed: {e}")
+                self.last_issue = self.last_issue or 'Bangumi 响应异常'
+                logger.debug('Bangumi query failed: %s', type(e).__name__)
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403, 429):
+                    break
         return []
 
     async def search_best(
@@ -73,18 +75,19 @@ class BangumiScraper(BaseScraper):
             return None
         if keyword.isdigit():
             return results[0]
-        best = pick_best_scraper_result(keyword, results)
+        best = self.pick(keyword, results, company_hint)
         if best is None or not best.source_id.isdigit():
             return best
         for endpoint, timeout in [(BGM_MAIN, 8.0), (BGM_MIRROR, 12.0)]:
             try:
                 detail = await self._get_subject(endpoint, best.source_id, timeout)
             except Exception as e:
-                logger.debug(f"Bangumi detail aliases failed: {e}")
+                logger.debug('Bangumi detail failed: %s', type(e).__name__)
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (401, 403, 429):
+                    return None
                 continue
-            if detail and detail[0].aliases:
-                best.aliases = detail[0].aliases
-                break
+            if detail and detail[0].source_id == best.source_id:
+                return detail[0]
         return best
 
     async def _do_search(
@@ -99,6 +102,8 @@ class BangumiScraper(BaseScraper):
                 "User-Agent": "SenaRepo/0.1 (https://github.com/404-GCross/Sena-Repo)",
             }
             # Old API for better Chinese search (same as Playnite)
+            if endpoint == BGM_MAIN and self.token.strip():
+                headers['Authorization'] = f'Bearer {self.token.strip()}'
             from urllib.parse import quote as url_quote
             url = f"{endpoint}/search/subject/{url_quote(keyword)}?type=4&responseGroup=large&max_results=5"
             resp = await self._request_with_retry(client, "GET", url, headers=headers)
@@ -119,13 +124,19 @@ class BangumiScraper(BaseScraper):
                 "Accept": "application/json",
                 "User-Agent": "SenaRepo/0.1 (https://github.com/404-GCross/Sena-Repo)",
             }
+            if endpoint == BGM_MAIN and self.token.strip():
+                headers['Authorization'] = f'Bearer {self.token.strip()}'
             resp = await self._request_with_retry(
                 client, "GET", f"{endpoint}/v0/subjects/{subject_id}", headers=headers
             )
-            return [self._parse(resp.json())]
+            item = resp.json()
+            if item.get('type', 4) != 4 or str(item.get('id')) != subject_id:
+                self.last_issue = '候选类型或编号不符'
+                return []
+            return [self._parse(item)]
 
     def _parse(self, item: dict) -> ScraperResult:
-        images = item.get("images", {})
+        images = item.get('images') or {}
         cover = images.get("large", "") or images.get("common", "") or images.get("grid", "")
         if cover.startswith("//"):
             cover = "https:" + cover
@@ -144,13 +155,15 @@ class BangumiScraper(BaseScraper):
 
         return ScraperResult(
             title=item.get("name_cn", "") or item.get("name", ""),
+            developer=next((row['value'] for row in item.get('infobox') or [] if isinstance(row, dict)
+                            and row.get('key') in ('开发', '开发商') and isinstance(row.get('value'), str)), ''),
             description=item.get("summary", ""),
             release_date=item.get("date", "") or item.get("air_date", ""),
             cover_url=cover,
             cover_titles=[name for name in (item.get("name"), item.get("name_cn")) if name],
             source_id=str(item.get("id", "")),
             source_name=self.source_name,
-            is_nsfw=bool(item.get("nsfw", False)),
+            is_nsfw=item.get('nsfw') if isinstance(item.get('nsfw'), bool) else None,
             tags=tag_items,
             aliases=_infobox_aliases(item.get("infobox")),
         )

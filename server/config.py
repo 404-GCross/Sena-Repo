@@ -79,6 +79,8 @@ def normalize_scraper_config(config: "ScraperConfig") -> None:
         )
         if source in config.scraper_order
     ]
+    if 'nextmoe' in config.enabled_scrapers:
+        config.enabled_scrapers = ['nextmoe']
 
 
 def _dataclass_kwargs(cls, data: dict | None) -> dict:

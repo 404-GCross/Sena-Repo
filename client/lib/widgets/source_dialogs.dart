@@ -230,6 +230,9 @@ class _SourceDirectoryDialogState extends State<SourceDirectoryDialog> {
             final path = _pathCtrl.text.trim();
             if (path.isEmpty) return;
             final payload = <String, dynamic>{"source_type": _sourceType, "path": path};
+            if (!widget.patchRoot && widget.initial != null) {
+              payload['enable_batch_scrape'] = widget.initial!['enable_batch_scrape'] ?? true;
+            }
             if (widget.patchRoot) {
               payload["analysis_mode"] = _analysisMode;
             }

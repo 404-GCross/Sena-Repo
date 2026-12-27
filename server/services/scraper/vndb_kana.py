@@ -7,14 +7,13 @@ from utils.log_redaction import redact_exception
 import logging
 import re
 
-import httpx
-
 from .base import (
     MAX_SCRAPED_TAGS,
     BaseScraper,
     ScrapedTag,
     ScraperResult,
-    pick_best_scraper_result,
+    edition_keys,
+    title_number_groups,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,7 +57,15 @@ def _build_vndb_body(query: str, *, fields: str, results: int = 5) -> dict:
     }
 
 
-class VndbKanaScraper(BaseScraper):
+class _VndbScraper(BaseScraper):
+    def __init__(self, proxy='', client=None, token=''):
+        super().__init__(proxy, client)
+        self.headers = {'Content-Type': 'application/json'}
+        if token.strip():
+            self.headers['Authorization'] = f'Token {token.strip()}'
+
+
+class VndbKanaScraper(_VndbScraper):
     """VNDB Kana API scraper with Chinese title preference and tag extraction."""
 
     source_name = "vndb_kana"
@@ -82,7 +89,7 @@ class VndbKanaScraper(BaseScraper):
             results = await self._search(name, results=1)
             return results[0] if results else None
         results = await self._search(name, results=5)
-        return pick_best_scraper_result(name, results)
+        return self.pick(name, results, company_hint)
 
     async def _search(self, name: str, *, results: int) -> list[ScraperResult]:
         client = await self._get_client()
@@ -92,25 +99,25 @@ class VndbKanaScraper(BaseScraper):
             resp = await self._request_with_retry(
                 client, "POST", self.base_url,
                 json=body,
-                headers={"Content-Type": "application/json"},
+                headers=self.headers,
             )
             items = resp.json().get("results", [])
             for item in items:
-                cover = await self._pick_cover(client, item)
-                parsed_results.append(self._parse(item, cover))
+                default = (item.get('image') or {}).get('url') or ''
+                row = self._parse(item, default)
+                covers = await self._chinese_covers(client, row.source_id, row.title)
+                row.cover_metadata = covers
+                row.cover_urls = list(dict.fromkeys([*covers, *row.cover_urls]))
+                row.cover_url = next(iter(covers), default)
+                parsed_results.append(row)
         except Exception as e:
+            self.last_issue = self.last_issue or 'VNDB 响应异常'
             logger.warning("VNDB Kana failed for '%s': %s", name, redact_exception(e))
         return parsed_results
 
-    async def _pick_cover(self, client: httpx.AsyncClient, item: dict) -> str:
-        default_cover = ((item.get("image") or {}).get("url") or "")
-        vndb_id = str(item.get("id") or "")
-        chinese_cover = await self._find_chinese_release_cover(client, vndb_id)
-        return chinese_cover or default_cover
-
-    async def _find_chinese_release_cover(self, client: httpx.AsyncClient, vndb_id: str) -> str:
+    async def _chinese_covers(self, client, vndb_id, title):
         if not vndb_id:
-            return ""
+            return {}
         try:
             resp = await self._request_with_retry(
                 client,
@@ -118,23 +125,24 @@ class VndbKanaScraper(BaseScraper):
                 "https://api.vndb.org/kana/release",
                 json={
                     "filters": ["vn", "=", ["id", "=", vndb_id]],
-                    "fields": "id,title,languages.lang,images.url,official,released",
+                    "fields": "id,title,languages.lang,images.url,images.type,images.dims,vns.id,official,released",
                     "sort": "released",
                     "reverse": True,
                     "results": 100,
                 },
-                headers={"Content-Type": "application/json"},
+                headers=self.headers,
             )
             releases = resp.json().get("results", [])
         except Exception as e:
-            logger.debug(f"VNDB release cover lookup failed for '{vndb_id}': {e}")
-            return ""
-
-        best_url = ""
-        best_score = -1
+            logger.debug('VNDB release lookup failed: %s', type(e).__name__)
+            return {}
+        candidates = []
         for release in releases:
-            images = release.get("images") or []
-            if not images:
+            if {vn.get('id') for vn in release.get('vns') or []} != {vndb_id}:
+                continue
+            release_title = release.get('title') or ''
+            if (edition_keys(release_title) != edition_keys(title) or
+                    title_number_groups(release_title) != title_number_groups(title)):
                 continue
             langs = {
                 (lang.get("lang") or "")
@@ -152,11 +160,15 @@ class VndbKanaScraper(BaseScraper):
                 continue
             if release.get("official"):
                 score += 5
-            url = images[0].get("url", "") if isinstance(images[0], dict) else ""
-            if url and score > best_score:
-                best_url = url
-                best_score = score
-        return best_url
+            for image in release.get('images') or []:
+                if image.get('type') not in ('pkgfront', 'dig') or not image.get('url'):
+                    continue
+                width, height = image.get('dims') or [0, 0]
+                candidates.append(((height <= width, -score), image['url'], {
+                    'width': width, 'height': height, 'language': 'zh', 'kind': image['type'],
+                    'official_work_id': vndb_id,
+                }))
+        return {url: meta for _, url, meta in sorted(candidates, key=lambda x: x[0])[:10]}
 
     def _parse(self, item: dict, cover: str) -> ScraperResult:
         # Pick best display title (Chinese preferred, like LunaBox)
@@ -238,7 +250,7 @@ class VndbKanaScraper(BaseScraper):
         return best
 
 
-class VndbTitlesScraper(BaseScraper):
+class VndbTitlesScraper(_VndbScraper):
     """Legacy VNDB scraper — uses simpler Kana call without titles array."""
 
     source_name = "vndb"
@@ -258,7 +270,7 @@ class VndbTitlesScraper(BaseScraper):
             resp = await self._request_with_retry(
                 client, "POST", self.base_url,
                 json=body,
-                headers={"Content-Type": "application/json"},
+                headers=self.headers,
             )
             for item in resp.json().get("results", []):
                 devs = item.get("developers", [])
@@ -279,5 +291,6 @@ class VndbTitlesScraper(BaseScraper):
                     is_nsfw=float((image.get("sexual") or 0)) >= 2.0,
                 ))
         except Exception as e:
+            self.last_issue = self.last_issue or 'VNDB 响应异常'
             logger.warning("VNDB failed for '%s': %s", name, redact_exception(e))
         return results

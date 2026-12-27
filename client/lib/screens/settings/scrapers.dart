@@ -101,7 +101,7 @@ extension _Scrapers on _ScanSettingsPageState {
         Uri.parse("${widget.api.baseUrl}/api/settings/scraper"),
         headers: widget.api.headers,
       );
-      if (!mounted) return;
+      if (!mounted || widget.api.sessionScope != _settingsScope) return;
       checkResponse(resp, fallbackMessage: '读取刮削源配置失败');
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
@@ -135,31 +135,10 @@ extension _Scrapers on _ScanSettingsPageState {
   /// ordering), debounced for text fields so typing does not spam the server.
   void _scheduleScraperSave({bool immediate = false}) {
     _scraperSaveTimer?.cancel();
-    if (immediate) {
-      unawaited(_flushScraperSave());
-      return;
-    }
     _scraperSaveTimer = Timer(
-      const Duration(milliseconds: 800),
+      immediate ? Duration.zero : const Duration(milliseconds: 800),
       () => unawaited(_flushScraperSave()),
     );
-  }
-
-  Future<void> _flushScraperSave() async {
-    if (_scraperSaveInFlight) {
-      _scraperSaveQueued = true;
-      return;
-    }
-    _scraperSaveInFlight = true;
-    try {
-      await _saveScraperConfig();
-    } finally {
-      _scraperSaveInFlight = false;
-      if (_scraperSaveQueued && mounted) {
-        _scraperSaveQueued = false;
-        await _flushScraperSave();
-      }
-    }
   }
 
   /// The proxy is saved explicitly: it takes effect for every scraper, so a
@@ -182,7 +161,11 @@ extension _Scrapers on _ScanSettingsPageState {
     }
   }
 
-  Future<void> _saveScraperConfig() async {
+  Future<bool> _flushScraperSave() {
+    if (_scraperSaveTimer == null) return _scraperWrite;
+    _scraperSaveTimer!.cancel();
+    _scraperSaveTimer = null;
+    final api = widget.api;
     final body = <String, dynamic>{};
     for (final k in _keys.keys) {
       if (k == 'proxy') continue;
@@ -195,16 +178,23 @@ extension _Scrapers on _ScanSettingsPageState {
         : _classicScraperOrder
             .where((source) => _sources[source] ?? false)
             .toList();
-    try {
-      final resp = await http.put(
-        Uri.parse("${widget.api.baseUrl}/api/settings/scraper"),
-        headers: {"Content-Type": "application/json", ...widget.api.headers},
-        body: jsonEncode(body),
-      );
-      checkResponse(resp, fallbackMessage: '刮削源配置保存失败');
-    } catch (error) {
-      if (mounted) await showFeedbackDialog(context, '刮削源配置保存失败: $error', error: true);
-    }
+    final payload = jsonEncode(body);
+    return _scraperWrite = _scraperWrite.then((_) async {
+      if (_settingsScope != api.sessionScope) return false;
+      try {
+        final resp = await http.put(
+          Uri.parse('${api.baseUrl}/api/settings/scraper'),
+          headers: {'Content-Type': 'application/json', ...api.headers},
+          body: payload,
+        );
+        checkResponse(resp, fallbackMessage: '刮削源配置保存失败');
+        return true;
+      } catch (error) {
+        LoggerService().warn('刮削源配置保存失败 reason=${error.runtimeType}');
+        if (mounted) await showFeedbackDialog(context, '刮削源配置保存失败: $error', error: true);
+        return false;
+      }
+    });
   }
 
   Widget _nextmoeCredentialSettings() {

@@ -256,12 +256,17 @@ async def delete_root(
     return MessageResponse(message="Root directory removed")
 
 
-def _bg_scan(config, root_ids: list[int], update_last: bool = False, **options):
+def _bg_scan(config, root_ids: list[int], update_last: bool = False, *, follow_up=None, **options):
     """Background scan: runs in its own async task with independent session."""
     key = scan_state.get('run_id')
     async def _run():
+        complete = False
         try:
             result = await run_scan(config, root_ids=root_ids, update_last=update_last, key=key, **options)
+            complete = (bool(root_ids) and result.get('roots_scanned') == len(root_ids) and
+                        not result.get('skipped') and not result.get('failed_roots') and
+                        result.get('status') not in ('failed', 'cancelled') and
+                        scan_state.get('run_id') == key and scan_state['status'] == 'completed')
             if result.get("skipped"):
                 logger.info("Background scan skipped: scan already running")
                 if scan_state["status"] == "pending":
@@ -279,6 +284,10 @@ def _bg_scan(config, root_ids: list[int], update_last: bool = False, **options):
                 finished_at=time.time(),
                 message="扫描失败，请查看服务端日志",
             )
+        finally:
+            if follow_up:
+                from api.scraper import finish_scan_chain
+                await finish_scan_chain(*follow_up, complete=complete, cancelled=scan_state['status'] == 'cancelled')
     task = asyncio.create_task(_run())
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
@@ -288,12 +297,15 @@ def _bg_scan(config, root_ids: list[int], update_last: bool = False, **options):
 async def refresh_all_roots(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
+    scrape: bool = False,
 ):
     """Trigger re-scan of ALL root directories in background. Returns immediately."""
     if scan_active():
         raise HTTPException(status_code=409, detail="扫描正在运行，请等待当前扫描完成后再试")
     result = await session.execute(select(RootDirectory))
     roots = result.scalars().all()
+    if scrape and not roots:
+        raise HTTPException(400, '请先添加游戏库目录')
     config = load_config()
     from services.scan_settings import load_scan_settings
     load_scan_settings(config)
@@ -306,9 +318,21 @@ async def refresh_all_roots(
         finished_at=None,
         message="扫描任务正在排队",
     )
-    _bg_scan(config, [r.id for r in roots], update_last=True)
+    root_ids = [r.id for r in roots]
+    key = scan_state['run_id']
+    follow_up = None
+    if scrape:
+        from api.scraper import BatchScrapeRequest, queue_scrape
+        try:
+            job, _ = await queue_scrape(BatchScrapeRequest(), session, root_ids=root_ids, scan_id=key)
+            follow_up = (job.id, user.id)
+        except BaseException:
+            set_scan_state(status='failed', finished_at=time.time(), message='无法预约刮削，未开始扫描')
+            raise
+    _bg_scan(config, root_ids, update_last=True, follow_up=follow_up)
     logger.info("Full library scan started: actor_id=%s roots=%s", user.id, len(roots))
-    return {"message": "扫描已在后台启动", "roots": len(roots), 'run_id': scan_state['run_id']}
+    return {"message": "扫描已在后台启动", "roots": len(roots), 'run_id': key,
+            'scrape_job_id': follow_up[0] if follow_up else None}
 
 
 @router.get("/scan-status")

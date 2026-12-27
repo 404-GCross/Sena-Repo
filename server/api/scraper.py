@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
-import re
 import socket
+from typing import Literal
 from datetime import datetime, timedelta
 from urllib.parse import urljoin, urlparse
 
@@ -17,27 +17,31 @@ from config import load_config
 from database import get_session
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from models.game import Game
-from models.scrape_job import ACTIVE_SCRAPE, JobStatus, ScrapeJob
+from models.scrape_job import ACTIVE_SCRAPE, JobStatus, ScrapeItem, ScrapeJob
 from models.user import User
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, PositiveInt, field_validator
 from schemas.common import MessageResponse
 from services.game_images import replace_game_images
 from services.oauth_tokens import OAuthReauthRequired, OAuthTokenError
-from services.scraper.base import rank_scraper_results
+from services.scraper.base import build_alias_value, rank_scraper_results
+from services.scraper.matching import Outcome, number, site
 from services.scraper.orchestrator import (
-    _apply_result,
+    RETRYABLE,
     _build_scrapers,
+    batch_filter,
+    finish_images,
     finish_stopped_scrape,
     run_batch_scrape,
+    scrape_single_game,
+    select_scrapers,
 )
 from services.task_stop import (
     TaskStopped,
     checkpoint,
     signal_stop,
     stop_scope,
-    stoppable_request,
 )
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 from utils.log_redaction import redact_exception
@@ -50,15 +54,6 @@ router = APIRouter(prefix="/api", tags=["scraper"])
 
 _MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 _STALE_SCRAPE_JOB_AFTER = timedelta(minutes=10)
-
-
-def _safe_error_text(value: object, *, limit: int = 1024) -> str:
-    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
-    text = re.sub(r"https?://\S+", "[url]", text)
-    text = re.sub(r"(?i)(token|secret|password|signature|authorization)=([^&\s]+)", r"\1=[redacted]", text)
-    if len(text) > limit:
-        return text[: limit - 1] + "…"
-    return text
 
 
 def _is_blocked_address(value: str) -> bool:
@@ -130,9 +125,16 @@ async def _safe_get(client: httpx.AsyncClient, url: str, **kwargs) -> httpx.Resp
 
 class BatchScrapeRequest(BaseModel):
     after_scan_id: str | None = None
-    game_ids: list[int] | None = None
-    sources: list[str] | None = None
-    mode: str = "missing"  # "missing" | "overwrite" | "images" | "metadata"
+    game_ids: list[PositiveInt] | None = Field(default=None, min_length=1)
+    sources: list[str] | None = Field(default=None, min_length=1)
+    mode: Literal['missing', 'overwrite', 'images', 'metadata'] = 'missing'
+
+    @field_validator('game_ids')
+    @classmethod
+    def require_selection(cls, ids):
+        if ids is None:
+            raise ValueError('请选择游戏或省略 game_ids')
+        return list(dict.fromkeys(ids))
 
 
 def _validate_scrape_sources(sources: list[str] | None) -> None:
@@ -154,6 +156,8 @@ class ScrapeJobSummaryOut(BaseModel):
     total_games: int
     processed_games: int
     successful_games: int
+    partial_games: int = 0
+    skipped_games: int = 0
     completed_games: int = 0
     failed_games: int
     started_at: str | None = None
@@ -208,6 +212,8 @@ def _job_summary(job: ScrapeJob) -> dict:
         "total_games": job.total_games or 0,
         "processed_games": processed,
         "successful_games": job.successful_games or 0,
+        'partial_games': job.partial_games or 0,
+        'skipped_games': job.skipped_games or 0,
         "completed_games": processed,
         "failed_games": job.failed_games or 0,
         "started_at": _dt_iso(job.started_at),
@@ -253,6 +259,10 @@ async def _fail_stale_scrape_jobs(
             continue
         if now - _job_progress_at(job) <= _STALE_SCRAPE_JOB_AFTER:
             continue
+        if job.current_stage == 'scanning':
+            from services.root_scan import scan_state
+            if (job.request or {}).get('scan_id') == scan_state.get('run_id') and scan_state['status'] in ('running', 'stopping'):
+                continue
         if job.status == JobStatus.STOPPING:
             job.status = JobStatus.CANCELLED
             job.current_stage = "cancelled"
@@ -292,7 +302,7 @@ async def search_candidates(
     }
     scraper = scrapers.get(source)
     if scraper is None:
-        raise HTTPException(status_code=400, detail=f"Unknown source: {source}")
+        raise HTTPException(400, '来源不存在或未启用，请重新选择')
 
     search = asyncio.create_task(scraper.search(q))
     try:
@@ -301,13 +311,16 @@ async def search_candidates(
             if await request.is_disconnected():
                 raise HTTPException(499, "客户端已停止搜索")
         results = rank_scraper_results(q, search.result())
+        if not results and getattr(scraper, 'last_issue', ''):
+            raise HTTPException(502, scraper.last_issue)
         return {
             "source": source,
             "query": q,
             "results": [
                 {"title": r.title, "cover_url": r.cover_url, "hero_url": r.hero_url,
                  "covers": r.cover_urls, "screenshots": r.screenshot_urls,
-                 "external_ids": r.external_ids,
+                  "external_ids": r.external_ids,
+                 'alias': build_alias_value(r.aliases, exclude=(r.title,)),
                  "developer": r.developer,
                  "description": r.description, "release_date": r.release_date,
                  "length": r.length, "length_minutes": r.length_minutes,
@@ -330,8 +343,8 @@ async def search_candidates(
         raise HTTPException(status_code=403, detail=str(exc))
     except OAuthTokenError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError:
+        raise HTTPException(502, '来源暂时不可用') from None
     except Exception:
         raise HTTPException(status_code=500, detail="搜索失败，请查看服务端日志")
     finally:
@@ -364,6 +377,16 @@ async def scrape_apply(
     ensure_game_unlocked(game)
 
     config = load_config()
+    try:
+        select_scrapers(_build_scrapers(config), [source])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    key = site(source)
+    saved = getattr(game, f'{key}_id')
+    if not number(key, source_id):
+        raise HTTPException(400, '无效的作品编号')
+    if saved and number(key, saved) != number(key, source_id):
+        raise HTTPException(409, '与已有作品编号冲突，请在编辑页逐项核对')
     client_kwargs = {"timeout": httpx.Timeout(30.0), "trust_env": False}
     if config.proxy:
         client_kwargs["proxy"] = config.proxy
@@ -397,20 +420,11 @@ async def scrape_apply(
         values["release_date"] = release_date
     if is_nsfw is not None:
         values.update(is_nsfw=bool(is_nsfw), nsfw_manual=True)
-    sfx = ""
-    sf = {
-        "vndb_kana": "vndb_id",
-        "vndb": "vndb_id",
-        "bangumi": "bangumi_id",
-        "steam": "steam_id",
-        "hikarinagi": "hikarinagi_id",
-    }
-    sfx = sf.get(source, "")
-    if sfx and source_id:
-        values[sfx] = source_id
+    if not saved:
+        values[f'{key}_id'] = ('v' if key == 'vndb' else '') + number(key, source_id)
     await replace_game_images(session, game, config, images, values)
     logger.info("Scrape selection applied: game=%s source=%s fields=%s images=%s",
-                game_id, source if source in sf else "other", sorted(values), sorted(images))
+                game_id, source, sorted(values), sorted(images))
     return {"message": "已应用"}
 
 
@@ -429,6 +443,11 @@ async def scrape_game_cover(
     If no sources specified, uses all available sources.
     """
     _validate_scrape_sources(sources)
+    try:
+        selected = select_scrapers(_build_scrapers(load_config(), hikarinagi_user_id=user.id), sources)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    await session.execute(update(ScrapeJob).where(False).values(updated_at=datetime.utcnow()))
     game = await session.get(Game, game_id)
     if game is None or game.is_deleted:
         raise HTTPException(404, "Game not found")
@@ -449,9 +468,10 @@ async def scrape_game_cover(
     session.add(job)
     await session.commit()
     job_id = job.id
+    report = Outcome()
     with stop_scope(("scrape", job_id)):
         try:
-            result = await _scrape_game_cover(game_id, sources, session, user)
+            result = await _scrape_game_cover(game_id, selected, session, job, report)
             changed = await session.execute(
                 update(ScrapeJob)
                 .where(ScrapeJob.id == job_id, ScrapeJob.status == JobStatus.RUNNING)
@@ -460,13 +480,17 @@ async def scrape_game_cover(
                     current_stage="completed",
                     processed_games=1,
                     completed_games=1,
-                    successful_games=int(bool(result["results"])),
+                    successful_games=int(result['outcome'] == 'success'),
+                    skipped_games=int(result['outcome'] in ('skipped', 'unchanged')),
+                    partial_games=int(result['outcome'] == 'partial'),
+                    failed_games=int(result['outcome'] not in ('success', 'skipped', 'unchanged', 'partial')),
                     updated_at=datetime.utcnow(),
                 )
             )
             if not changed.rowcount:
                 raise TaskStopped()
             await session.commit()
+            await finish_images(session, game_id, load_config(), report)
             logger.info("Manual scrape finished: game=%s job=%s sources=%s matches=%d",
                         game_id, job_id, result["sources_checked"], len(result["results"]))
             return result
@@ -490,9 +514,11 @@ async def scrape_game_cover(
                     return {"status": "cancelled", "job_id": job_id, "results": []}
             logger.warning("Manual scrape failed: game=%s job=%s reason=%s", game_id, job_id, type(exc).__name__)
             raise
+        finally:
+            report.discard_images()
 
 
-async def _scrape_game_cover(game_id, sources, session, user):
+async def _scrape_game_cover(game_id, all_scrapers, session, job, report):
     result = await session.execute(
         select(Game)
         .where(Game.id == game_id, Game.is_deleted == False)
@@ -504,76 +530,28 @@ async def _scrape_game_cover(game_id, sources, session, user):
     ensure_game_unlocked(game)
 
     config = load_config()
-    all_scrapers = _build_scrapers(config, hikarinagi_user_id=user.id)
-
-    _validate_scrape_sources(sources)
-    # Filter by requested sources
-    if sources:
-        all_scrapers = [s for s in all_scrapers if s.source_name in sources]
-        if not all_scrapers:
-            raise HTTPException(status_code=400, detail="No valid sources specified")
-
-    company_hint = game.company.name if game.company else None
-    covers_dir = config.covers_path
-    found_results = []
-
-    client_kwargs = {"timeout": httpx.Timeout(30.0), "trust_env": False}
-    if config.proxy:
-        client_kwargs["proxy"] = config.proxy
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        replaced_tags = False
+    try:
+        async with httpx.AsyncClient(timeout=30, proxy=config.proxy or None, trust_env=False) as client:
+            results = await scrape_single_game(game, all_scrapers, client, config.covers_path, session,
+                                               config, job=job, report=report)
+    except OAuthReauthRequired as exc:
+        raise HTTPException(403, str(exc)) from None
+    except OAuthTokenError as exc:
+        raise HTTPException(502, str(exc)) from None
+    finally:
         for scraper in all_scrapers:
-            try:
-                result = await stoppable_request(scraper.search_best(game.name, company_hint))
-                if result:
-                    replace_tags = not replaced_tags
-                    found_results.append({
-                        "source": scraper.source_name,
-                        "title": result.title,
-                        "cover_url": result.cover_url,
-                        "developer": result.developer,
-                        "is_nsfw": result.is_nsfw,
-                        "tags": [
-                            {
-                                "name": tag.name,
-                                "rating": tag.rating,
-                                "is_spoiler": tag.is_spoiler,
-                            }
-                            for tag in result.tags
-                        ],
-                    })
-
-                    await _apply_result(
-                        result,
-                        scraper.source_name,
-                        game,
-                        client,
-                        covers_dir,
-                        session,
-                        config,
-                        replace_tags=replace_tags,
-                    )
-                    if replace_tags:
-                        replaced_tags = True
-
-            except OAuthReauthRequired as e:
-                raise HTTPException(status_code=403, detail=str(e))
-            except OAuthTokenError as e:
-                raise HTTPException(status_code=502, detail=str(e))
-            except Exception as e:
-                logger.error("Scraper %s failed: %s", scraper.source_name, redact_exception(e))
-            finally:
-                await scraper.close()
-
+            await scraper.close()
     checkpoint()
-    from services.library_identity import reconcile_library
-    await reconcile_library(session, [game.root_id])
+    outcome, message = report.result()
+    session.add(ScrapeItem(job_id=job.id, game_id=game_id, game_name=game.name, status=outcome,
+                           sources=report.sources or report.attempted, fields=report.fields, message=message))
     return {
         "game_id": game_id,
         "game_name": game.name,
         "sources_checked": len(all_scrapers),
-        "results": found_results,
-        "cover_downloaded": bool(game.cover_path),
+        'results': [dict(source=source, title=r.title, cover_url=r.cover_url, developer=r.developer,
+                         is_nsfw=r.is_nsfw, tags=[vars(tag) for tag in r.tags]) for source, r in results.items()],
+        'outcome': outcome, 'message': message, 'cover_downloaded': 'cover_path' in report.fields,
     }
 
 
@@ -585,12 +563,6 @@ async def start_batch_scrape(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(require_admin),
 ):
-    """Start a batch scrape job for games without covers.
-
-    If game_ids is provided, only those games are scraped.
-    Otherwise, all games without covers are scraped.
-    """
-    _validate_scrape_sources(body.sources)
     if body.after_scan_id is not None:
         from services.root_scan import scan_state
 
@@ -599,7 +571,20 @@ async def start_batch_scrape(
             or scan_state["status"] != "completed"
         ):
             raise HTTPException(409, '关联的扫描已停止或已更换，未启动刮削')
+    job, skipped = await queue_scrape(body, session)
+    launch_scrape(job, user.id)
+    return {'job_id': job.id, 'status': 'started', 'skipped_locked': skipped, 'message': '已提交常规刮削'}
+
+
+async def queue_scrape(body, session, *, root_ids=None, scan_id=None):
+    _validate_scrape_sources(body.sources)
     config = load_config()
+    try:
+        enabled = select_scrapers(_build_scrapers(config), body.sources)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    # Serialize the active-job check and reservation across administrators.
+    await session.execute(update(ScrapeJob).where(False).values(updated_at=datetime.utcnow()))
     await _fail_stale_scrape_jobs(session)
     active_result = await session.execute(
         select(ScrapeJob)
@@ -610,20 +595,7 @@ async def start_batch_scrape(
     if active_job is not None:
         raise HTTPException(status_code=409, detail="已有批量刮削任务正在运行")
 
-    locked_filters = [Game.is_deleted == False, Game.metadata_locked == True]
-    if body.game_ids:
-        locked_filters.append(Game.id.in_(body.game_ids))
-    elif body.mode == "missing":
-        locked_filters.append(Game.cover_path == None)
-    elif body.mode == "metadata":
-        locked_filters.append(
-            or_(
-                Game.description == None,
-                Game.description == "",
-                Game.developer == None,
-                Game.developer == "",
-            )
-        )
+    locked_filters = [*batch_filter(body.game_ids, root_ids), Game.metadata_locked.is_(True)]
     skipped_locked = (
         await session.execute(select(func.count(Game.id)).where(*locked_filters))
     ).scalar() or 0
@@ -632,13 +604,43 @@ async def start_batch_scrape(
     now = datetime.utcnow()
     job = ScrapeJob(
         status=JobStatus.PENDING,
-        current_stage="queued",
+        current_stage='scanning' if scan_id else 'queued',
+        request={'game_ids': body.game_ids, 'mode': body.mode, 'sources': [s.source_name for s in enabled],
+                 'root_ids': root_ids, 'scan_id': scan_id},
         heartbeat_at=now,
         updated_at=now,
     )
     session.add(job)
     await session.commit()
     await session.refresh(job)
+    return job, skipped_locked
+
+
+async def finish_scan_chain(job_id, actor_id, *, complete, cancelled):
+    import database
+    async with database._session_factory() as session:
+        job = await session.get(ScrapeJob, job_id)
+        if not job or job.status != JobStatus.PENDING:
+            return
+        if complete:
+            launch_scrape(job, actor_id)
+            return
+        if cancelled:
+            await finish_stopped_scrape(session, job_id)
+        else:
+            await session.execute(update(ScrapeJob).where(ScrapeJob.id == job_id, ScrapeJob.status == JobStatus.PENDING)
+                .values(status=JobStatus.FAILED, current_stage='failed', updated_at=datetime.utcnow(),
+                        last_error='关联扫描未完整完成，未启动刮削'))
+            await session.commit()
+        logger.info('Scan follow-up skipped: job=%s cancelled=%s', job_id, cancelled)
+
+
+def launch_scrape(job, actor_id):
+    config = load_config()
+    job_id = job.id
+    options = job.request
+    logger.info('Regular scrape queued job=%s mode=%s requested=%s', job.id, options['mode'],
+                len(options['game_ids']) if options.get('game_ids') is not None else 'library')
 
     # Run in background thread — isolated SelectorEventLoop avoids uvloop/greenlet conflict
     import threading
@@ -654,28 +656,27 @@ async def start_batch_scrape(
                 async with database._session_factory() as bg_session:
                     await run_batch_scrape(
                         config,
-                        body.game_ids,
+                        options.get('game_ids'),
                         bg_session,
-                        job,
-                        sources=body.sources,
-                        mode=body.mode,
-                        hikarinagi_user_id=user.id,
+                        job_id,
+                        sources=options['sources'],
+                        mode=options['mode'],
+                        hikarinagi_user_id=actor_id,
+                        root_ids=options.get('root_ids'),
                     )
             loop.run_until_complete(_work())
         except Exception as e:
-            logger.error(
-                "Batch scrape job %s failed: %s", job.id, redact_exception(e)
-            )
-            error_message = _safe_error_text(e)
+            logger.error('Batch scrape failed: job=%s reason=%s', job_id, type(e).__name__)
+            error_message = '刮削源或配置已变更，请重新选择' if isinstance(e, ValueError) else '任务处理失败，请检查服务端日志'
 
             async def _mark_failed():
                 async with database._session_factory() as bg_session:
                     result = await bg_session.execute(
-                        select(ScrapeJob).where(ScrapeJob.id == job.id)
+                        select(ScrapeJob).where(ScrapeJob.id == job_id)
                     )
                     failed_job = result.scalar_one_or_none()
                     if failed_job is not None and failed_job.status == JobStatus.STOPPING:
-                        await finish_stopped_scrape(bg_session, job.id)
+                        await finish_stopped_scrape(bg_session, job_id)
                     elif failed_job is not None and failed_job.status in ACTIVE_SCRAPE:
                         failed_job.status = JobStatus.FAILED
                         failed_job.current_game_id = None
@@ -700,12 +701,39 @@ async def start_batch_scrape(
 
     threading.Thread(target=_run_thread, daemon=True).start()
 
-    return {
-        "job_id": job.id,
-        "status": "started",
-        "skipped_locked": skipped_locked,
-        "message": f"Batch scrape started for {job.total_games or 'all missing'} games",
-    }
+
+@router.get('/scrape/jobs/{job_id}/items')
+async def scrape_items(job_id: int, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+                       session: AsyncSession = Depends(get_session), user: User = Depends(require_admin)):
+    job = await session.get(ScrapeJob, job_id)
+    if job is None:
+        raise HTTPException(404, '刮削任务不存在')
+    query = select(ScrapeItem).where(ScrapeItem.job_id == job.id)
+    rows = (await session.scalars(query.order_by(ScrapeItem.created_at, ScrapeItem.game_id)
+                                  .offset(offset).limit(limit + 1))).all()
+    counts = dict((await session.execute(select(ScrapeItem.status, func.count()).where(
+        ScrapeItem.job_id == job.id).group_by(ScrapeItem.status))).all())
+    retryable = sum(counts.get(key, 0) for key in RETRYABLE) if job.request else 0
+    return {'id': job.id, 'has_more': len(rows) > limit, 'retryable': retryable, 'counts': counts,
+            'items': [dict(game_id=r.game_id, name=r.game_name, status=r.status, sources=r.sources,
+                           fields=r.fields, message=r.message) for r in rows[:limit]]}
+
+
+@router.post('/scrape/jobs/{job_id}/retry')
+async def retry_scrape(job_id: int, session: AsyncSession = Depends(get_session), user: User = Depends(require_admin)):
+    job = await session.get(ScrapeJob, job_id)
+    if job is None:
+        raise HTTPException(404, '刮削任务不存在')
+    if job.status in ACTIVE_SCRAPE or not job.request:
+        raise HTTPException(409, '任务未结束或不支持重试')
+    ids = list(await session.scalars(select(ScrapeItem.game_id).where(
+        ScrapeItem.job_id == job.id, ScrapeItem.status.in_(RETRYABLE))))
+    if not ids:
+        raise HTTPException(409, '没有可重试的记录')
+    body = BatchScrapeRequest(game_ids=ids, mode=job.request['mode'], sources=job.request['sources'])
+    new, skipped = await queue_scrape(body, session, root_ids=job.request.get('root_ids'))
+    launch_scrape(new, user.id)
+    return {'job_id': new.id, 'skipped_locked': skipped, 'status': 'started'}
 
 
 @router.post("/scrape/jobs/{job_id}/cancel")

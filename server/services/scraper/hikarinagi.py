@@ -19,7 +19,6 @@ from .base import (
     ScraperResult,
     _parse_retry_after,
     clean_title,
-    title_match_score,
 )
 
 logger = logging.getLogger(__name__)
@@ -149,10 +148,10 @@ class HikarinagiScraper(BaseScraper):
         company_hint: str | None = None,
         refs_hint: str | None = None,
     ) -> ScraperResult | None:
-        matches = await self._search(name, best_only=True)
+        matches = await self._search(name, best_only=True, company_hint=company_hint)
         return matches[0] if matches else None
 
-    async def _search(self, name: str, *, best_only: bool) -> list[ScraperResult]:
+    async def _search(self, name: str, *, best_only: bool, company_hint=None) -> list[ScraperResult]:
         # Title cleaning strips bare VNDB identifiers (v17) as version suffixes.
         external = re.fullmatch(r"(v|bgm|steam)([1-9][0-9]*)", name.strip().lower())
         keyword = name.strip() if external else clean_title(name)
@@ -172,6 +171,7 @@ class HikarinagiScraper(BaseScraper):
                 value = f"v{number}" if prefix == "v" else number
                 ids = await self._lookup_games(client, site, value)
                 if best_only and len(ids) > 1:
+                    self.last_issue = '候选存在歧义，外部编号对应多个作品'
                     logger.info("Hikarinagi lookup ambiguous: site=%s matches=%d", site, len(ids))
                     return []
                 results = {}
@@ -184,11 +184,8 @@ class HikarinagiScraper(BaseScraper):
             hits = await self._search_hits(client, keyword, page_size=5)
             candidates = [row for hit in hits if (row := self._parse_hit(hit))]
             if best_only:
-                def score(row: ScraperResult) -> int:
-                    return max(title_match_score(keyword, t) for t in [row.title, *row.cover_titles])
-
-                best = max(candidates, key=score, default=None)
-                candidates = [best] if best and score(best) >= 70 else []
+                best = self.pick(keyword, candidates, company_hint)
+                candidates = [best] if best else []
 
             results = {}
             for row in candidates:
@@ -201,6 +198,7 @@ class HikarinagiScraper(BaseScraper):
         except OAuthTokenError:
             raise
         except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            self.last_issue = self.last_issue or 'Hikarinagi 来源异常'
             logger.warning("Hikarinagi search failed: reason=%s", type(exc).__name__)
             return []
 
@@ -374,7 +372,7 @@ def _external_ids(item: dict) -> dict[str, str]:
         value = _text(_object(entry).get("value")).lower()
         if site == "vndb" and re.fullmatch(r"v[1-9][0-9]*", value):
             anchors.setdefault(site, set()).add(value)
-        elif site == "bangumi" and re.fullmatch(r"[1-9][0-9]*", value):
+        elif site in {"bangumi", "steam"} and re.fullmatch(r"[1-9][0-9]*", value):
             anchors.setdefault(site, set()).add(value)
     return {site: next(iter(ids)) for site, ids in anchors.items() if len(ids) == 1}
 
@@ -398,7 +396,8 @@ def _covers(item: dict) -> dict[str, dict]:
         lang = language.lower().split("-")[0]
         preference = 0 if lang == "zh" else 1 if not original or lang == original else 2
         rank = (preference == 2, not (height > width > 0), preference, -votes)
-        candidates.append((rank, url, {"width": width, "height": height, "language": language}))
+        candidates.append((rank, url, {"width": width, "height": height, "language": language,
+                                       'original_language': original, 'kind': cover.get('kind')}))
     result = {}
     for _, url, metadata in sorted(candidates, key=lambda row: row[0]):
         result.setdefault(url, metadata)

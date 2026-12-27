@@ -3,12 +3,17 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import '../services/api_client.dart';
+import '../models/scraper_sources.dart';
 import '../services/logged_http.dart' as http;
 import 'app_dialog.dart';
 import 'feedback_dialog.dart';
 
 bool taskActive(Object? status) =>
     const {'pending', 'running', 'stopping'}.contains(status);
+
+String scrapeSummary(Map<String, dynamic> job) =>
+    "成功 ${job['successful_games'] ?? 0}，部分成功 ${job['partial_games'] ?? 0}，"
+    "跳过 ${job['skipped_games'] ?? 0}，未完成 ${job['failed_games'] ?? 0}";
 
 String taskStateLabel(Object? status) => switch (status) {
   'pending' => '排队中',
@@ -34,6 +39,9 @@ class TaskControl {
   final String statusPath, stopPath, origin, idField;
   final int generation;
   final Object id;
+
+  bool get current =>
+      api.baseUrl == origin && ApiClient.sessionGeneration == generation;
 
   Future<Map<String, dynamic>> request({bool stop = false}) async {
     void check() {
@@ -185,14 +193,21 @@ Future<void> showTaskDetails(
   BuildContext context,
   String title,
   TaskControl control,
-  Map<String, dynamic> initial,
-) => showAppDialog<void>(
+  Map<String, dynamic> initial, {
+  ValueChanged<int>? onScrapeRetry,
+}) => showAppDialog<void>(
   context: context,
-  builder: (_) => _TaskDetails(title, control, initial),
+  builder: (_) => _TaskDetails(title, control, initial, onScrapeRetry),
 );
 
 class _TaskDetails extends StatefulWidget {
-  const _TaskDetails(this.title, this.control, this.initial);
+  const _TaskDetails(
+    this.title,
+    this.control,
+    this.initial,
+    this.onScrapeRetry,
+  );
+  final ValueChanged<int>? onScrapeRetry;
   final String title;
   final TaskControl control;
   final Map<String, dynamic> initial;
@@ -205,20 +220,40 @@ class _TaskDetailsState extends State<_TaskDetails> {
   Timer? timer;
   bool fetching = false;
   String? failure;
+  Map<String, dynamic>? page;
+  int offset = 0;
+  bool retrying = false;
   @override
   void initState() {
     super.initState();
+    if (widget.onScrapeRetry != null) unawaited(load(requestedOffset: 0));
     timer = Timer.periodic(const Duration(seconds: 2), (_) => load());
   }
 
-  Future<void> load() async {
-    if (fetching || !taskActive(data['status'])) return;
+  Future<void> load({int? requestedOffset}) async {
+    if (fetching || (requestedOffset == null && !taskActive(data['status']))) {
+      return;
+    }
     fetching = true;
     try {
       final next = await widget.control.request();
-      if (mounted) {
+      if (!mounted || !widget.control.current) return;
+      var items = page;
+      if (widget.onScrapeRetry != null &&
+          (requestedOffset != null ||
+              page == null ||
+              next['processed_games'] != data['processed_games'] ||
+              next['status'] != data['status'])) {
+        items = await widget.control.api.scrapeItems(
+          widget.control.id as int,
+          offset: requestedOffset ?? offset,
+        );
+      }
+      if (mounted && widget.control.current) {
         setState(() {
           data = next;
+          page = items;
+          offset = requestedOffset ?? offset;
           failure = null;
         });
       }
@@ -227,6 +262,57 @@ class _TaskDetailsState extends State<_TaskDetails> {
     } finally {
       fetching = false;
     }
+  }
+
+  Future<void> retry() async {
+    if (retrying || !widget.control.current) return;
+    setState(() => retrying = true);
+    try {
+      final id = await widget.control.api.retryScrape(widget.control.id as int);
+      if (!mounted || !widget.control.current) return;
+      widget.onScrapeRetry!(id);
+      await showFeedbackDialog(context, '已提交失败项重试，任务 #$id');
+      if (mounted) Navigator.pop(context);
+    } catch (error) {
+      if (mounted) await showFeedbackDialog(context, '$error', error: true);
+    } finally {
+      if (mounted) setState(() => retrying = false);
+    }
+  }
+
+  Widget record(Map row) {
+    final label = switch (row['status']) {
+      'success' => '已保存',
+      'partial' => '部分成功',
+      'review' => '待确认',
+      'image_failed' => '图片失败',
+      'source_error' => '来源异常',
+      'unmatched' => '未匹配',
+      'unchanged' => '无需更新',
+      'skipped' => '已跳过',
+      'cancelled' => '已停止',
+      _ => '失败',
+    };
+    final sources = (row['sources'] as List)
+        .map((s) => ScraperSources.labels[s] ?? (s == 'vndb' ? 'VNDB' : s))
+        .join('、');
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            "#${row['game_id']} ${row['name']}",
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          Text([label, if (sources.isNotEmpty) sources].join(' · ')),
+          Text(
+            '${row['message']}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -240,6 +326,11 @@ class _TaskDetailsState extends State<_TaskDetails> {
     section: '任务详情',
     title: widget.title,
     actions: [
+      if (!taskActive(data['status']) && (page?['retryable'] ?? 0) > 0)
+        FilledButton(
+          onPressed: retrying ? null : retry,
+          child: Text("重试失败项 (${page!['retryable']})"),
+        ),
       TaskStopButton(
         control: widget.control,
         status: data['status'],
@@ -269,7 +360,38 @@ class _TaskDetailsState extends State<_TaskDetails> {
           'last_error',
         ])
           if ('${data[field] ?? ''}'.isNotEmpty) Text('${data[field]}'),
-        if (failure != null) Text(failure!),
+        if (widget.onScrapeRetry != null) ...[
+          Text(scrapeSummary(data)),
+          if (page != null) ...[
+            if ((page!['items'] as List).isEmpty) const Text('暂无逐项记录'),
+            for (final row in page!['items'] as List) record(row as Map),
+            if (offset > 0 || page!['has_more'] == true)
+              Wrap(
+                children: [
+                  TextButton(
+                    onPressed: offset == 0
+                        ? null
+                        : () => load(requestedOffset: offset - 20),
+                    child: const Text('上一页'),
+                  ),
+                  TextButton(
+                    onPressed: page!['has_more'] == true
+                        ? () => load(requestedOffset: offset + 20)
+                        : null,
+                    child: const Text('下一页'),
+                  ),
+                ],
+              ),
+          ] else if (failure == null)
+            const LinearProgressIndicator(),
+        ],
+        if (failure != null) ...[
+          Text(failure!),
+          TextButton(
+            onPressed: () => load(requestedOffset: offset),
+            child: const Text('重新加载'),
+          ),
+        ],
       ],
     ),
   );

@@ -29,7 +29,8 @@ from schemas.game import GameDetail, GameSummary
 from services.importer import cleanup_empty_companies
 from services.file_source import matches_local_revision
 from services.scraper.base import ScrapedTag, ScraperResult
-from services.scraper.orchestrator import _apply_result
+from services.scraper.orchestrator import _apply_result, _apply_scraped_tags
+from services.scraper.matching import SITES, identifiers, number, site
 
 router = APIRouter(prefix="/api/games", tags=["games"])
 
@@ -465,6 +466,7 @@ class GameCreateTag(BaseModel):
 
 class GameCreate(BaseModel):
     name: str
+    alias: str | None = None
     entry_source: str | None = None
     source: str | None = None
     source_id: str | None = None
@@ -537,7 +539,10 @@ async def _apply_create_payload(
     source_id = _clean_create_text(body.source_id, 64)
     developer = _clean_create_text(body.developer, 512)
 
-    game.name = name
+    if not game.name_locked:
+        game.name = name
+    if body.alias and body.alias.strip():
+        game.alias = _clean_create_text(body.alias, 512)
     if _entry_source(game) != "library" or entry_source == "library":
         game.entry_source = entry_source
     if developer:
@@ -623,6 +628,11 @@ async def _create_game_from_payload(
     if source and id_field is None:
         raise HTTPException(status_code=400, detail=f"Unknown source: {source}")
 
+    try:
+        anchors = identifiers(source, ScraperResult(source_id=source_id, external_ids=body.external_ids or {}))
+    except ValueError:
+        raise HTTPException(400, '作品编号无效或冲突') from None
+
     if id_field and source_id:
         existing = await session.execute(
             select(Game).where(getattr(Game, id_field) == source_id, Game.merged_into_id.is_(None))
@@ -633,6 +643,9 @@ async def _create_game_from_payload(
         game = candidates[0] if candidates else None
         if game is not None:
             ensure_game_unlocked(game)
+            if any((saved := getattr(game, f'{key}_id')) and number(key, saved) != value
+                   for key, value in anchors.items()):
+                raise HTTPException(409, '来源编号与现有条目冲突，请先核对作品或发行版本')
             game.is_deleted = False
             await _apply_create_payload(session, game, body, entry_source)
             await session.commit()
@@ -645,6 +658,9 @@ async def _create_game_from_payload(
     )
     game = existing_path.scalar_one_or_none()
     if game is not None:
+        if game.merged_into_id or any((saved := getattr(game, f'{key}_id')) and number(key, saved) != value
+                                      for key, value in anchors.items()):
+            raise HTTPException(409, '条目已归并或作品编号冲突，请先核对归属')
         ensure_game_unlocked(game)
         game.is_deleted = False
         await _apply_create_payload(session, game, body, entry_source)
@@ -881,6 +897,10 @@ async def _replace_game_tags(
     source: str | None,
 ) -> None:
     source_name = str(source or "metadata").strip()[:32] or "metadata"
+    if site(source_name) in SITES or source_name == 'metadata':
+        await _apply_scraped_tags(session, game, source_name, [ScrapedTag(name=n) for n in tag_names],
+                                  overwrite=True, replace_existing=True)
+        return
     normalized: list[str] = []
     seen: set[str] = set()
     for raw_name in tag_names:

@@ -27,7 +27,6 @@ from services.scraper.base import ScraperResult
 from services.scraper.nextmoe import _parse_work
 from services.scraper.orchestrator import (
     _apply_result,
-    _reuse_existing_metadata,
     scrape_single_game,
 )
 
@@ -759,14 +758,8 @@ class AgentCoverApplyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.session.add(other)
         await self.session.commit()
-        await _reuse_existing_metadata(
-            self.session,
-            self.game,
-            self.config.covers_path,
-            self.config,
-            "missing",
-            allow_cover=False,
-        )
+        await scrape_single_game(self.game, [], self.client, self.config.covers_path,
+                                 self.session, self.config, allow_cover=False)
         self.assertIsNone(self.game.cover_path)
         self.assertFalse(
             (self.config.covers_path / f"{self.game.id}_reused.png").exists()

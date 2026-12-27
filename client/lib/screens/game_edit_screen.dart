@@ -22,8 +22,7 @@ import "../utils/source_icons.dart";
 import "../utils/theme_utils.dart";
 import "../providers/game_provider.dart";
 import "../services/api_client.dart";
-import "../services/scrape_service.dart";
-import '../services/task_http_scope.dart';
+import '../services/api_response_utils.dart';
 import "../widgets/app_shell.dart";
 import '../widgets/app_dialog.dart';
 import '../widgets/dialog_text_input.dart';
@@ -32,7 +31,6 @@ import "../widgets/game_description.dart";
 import "../widgets/new_game_dialog.dart";
 import "../widgets/read_scraper_sources.dart";
 import "../widgets/nsfw_image.dart";
-import "profile_edit_screen.dart";
 
 part 'game_edit/target_dialog.dart';
 part 'game_edit/mobile.dart';
@@ -97,21 +95,6 @@ class _GameEditScreenState extends State<GameEditScreen> {
   String get _baseUrl => context.read<GameProvider>().api.baseUrl;
   Map<String, String> get _authHeaders =>
       context.read<GameProvider>().api.headers;
-
-  Future<List<Map<String, dynamic>>> _searchMetadataSource(
-    String source,
-    String query,
-  ) async {
-    if (!_serverSideMetadataSources.contains(source)) {
-      return ScrapeService.search(
-        source,
-        query,
-        api: context.read<GameProvider>().api,
-      );
-    }
-
-    return context.read<GameProvider>().api.searchMetadataCandidates(source: source, query: query);
-  }
 
   @override
   void initState() {

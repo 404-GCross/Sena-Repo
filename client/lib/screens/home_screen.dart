@@ -20,6 +20,8 @@ import "../providers/settings_provider.dart";
 import "../providers/game_provider.dart";
 import '../models/game.dart' show GameSummary;
 import "../models/scraper_sources.dart";
+import '../services/api_response_utils.dart';
+import '../services/logger_service.dart';
 import "../utils/theme_utils.dart";
 import "../services/download_service.dart";
 import "../widgets/app_shell.dart";
@@ -121,31 +123,56 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _pollBackground() {
+    int? latestId;
+    var scope = context.read<GameProvider>().api.sessionScope;
+    bool disconnected = false;
     Future.doWhile(() async {
-      await Future.delayed(Duration(seconds: _activeScrape == null ? 10 : 2));
       if (!mounted) return false;
       try {
-        // Poll scrape jobs
-        final api = context.read<GameProvider>().api;
+        final provider = context.read<GameProvider>();
+        final api = provider.api;
+        if (scope != api.sessionScope) {
+          scope = api.sessionScope;
+          latestId = null;
+          setState(() { _activeScrape = null; _scrapeProgress = -1; });
+        }
+        final previousId = _activeScrape?['id'];
         final base = api.baseUrl;
         final hdrs = api.headers;
         final jResp =
             await http.get(Uri.parse("$base/api/scrape/jobs"), headers: hdrs);
-        if (mounted && jResp.statusCode == 200) {
-          final jobs = jsonDecode(jResp.body) as List;
-          final running =
-              jobs.cast<Map<String,dynamic>>().where((j) => taskActive(j['status'])).toList();
+        if (mounted && scope == api.sessionScope && previousId == _activeScrape?['id']) {
+          checkResponse(jResp, fallbackMessage: '读取刮削进度失败');
+          final jobs = (jsonDecode(jResp.body) as List).cast<Map<String, dynamic>>();
+          if (disconnected) LoggerService().info('刮削进度查询已恢复');
+          disconnected = false;
+          final finished = jobs.where((j) => !taskActive(j['status']) &&
+              (j['id'] == previousId || (latestId != null && (j['id'] as int) > latestId!))).firstOrNull;
+          latestId = jobs.firstOrNull?['id'] as int? ?? 0;
+          final running = jobs.where((j) => taskActive(j['status']));
           if (running.isNotEmpty) {
             final j = running.first;
             final total = (j["total_games"] as int?) ?? 1;
             final done = (j["completed_games"] as int?) ?? 0;
             setState(() { _activeScrape=j; _scrapeProgress =
                 total > 0 ? (done * 100 ~/ total).clamp(0, 100) : 0; });
-          } else {
+          } else if (_activeScrape != null) {
             setState(() { _scrapeProgress = -1; _activeScrape=null; });
           }
+          if (finished != null) {
+            await provider.loadGames();
+            if (mounted && scope == api.sessionScope && _isAdmin) {
+              await showFeedbackDialog(context, scrapeSummary(finished),
+                  title: '刮削任务 #${finished['id']} · ${taskStateLabel(finished['status'])}',
+                  error: finished['status'] == 'failed');
+            }
+          }
         }
-      } catch (_) {}
+      } catch (e) {
+        if (!disconnected) LoggerService().warn('刮削进度查询失败 reason=${e.runtimeType}');
+        disconnected = true;
+      }
+      await Future.delayed(Duration(seconds: _activeScrape == null ? 10 : 2));
       return mounted;
     });
   }
@@ -1011,7 +1038,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _batchScrape() async {
-    if (_readingBatchMode) return;
+    if (_readingBatchMode || _selectedIds.isEmpty) return;
     final api = context.read<GameProvider>().api;
     final scope = api.sessionScope;
     final ids = _selectedIds.toList();
@@ -1123,7 +1150,7 @@ class _HomeScreenState extends State<HomeScreen> {
             "mode": result["mode"],
           }));
       if (resp.statusCode != 200) {
-        throw Exception("HTTP ${resp.statusCode}: ${resp.body}");
+        checkResponse(resp, fallbackMessage: '批量刮削启动失败');
       }
       final data = jsonDecode(resp.body) as Map<String, dynamic>;
       final skipped = (data["skipped_locked"] as num?)?.toInt() ?? 0;
@@ -1155,7 +1182,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final control=TaskControl(context.read<GameProvider>().api,'/api/scrape/jobs/$id','/api/scrape/jobs/$id/cancel',id);
     return Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:TaskProgressCardBody(
       header:Text('刮削任务 · ${taskStateLabel(job['status'])}'),progress:bar,
-      actions:[TextButton(onPressed:()=>showTaskDetails(context,'刮削任务',control,job),child:const Text('查看详情')),
+      actions:[TextButton(onPressed:()=>showTaskDetails(context,'刮削任务',control,job,
+        onScrapeRetry: (newId) {
+          if (!mounted) return;
+          setState(() {
+            _activeScrape = {'id': newId, 'status': 'pending'};
+            _scrapeProgress = 0;
+          });
+        }),child:const Text('查看详情')),
         TaskStopButton(key:ValueKey(id),control:control,status:job['status'],onChanged:(next)=>setState(()=>_activeScrape=next))]));
   }
 

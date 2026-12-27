@@ -21,9 +21,7 @@ class ScraperSources {
     );
   }
 
-  bool allows(String source) =>
-      labels.containsKey(source) &&
-      (enabled.contains('nextmoe') == (source == 'nextmoe'));
+  bool allows(String source) => enabled.contains(source);
 
   Map<String, String> get choices => {
     for (final e in labels.entries)

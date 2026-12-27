@@ -336,6 +336,11 @@ async def create_tables():
 
         columns = await conn.exec_driver_sql("PRAGMA table_info(scrape_jobs)")
         scrape_job_columns = {row[1] for row in columns}
+        for field in ('partial_games', 'skipped_games'):
+            if field not in scrape_job_columns:
+                await conn.exec_driver_sql(f'ALTER TABLE scrape_jobs ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0')
+        if 'request' not in scrape_job_columns:
+            await conn.exec_driver_sql('ALTER TABLE scrape_jobs ADD COLUMN request JSON')
         if "processed_games" not in scrape_job_columns:
             await conn.exec_driver_sql(
                 "ALTER TABLE scrape_jobs ADD COLUMN processed_games INTEGER NOT NULL DEFAULT 0"

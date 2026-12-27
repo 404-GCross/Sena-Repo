@@ -11,6 +11,7 @@ import 'task_poll_log.dart';
 
 export "package:http/http.dart"
     show
+        AbortableRequest,
         BaseRequest,
         ByteStream,
         Client,

@@ -18,8 +18,6 @@ class _MetadataSourceInfo {
   });
 }
 
-const _serverSideMetadataSources = {"hikarinagi"};
-
 _MetadataSourceInfo _metadataSourceInfo(String key, String fallbackLabel) {
   switch (key) {
     case "hikarinagi":
@@ -185,12 +183,12 @@ class _MetadataSearchDialog extends StatefulWidget {
   final String sourceKey;
   final String sourceName;
   final String initialQuery;
-  final Future<List<Map<String, dynamic>>> Function(String) onSearch;
+  final Future<List<Map<String, dynamic>>> Function(String, Future<void>) onSearch;
 
   /// Optional preparation run after a result is picked. The dialog stays open
   /// with a progress state until it resolves, so the next step starts without
   /// a blank gap.
-  final Future<Map<String, dynamic>> Function(Map<String, dynamic> result)?
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> result, Future<void>)?
       onPick;
 
   const _MetadataSearchDialog({
@@ -206,7 +204,7 @@ class _MetadataSearchDialog extends StatefulWidget {
 }
 
 class _MetadataSearchDialogState extends State<_MetadataSearchDialog> {
-  final _requests = TaskHttpScope();
+  final _abort = Completer<void>();
   late final TextEditingController _controller;
   List<Map<String, dynamic>> _results = const [];
   bool _loading = false;
@@ -227,7 +225,7 @@ class _MetadataSearchDialogState extends State<_MetadataSearchDialog> {
 
   @override
   void dispose() {
-    _requests.stop();
+    if (!_abort.isCompleted) _abort.complete();
     _controller.dispose();
     super.dispose();
   }
@@ -253,19 +251,16 @@ class _MetadataSearchDialogState extends State<_MetadataSearchDialog> {
     });
 
     try {
-      final results = await _requests.run(() => widget.onSearch(query));
+      final results = await widget.onSearch(query, _abort.future);
       if (!mounted || requestId != _requestId) return;
       setState(() {
         _results = results;
         _loading = false;
       });
-    } on NextmoeAuthRequiredException {
-      if (!mounted || requestId != _requestId) return;
-      Navigator.pop<Object?>(context, "auth");
-    } catch (_) {
+    } catch (error) {
       if (!mounted || requestId != _requestId) return;
       setState(() {
-        _error = "搜索失败，请稍后重试";
+        _error = error is ApiResponseException ? error.message : '搜索失败，请稍后重试';
         _loading = false;
       });
     }
@@ -283,13 +278,15 @@ class _MetadataSearchDialogState extends State<_MetadataSearchDialog> {
       _error = null;
     });
     try {
-      final prepared = await _requests.run(() => onPick(result));
+      final prepared = await onPick(result, _abort.future);
       if (!mounted || requestId != _requestId) return;
       Navigator.pop<Object?>(context, prepared);
-    } catch (_) {
-      // Keep the list-lane candidate when preparation fails.
+    } catch (error) {
       if (!mounted || requestId != _requestId) return;
-      Navigator.pop<Object?>(context, result);
+      setState(() {
+        _preparing = false;
+        _error = error is ApiResponseException ? error.message : '读取作品详情失败，请重试';
+      });
     }
   }
 
@@ -408,7 +405,11 @@ class _MetadataSearchDialogState extends State<_MetadataSearchDialog> {
                       icon: busy ? Icons.stop_circle_outlined : Icons.close_rounded,
                       label: busy ? '停止任务' : '取消',
                       color: hintColor(context),
-                      onPressed: () { ++_requestId; _requests.stop(); Navigator.pop(context); },
+                      onPressed: () {
+                        ++_requestId;
+                        if (!_abort.isCompleted) _abort.complete();
+                        Navigator.pop(context);
+                      },
                     ),
                     const SizedBox(width: AppGap.sm),
                     AppActionButton(

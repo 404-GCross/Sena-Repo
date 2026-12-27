@@ -65,7 +65,7 @@ class _MetadataApplyDialogState extends State<_MetadataApplyDialog> {
       _metadataNewTags(widget.incomingTags, widget.currentTags);
 
   bool get _tagsHaveDiff =>
-      !_metadataTagsEqual(widget.currentTags, widget.incomingTags);
+      widget.incomingTags.isNotEmpty && !_metadataTagsEqual(widget.currentTags, widget.incomingTags);
 
   bool get _hasChanges {
     for (final key in widget.currentFields.keys) {
@@ -205,8 +205,7 @@ class _MetadataApplyDialogState extends State<_MetadataApplyDialog> {
                         onShowDescription: _showFullDescription,
                       ),
                     ),
-                    if (widget.currentTags.isNotEmpty ||
-                        widget.incomingTags.isNotEmpty) ...[
+                    if (_tagsHaveDiff) ...[
                       _MetadataTagDiffCard(
                         sourceName: widget.sourceName,
                         currentTags: widget.currentTags,

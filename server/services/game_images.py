@@ -77,6 +77,8 @@ async def replace_game_images(session, game, config, changes, values=None):
                     new[key] = await worker
                     raise
         conditions = [getattr(Game, key).is_(None) if path is None else getattr(Game, key) == path for key, path in old.items()]
+        if values:
+            conditions.extend([Game.updated_at == game.updated_at, Game.is_deleted.is_(False), Game.merged_into_id.is_(None)])
         result = await session.execute(update(Game).where(Game.id == game_id, Game.metadata_locked.is_(False), *conditions)
                                        .values(**(values or {}), **new))
         if not result.rowcount:

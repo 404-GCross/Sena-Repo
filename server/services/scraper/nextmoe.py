@@ -6,6 +6,7 @@ import logging
 import re
 
 import httpx
+from services.oauth_tokens import OAuthReauthRequired, OAuthTokenError, TokenProvider
 
 from .base import (
     MAX_SCRAPED_TAGS,
@@ -15,7 +16,6 @@ from .base import (
     clean_title,
     cover_candidates,
     normalize_alias_key,
-    pick_best_scraper_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,9 +65,11 @@ class NextMoeScraper(BaseScraper):
         proxy: str = "",
         client: httpx.AsyncClient | None = None,
         api_key: str = "",
+        token_provider: TokenProvider | None = None,
     ):
         super().__init__(proxy=proxy, client=client)
         self._api_key = api_key
+        self._token_provider = token_provider
 
     async def search(
         self,
@@ -78,8 +80,6 @@ class NextMoeScraper(BaseScraper):
         keyword = clean_title(name)
         if not keyword:
             return []
-        self._require_api_key()
-
         client_kwargs = {"timeout": httpx.Timeout(20.0)}
         if self.proxy:
             client_kwargs["proxy"] = self.proxy
@@ -109,8 +109,11 @@ class NextMoeScraper(BaseScraper):
                     if detail:
                         candidates[0] = detail
                 return candidates
+            except OAuthTokenError:
+                raise
             except Exception as e:
-                logger.warning("NextMoe search failed for '%s': %s", name, e)
+                self.last_issue = self.last_issue or 'NextMoe 响应异常'
+                logger.warning('NextMoe search failed: %s', type(e).__name__)
                 return []
 
     async def search_best(
@@ -127,8 +130,6 @@ class NextMoeScraper(BaseScraper):
         keyword = clean_title(name)
         if not keyword:
             return None
-        self._require_api_key()
-
         client_kwargs = {"timeout": httpx.Timeout(20.0)}
         if self.proxy:
             client_kwargs["proxy"] = self.proxy
@@ -136,7 +137,10 @@ class NextMoeScraper(BaseScraper):
             try:
                 if refs_hint:
                     refs_candidates = await self._search_by_refs(client, refs_hint)
-                    best = pick_best_scraper_result(keyword, refs_candidates)
+                    if len({r.source_id for r in refs_candidates}) > 1:
+                        self.last_issue = '候选存在歧义，外部编号对应多个作品'
+                        return None
+                    best = refs_candidates[0] if refs_candidates else None
                     if best:
                         return await self._hydrate_work(client, best)
 
@@ -149,10 +153,13 @@ class NextMoeScraper(BaseScraper):
                     for item in await self._search_items(client, keyword)
                     if (parsed := _parse_work(item))
                 ]
-                best = pick_best_scraper_result(keyword, candidates)
+                best = self.pick(keyword, candidates, company_hint)
                 return await self._hydrate_work(client, best) if best else None
+            except OAuthTokenError:
+                raise
             except Exception as e:
-                logger.warning("NextMoe search_best failed for '%s': %s", name, e)
+                self.last_issue = self.last_issue or 'NextMoe 响应异常'
+                logger.warning('NextMoe search failed: %s', type(e).__name__)
                 return None
 
     async def _hydrate_work(
@@ -164,25 +171,16 @@ class NextMoeScraper(BaseScraper):
             return result
         try:
             detail = await self._get_work(client, result.source_id, result)
+        except OAuthTokenError:
+            raise
         except Exception as e:
             logger.warning(
                 "NextMoe detail hydration failed for %s: %s",
                 result.source_id,
-                e,
+                type(e).__name__,
             )
             return result
         return detail or result
-
-    def _require_api_key(self) -> None:
-        if not self._api_key.strip():
-            raise RuntimeError("NextMoe API Key 未配置")
-
-    def _headers(self) -> dict[str, str]:
-        return {
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self._api_key.strip()}",
-            "User-Agent": NEXTMOE_USER_AGENT,
-        }
 
     async def _api_get(
         self,
@@ -190,19 +188,30 @@ class NextMoeScraper(BaseScraper):
         path: str,
         params: dict[str, str],
     ) -> dict:
-        try:
-            resp = await self._request_with_retry(
-                client,
-                "GET",
-                f"{NEXTMOE_API_BASE}{path}",
-                params=params,
-                headers=self._headers(),
-            )
-        except httpx.HTTPStatusError as e:
-            _log_request_id(path, e.response)
-            raise
-        payload = resp.json()
-        return payload if isinstance(payload, dict) else {}
+        user_token = await self._token_provider(False) if self._token_provider else None
+        token = user_token or self._api_key.strip()
+        if not token:
+            raise OAuthTokenError('NextMoe 未配置应用密钥，也没有可用的账号授权')
+        for attempt in range(2):
+            try:
+                resp = await self._request_with_retry(
+                    client, 'GET', f'{NEXTMOE_API_BASE}{path}', params=params,
+                    headers={'Accept': 'application/json', 'Authorization': f'Bearer {token}',
+                             'User-Agent': NEXTMOE_USER_AGENT},
+                )
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    raise ValueError('NextMoe 响应无效')
+                return payload
+            except httpx.HTTPStatusError as e:
+                _log_request_id(path, e.response)
+                if e.response.status_code not in (401, 403):
+                    raise
+                if user_token and not attempt and e.response.status_code == 401:
+                    token = await self._token_provider(True)
+                    if token:
+                        continue
+                raise OAuthReauthRequired('NextMoe 授权不足或已失效，请检查绑定或应用密钥') from None
 
     async def _search_by_refs(
         self,
@@ -216,7 +225,7 @@ class NextMoeScraper(BaseScraper):
         )
         items = payload.get("items")
         if not isinstance(items, list):
-            return []
+            raise ValueError('NextMoe 编号响应无效')
         return [
             parsed
             for item in items
@@ -240,7 +249,7 @@ class NextMoeScraper(BaseScraper):
         )
         items = payload.get("items")
         if not isinstance(items, list):
-            return []
+            raise ValueError('NextMoe 搜索响应无效')
         return [item for item in items if isinstance(item, dict)]
 
     async def _get_work(
@@ -256,6 +265,7 @@ class NextMoeScraper(BaseScraper):
             "nsfw": "true",
             "include": f"{_LIST_INCLUDE},{_DETAIL_INCLUDE}",
         }
+        expected = normalized_id
         try:
             payload = await self._api_get(
                 client, f"/catalog/works/{normalized_id}", params
@@ -266,12 +276,11 @@ class NextMoeScraper(BaseScraper):
                 if e.response.status_code == 404:
                     return fallback
                 raise
-            try:
-                payload = await self._api_get(
-                    client, f"/catalog/works/{merged_id}", params
-                )
-            except Exception:
-                return fallback
+            expected = merged_id
+            payload = await self._api_get(client, f'/catalog/works/{merged_id}', params)
+        if _normalize_work_id(payload.get('id')) != expected:
+            self.last_issue = '候选详情与请求编号不符'
+            return None
         return _parse_work(payload) or fallback
 
 
@@ -303,8 +312,13 @@ def _parse_work(item: dict) -> ScraperResult | None:
                 "width": _cover_row_size(c)[0],
                 "height": _cover_row_size(c)[1],
                 "language": c.get("language") or c.get("lang") or "",
+                'original_language': item.get('original_language') or '',
+                'kind': c.get('kind') or c.get('type'),
+                'layout': c.get('layout'),
+                'release_title': c.get('release_title') if isinstance(c.get('release_title'), str) else '',
+                'work_id': c.get('work_id'),
             }
-            for c in (item.get("covers") or [])
+            for c in [item.get('cover'), *(item.get('covers') or [])]
             if isinstance(c, dict) and _cover_row_url(c)
         },
         external_ids=_external_ids(item),
@@ -511,17 +525,14 @@ def _external_ids(item: dict) -> dict[str, str]:
     refs (`r####`); the API sorts refs by id, so a plain first-wins pick
     would store a release id where a VN id belongs.
     """
-    ids: dict[str, str] = {}
-    ranks: dict[str, int] = {}
+    ids: dict[str, set[str]] = {}
     for source, external_id in _ref_rows(item.get("refs")):
         key = source.strip().lower()
         if key not in _EXTERNAL_ID_SOURCES or not external_id:
             continue
-        rank = _external_id_rank(key, external_id)
-        if key not in ids or rank < ranks[key]:
-            ids[key] = external_id
-            ranks[key] = rank
-    return ids
+        if _external_id_rank(key, external_id) == 0:
+            ids.setdefault(key, set()).add(external_id.lower())
+    return {key: next(iter(values)) for key, values in ids.items() if len(values) == 1}
 
 
 def _external_id_rank(source: str, external_id: str) -> int:

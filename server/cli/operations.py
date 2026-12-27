@@ -40,8 +40,8 @@ from models.scrape_job import JobStatus, ScrapeJob
 from models.tag import Tag
 from models.user import User
 from services.importer import clear_scanned_games, import_from_root, verified_snapshots
-from services.scraper.orchestrator import run_batch_scrape
-from sqlalchemy import func, select
+from services.scraper.orchestrator import _build_scrapers, run_batch_scrape, select_scrapers
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from utils.process_lock import process_lock, scan_lock_path
 
@@ -205,6 +205,11 @@ async def _run_scan(
     from services.scan_settings import load_scan_settings, mark_auto_scan
 
     load_scan_settings(config)
+    if scrape_mode != 'none':
+        try:
+            select_scrapers(_build_scrapers(config), sources)
+        except ValueError as exc:
+            fail(str(exc), 2)
     lock_path = scan_lock_path(config.data_path)
     with process_lock(lock_path, blocking=False) as locked:
         if not locked:
@@ -212,10 +217,12 @@ async def _run_scan(
 
         async with db._session_factory() as session:
             query = select(RootDirectory).order_by(RootDirectory.id)
-            if root_ids:
+            if root_ids is not None:
                 query = query.where(RootDirectory.id.in_(root_ids))
             result = await session.execute(query)
             roots = list(result.scalars().all())
+            if root_ids is not None and set(root_ids) != {root.id for root in roots}:
+                fail('指定的根目录不存在，已停止扫描', 2)
             if not roots:
                 echo("没有可扫描的根目录")
                 return 0
@@ -266,6 +273,7 @@ async def _run_scan(
             if scrape_mode == "none":
                 return 0
 
+            await session.execute(update(ScrapeJob).where(False).values(updated_at=datetime.utcnow()))
             active_job = await _active_scrape_job(session)
             if active_job is not None:
                 fail(f"已有刮削任务正在运行: #{active_job.id}", 5)
@@ -288,6 +296,7 @@ async def _run_scan(
                 job,
                 sources=sources,
                 mode=scrape_mode,
+                root_ids=[root.id for root in roots],
             )
             if stats.get('status') == 'cancelled':
                 echo('刮削任务已停止，已提交的结果保留')
@@ -296,8 +305,11 @@ async def _run_scan(
                 "刮削完成: "
                 f"total={stats.get('total', 0)}, "
                 f"successful={stats.get('successful', 0)}, "
+                f"partial={stats.get('partial', 0)}, skipped={stats.get('skipped', 0)}, "
                 f"failed={stats.get('failed', 0)}"
             )
+            if stats.get('status') == 'failed':
+                return 1
     return 0
 
 

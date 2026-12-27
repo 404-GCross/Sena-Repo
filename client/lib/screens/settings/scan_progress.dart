@@ -139,6 +139,8 @@ extension _ScanProgress on _ScanSettingsPageState {
 
   String _scrapeStageLabel(String? stage) => switch (stage) {
         "queued" => "排队中",
+        'scanning' => '等待扫描完成',
+        'authorization_required' => '来源授权不可用',
         "started" => "已开始",
         "game" => "准备处理游戏",
         "reuse_metadata" => "复用已有元数据",
@@ -230,7 +232,8 @@ extension _ScanProgress on _ScanSettingsPageState {
         border: Border.all(color: cardBorder(context)),
       ),
       child: TaskProgressCardBody(
-          actions:[TextButton(onPressed:()=>showTaskDetails(context, '刮削任务',control,job),child:const Text('查看详情')),
+          actions:[TextButton(onPressed:()=>showTaskDetails(context, '刮削任务',control,job,
+              onScrapeRetry: _watchScrape),child:const Text('查看详情')),
             if(active) TaskStopButton(key:ValueKey(id),control:control,status:status,onChanged:(next)=>_update(()=>_scrapeJob={...job,...next})),
           ],header:Row(
             children: [
@@ -284,7 +287,7 @@ extension _ScanProgress on _ScanSettingsPageState {
                   ),
                 if (failed > 0)
                   Text(
-                    "失败: $failed",
+                    "未完成: $failed",
                     style: AppText.label.copyWith(color: Colors.red[300]),
                   ),
               ],
@@ -315,19 +318,16 @@ extension _ScanProgress on _ScanSettingsPageState {
   }
 
   Widget _buildCompletedSummary() {
-    final failed = _jobInt("failed_games");
-    final successful = _jobInt("successful_games");
-    final total = _jobInt("total_games");
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Row(
         children: [
           Icon(Icons.check_circle, size: 16, color: Colors.green[300]),
           const SizedBox(width: 6),
-          Text(
-            "${successful > 0 ? successful : total - failed} 成功, $failed 失败",
+          Expanded(child: Text(
+            scrapeSummary(_scrapeJob!),
             style: AppText.label.copyWith(color: subTextColor(context)),
-          ),
+          )),
         ],
       ),
     );

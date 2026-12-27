@@ -16,6 +16,7 @@ import 'package:sena_repo/screens/game_edit_screen.dart';
 import 'package:sena_repo/screens/home_screen.dart';
 import 'package:sena_repo/services/api_client.dart';
 import 'package:sena_repo/widgets/new_game_dialog.dart';
+import 'package:sena_repo/widgets/task_progress_actions.dart';
 
 const origin = 'https://metadata.test';
 http.Response mode(List<String> enabled) =>
@@ -90,9 +91,141 @@ void main() {
       await tester.tap(find.text('下载元数据'));
       await tester.pumpAndSettle();
       expect(calls, 2);
-      expect(find.text('4 个来源'), findsOneWidget);
+      expect(find.text('搜索 Steam'), findsOneWidget);
+      expect(find.text('选择元数据来源'), findsNothing);
     },
   );
+
+  testWidgets('disabled sources cannot open an editor search', (tester) async {
+    await editor(tester, (req) async => mode([]));
+    await tester.tap(find.text('下载元数据'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('请先在扫描设置中启用至少一个刮削源'), findsOneWidget);
+    expect(find.text('选择元数据来源'), findsNothing);
+    await tester.tap(find.text('确定'));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'server search compares aliases and can leave playtime unselected',
+    (tester) async {
+      await editor(tester, (req) async {
+        if (req.url.path == '/api/settings/scraper') return mode(['vndb_kana']);
+        expect(req.url.path, '/api/scrape/search');
+        expect(req.url.queryParameters, {'q': 'v17', 'source': 'vndb_kana'});
+        return http.Response(
+          jsonEncode({
+            'results': [
+              {
+                'title': 'Test Game',
+                'alias': 'Another name',
+                'length_minutes': 130,
+                'tags': [],
+              },
+            ],
+          }),
+          200,
+        );
+      });
+      await tester.tap(find.text('下载元数据'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, 'v17');
+      await tester.tap(find.byTooltip('搜索'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Test Game').last);
+      await tester.pumpAndSettle();
+      expect(find.text('Another name'), findsOneWidget);
+      await tester.drag(find.byType(ListView).last, const Offset(0, -420));
+      await tester.pumpAndSettle();
+      expect(find.text('2 小时 10 分'), findsOneWidget);
+      final durationRow = find
+          .ancestor(of: find.text('平均时长').last, matching: find.byType(Row))
+          .first;
+      final toggle = find.descendant(
+        of: durationRow,
+        matching: find.byType(Checkbox),
+      );
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('应用所选'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 小时 10 分'), findsNothing);
+      expect(find.text('Another name'), findsOneWidget);
+    },
+  );
+
+  testWidgets('job details show item reasons and retry the selected job once', (
+    tester,
+  ) async {
+    int? retry;
+    final calls = <String>[];
+    final api = http.runWithClient(
+      ApiClient.new,
+      () => MockClient((req) async {
+        calls.add('${req.method} ${req.url.path}');
+        if (req.url.path.endsWith('/items')) {
+          return http.Response(
+            jsonEncode({
+              'id': 42,
+              'retryable': 1,
+              'has_more': false,
+              'items': [
+                {
+                  'game_id': 16,
+                  'name': 'Game',
+                  'status': 'image_failed',
+                  'message': 'Invalid cover',
+                  'sources': ['steam'],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{"job_id":43}', 200);
+      }),
+    );
+    await api.connect('metadata.test', port: 443, useHttps: true);
+    await http.runWithClient(
+      () async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showTaskDetails(
+                  context,
+                  '刮削任务',
+                  TaskControl(api, '/api/scrape/jobs/42', '', 42),
+                  {'id': 42, 'status': 'completed'},
+                  onScrapeRetry: (id) => retry = id,
+                ),
+                child: const Text('查看详情'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('查看详情'));
+        await tester.pumpAndSettle();
+        expect(find.text('#16 Game'), findsOneWidget);
+        expect(find.text('图片失败 · Steam'), findsOneWidget);
+        expect(find.text('Invalid cover'), findsOneWidget);
+        await tester.tap(find.text('重试失败项 (1)'));
+        await tester.pumpAndSettle();
+        expect(retry, 43);
+        expect(calls, [
+          'GET /api/scrape/jobs/42/items',
+          'POST /api/scrape/jobs/42/retry',
+        ]);
+        await tester.tap(find.text('确定'));
+        await tester.pumpAndSettle();
+      },
+      () => MockClient(
+        (req) async => http.Response('{"id":42,"status":"completed"}', 200),
+      ),
+    );
+  });
 
   for (final error in ['network', 'timeout', 'invalid', 'unauthorized']) {
     testWidgets('editor rejects $error and allows a fresh retry', (

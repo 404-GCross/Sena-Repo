@@ -1,291 +1,117 @@
-"""Batch scrape orchestrator — runs multiple scrapers against games."""
+"""Regular metadata lookup and per-game transactional publication."""
 
 from __future__ import annotations
 
-from utils.log_redaction import redact_exception
-
-import logging
 import asyncio
 import ipaddress
-import re
-import shutil
+import logging
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import select, update
-from services.task_stop import checkpoint, stoppable_request, stop_scope, TaskStopped
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from config import Config, normalize_scraper_config
-from models.game import Game, GameTag
-from models.scrape_job import JobStatus, ScrapeJob
+from config import normalize_scraper_config, reload_persisted_scraper_config
+from models.game import Game, GameTag, GameVersion
+from models.root_directory import RootDirectory
+from models.scrape_job import ACTIVE_SCRAPE, JobStatus, ScrapeItem, ScrapeJob
 from models.tag import Tag
-from services.oauth_tokens import OAuthTokenError
+from services.game_images import _prune_unreferenced, _publish
+from services.oauth_tokens import OAuthTokenError, token_provider_for_user
+from services.task_stop import TaskStopped, checkpoint, stop_scope
 
-from .base import BaseScraper, ScrapedTag, ScraperResult, build_alias_value, clean_title
-from .vndb_kana import VndbKanaScraper, VndbTitlesScraper
 from .bangumi import BangumiScraper
-from .steam import SteamScraper
+from .base import build_alias_value, edition_keys
 from .hikarinagi import HikarinagiScraper
+from .matching import Outcome, SITES, anchors, identifiers, match_game, site
+from .media import choose_images, fetch_image, same_content, valid_image
 from .nextmoe import NextMoeScraper
+from .steam import SteamScraper
+from .vndb_kana import VndbKanaScraper, VndbTitlesScraper
 
 logger = logging.getLogger(__name__)
-
-if TYPE_CHECKING:
-    from services.agent.backgrounds import AgentBackgroundPolicy
-
 _SCRAPER_SEARCH_TIMEOUT = 45
 _GAME_SCRAPE_TIMEOUT = 300
-_DNS_LOOKUP_TIMEOUT = 3.0
-_IMAGE_DOWNLOAD_TIMEOUT = 45.0
-_MAX_PROGRESS_TEXT_LENGTH = 512
-_UNSET = object()
-
-_VALID_SOURCES = {"vndb_kana", "vndb", "bangumi", "steam", "hikarinagi", "nextmoe"}
-# Playtime metrics are only trusted from VNDB (category and minutes) and
-# NextMoe's aggregated minutes; other sources must not overwrite them.
 _PLAYTIME_SOURCES = {"vndb_kana", "vndb", "nextmoe"}
-
-
-def _safe_progress_text(value: object, *, limit: int = _MAX_PROGRESS_TEXT_LENGTH) -> str:
-    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
-    text = re.sub(r"https?://\S+", "[url]", text)
-    text = re.sub(r"(?i)(token|secret|password|signature|authorization)=([^&\s]+)", r"\1=[redacted]", text)
-    if len(text) > limit:
-        return text[: limit - 1] + "…"
-    return text
-
-
-def _exception_summary(exc: Exception) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.TimeoutException):
-        return "请求超时"
-    return _safe_progress_text(f"{type(exc).__name__}: {exc}")
-
-
-def _nextmoe_refs_hint(game: Game) -> str:
-    """Build the refs= anchors for NextMoe from the game's saved ids."""
-    refs: list[str] = []
-    vndb_id = str(getattr(game, "vndb_id", "") or "").strip()
-    if vndb_id:
-        anchor = vndb_id if vndb_id[0].isalpha() else f"v{vndb_id}"
-        refs.append(f"vndb:{anchor}")
-    steam_id = str(getattr(game, "steam_id", "") or "").strip()
-    if steam_id:
-        refs.append(f"steam:{steam_id}")
-    bangumi_id = str(getattr(game, "bangumi_id", "") or "").strip()
-    if bangumi_id:
-        refs.append(f"bangumi:{bangumi_id}")
-    return ",".join(refs)
-
-
-async def _update_job_progress(
-    session: AsyncSession,
-    job: ScrapeJob | None,
-    *,
-    game: Game | None = None,
-    status: JobStatus | None = None,
-    total_games: int | None = None,
-    processed_games: int | None = None,
-    successful_games: int | None = None,
-    completed_games: int | None = None,
-    failed_games: int | None = None,
-    source: object = _UNSET,
-    query: object = _UNSET,
-    stage: object = _UNSET,
-    last_error: object = _UNSET,
-    log: str | None = None,
-) -> None:
-    checkpoint()
-    if job is None:
-        return
-    now = datetime.utcnow()
-    current = await session.scalar(select(ScrapeJob.status).where(ScrapeJob.id == job.id))
-    if current in (JobStatus.STOPPING, JobStatus.CANCELLED):
-        raise TaskStopped()
-    if status is not None:
-        changed = await session.execute(
-            update(ScrapeJob)
-            .where(
-                ScrapeJob.id == job.id,
-                ScrapeJob.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
-            )
-            .values(status=status)
-        )
-        if not changed.rowcount:
-            if await session.scalar(
-                select(ScrapeJob.status).where(ScrapeJob.id == job.id)
-            ) in (JobStatus.STOPPING, JobStatus.CANCELLED):
-                raise TaskStopped()
-            raise RuntimeError('刮削任务已结束')
-    if total_games is not None:
-        job.total_games = total_games
-    if processed_games is not None:
-        job.processed_games = processed_games
-    if successful_games is not None:
-        job.successful_games = successful_games
-    if completed_games is not None:
-        job.completed_games = completed_games
-    if failed_games is not None:
-        job.failed_games = failed_games
-    if game is not None:
-        job.current_game_id = game.id
-        job.current_game = game.name
-    if source is not _UNSET:
-        job.current_source = None if source is None else _safe_progress_text(source, limit=64)
-    if query is not _UNSET:
-        job.current_query = None if query is None else _safe_progress_text(query)
-    if stage is not _UNSET:
-        job.current_stage = None if stage is None else _safe_progress_text(stage, limit=64)
-    if last_error is not _UNSET:
-        job.last_error = None if last_error is None else _safe_progress_text(last_error, limit=1024)
-    if log is not None:
-        job.log = log
-    job.heartbeat_at = now
-    job.updated_at = now
-    session.add(job)
-    await session.commit()
-
-
-def _is_blocked_address(value: str) -> bool:
-    address = ipaddress.ip_address(value)
-    return (
-        address.is_loopback
-        or address.is_private
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_unspecified
-        or address.is_multicast
-    )
+_MODES = {"missing", "metadata", "images", "overwrite"}
+RETRYABLE = {"partial", "unmatched", "image_failed", "source_error", "failed"}
 
 
 async def _is_public_http_url(url: str) -> bool:
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
         return False
     try:
-        ip = ipaddress.ip_address(parsed.hostname)
-        return not _is_blocked_address(str(ip))
-    except ValueError:
-        pass
-    try:
-        loop = asyncio.get_running_loop()
-        addrs = await asyncio.wait_for(
-            loop.getaddrinfo(parsed.hostname, None),
-            timeout=_DNS_LOOKUP_TIMEOUT,
-        )
-    except (OSError, asyncio.TimeoutError):
+        addresses = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(parsed.hostname, None), 3)
+        ips = [ipaddress.ip_address(addr[4][0]) for addr in addresses]
+        return bool(ips) and all(ip.is_global and not ip.is_multicast and not ip.is_reserved for ip in ips)
+    except (OSError, ValueError, asyncio.TimeoutError):
         return False
-    for addr in addrs:
-        try:
-            ip = ipaddress.ip_address(addr[4][0])
-        except ValueError:
-            return False
-        if _is_blocked_address(str(ip)):
-            return False
-    return True
 
 
-def _build_scrapers(
-    config: Config, *, hikarinagi_user_id: int | None = None
-) -> list[BaseScraper]:
-    """Build enabled scrapers in the configured priority order."""
-    from config import reload_persisted_scraper_config
-    from services.oauth_tokens import token_provider_for_user
-
+def _build_scrapers(config, *, hikarinagi_user_id=None):
     reload_persisted_scraper_config(config)
     s = config.scrapers
     normalize_scraper_config(s)
-    hikarinagi_token_provider = (
-        token_provider_for_user(hikarinagi_user_id)
-        if hikarinagi_user_id is not None
-        else None
-    )
+
+    def provider(key):
+        return token_provider_for_user(hikarinagi_user_id, key) if hikarinagi_user_id is not None else None
+
     builders = {
         "hikarinagi": lambda: HikarinagiScraper(
             proxy=config.proxy,
             client_id=s.hikarinagi_client_id,
             client_secret=s.hikarinagi_client_secret,
             scope=s.hikarinagi_scope,
-            token_provider=hikarinagi_token_provider,
+            token_provider=provider("hikarinagi"),
         ),
-        "vndb_kana": lambda: VndbKanaScraper(proxy=config.proxy),
+        "vndb_kana": lambda: VndbKanaScraper(proxy=config.proxy, token=s.vndb_token),
         "bangumi": lambda: BangumiScraper(proxy=config.proxy, token=s.bangumi_token),
         "steam": lambda: SteamScraper(proxy=config.proxy),
         "nextmoe": lambda: NextMoeScraper(
-            proxy=config.proxy,
-            api_key=s.nextmoe_api_key,
+            proxy=config.proxy, api_key=s.nextmoe_api_key, token_provider=provider("nextmoe")
         ),
     }
-    scrapers: list[BaseScraper] = []
+    scrapers = []
     for source in s.scraper_order:
-        if source not in s.enabled_scrapers:
-            continue
-        scraper = builders[source]()
-        scrapers.append(scraper)
-        # Keep the legacy VNDB parser as a fallback within the VNDB slot.
-        if source == "vndb_kana":
-            scrapers.append(VndbTitlesScraper(proxy=config.proxy))
+        if source in s.enabled_scrapers:
+            scrapers.append(builders[source]())
+            if source == "vndb_kana":
+                scrapers.append(VndbTitlesScraper(proxy=config.proxy, token=s.vndb_token))
     return scrapers
 
 
-async def _download_cover(
-    client: httpx.AsyncClient,
-    url: str,
-    dest_path: Path,
-) -> bool:
-    """Download a cover image to the specified path."""
-    async def _download() -> bool:
-        current = url
-        for _ in range(6):
-            if not await _is_public_http_url(current):
-                logger.warning(
-                    "Skipping non-public image URL host: %s",
-                    _safe_progress_text(urlparse(current).netloc, limit=128),
-                )
-                return False
-            resp = await client.get(
-                current,
-                timeout=httpx.Timeout(30.0, connect=10.0),
-                follow_redirects=False,
-            )
-            if resp.status_code not in {301, 302, 303, 307, 308}:
-                break
-            location = resp.headers.get("location")
-            if not location:
-                break
-            current = urljoin(current, location)
-        else:
-            logger.warning("Too many image redirects for host: %s", _safe_progress_text(urlparse(url).netloc))
-            return False
-        resp.raise_for_status()
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest_path, "wb") as f:
-            f.write(resp.content)
-        return True
+def select_scrapers(scrapers, sources):
+    allowed = {site(s.source_name) for s in scrapers}
+    wanted = {site(s) for s in sources} if sources is not None else allowed
+    if not wanted or not wanted.issubset(allowed) or "nextmoe" in wanted and len(wanted) != 1:
+        raise ValueError("刮削源未启用或模式已变化，请重新选择来源")
+    return [s for s in scrapers if site(s.source_name) in wanted]
 
-    try:
-        return await stoppable_request(asyncio.wait_for(_download(), timeout=_IMAGE_DOWNLOAD_TIMEOUT))
-    except asyncio.TimeoutError:
-        logger.warning(
-            "Cover download timed out after %ss for host: %s",
-            _IMAGE_DOWNLOAD_TIMEOUT,
-            _safe_progress_text(urlparse(url).netloc),
+
+async def _update_job_progress(session, job, *, status=None, **fields):
+    checkpoint()
+    if job is None:
+        return
+    now = datetime.utcnow()
+    fields.update(heartbeat_at=now, updated_at=now)
+    if status is not None:
+        fields["status"] = status
+    updated = await session.execute(
+        update(ScrapeJob)
+        .where(
+            ScrapeJob.id == job.id,
+            ScrapeJob.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
         )
-        return False
-    except Exception as e:
-        logger.warning(
-            "Cover download failed for host %s: %s",
-            _safe_progress_text(urlparse(url).netloc),
-            _exception_summary(e),
-        )
-        return False
+        .values(**fields)
+    )
+    if not updated.rowcount:
+        raise TaskStopped()
+    await session.commit()
 
 
 def _save_verified_image(destination: Path, data: bytes) -> None:
@@ -296,600 +122,151 @@ def _save_verified_image(destination: Path, data: bytes) -> None:
         image.replace(destination)
 
 
-def _copy_local_asset(source_path: str | None, dest_dir: Path, dest_stem: str) -> str | None:
-    if not source_path:
-        return None
-    src = Path(source_path)
-    if not src.is_file():
-        return None
-    suffix = src.suffix or ".jpg"
-    dest = dest_dir / f"{dest_stem}{suffix}"
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if src.resolve() != dest.resolve():
-            shutil.copy2(src, dest)
-        return str(dest)
-    except Exception as exc:
-        logger.warning("Failed to reuse local metadata asset: %s", _exception_summary(exc))
-        return None
-
-
-async def _reuse_existing_metadata(
-    session: AsyncSession,
-    game: Game,
-    covers_dir: Path,
-    config: Config | None,
-    mode: str,
-    allow_cover: bool = True,
-    allow_background: bool = True,
-) -> bool:
-    if mode == "overwrite":
+async def _download_cover(client, url, dest_path):
+    asset = await fetch_image(client, url, cover=not dest_path.stem.endswith("_hero"))
+    if not asset:
         return False
-    if game.metadata_locked:
-        return False
+    await asyncio.to_thread(_save_verified_image, dest_path, asset[0])
+    return True
 
-    result = await session.execute(
-        select(Game)
-        .options(selectinload(Game.company), selectinload(Game.tags).selectinload(GameTag.tag))
-        .where(
-            Game.id != game.id,
-            Game.is_deleted == False,
-            Game.name == game.name,
-        )
-        .order_by(Game.updated_at.desc())
-    )
-    candidates = result.scalars().unique().all()
-    if not candidates:
-        return False
 
-    candidate: Game | None = None
-    for item in candidates:
-        if game.company_id and item.company_id and game.company_id != item.company_id:
-            continue
-        candidate = item
-        break
-    if candidate is None:
+async def _apply_scraped_tags(session, game, source_name, tags, *, overwrite, replace_existing=False):
+    incoming = {}
+    for row in tags:
+        name = row.name.strip()[:128]
+        if name:
+            incoming.setdefault(name.casefold(), (name, row))
+    if not incoming:
         return False
-
+    existing = {
+        name.casefold(): assoc
+        for assoc, name in (
+            await session.execute(
+                select(GameTag, Tag.name)
+                .join(Tag, Tag.id == GameTag.tag_id)
+                .where(GameTag.game_id == game.id)
+            )
+        ).all()
+    }
     changed = False
-    images_only = mode == "images"
-    metadata_only = mode == "metadata"
-
-    if not metadata_only:
-        copied_cover = (
-            _copy_local_asset(candidate.cover_path, covers_dir, f"{game.id}_reused")
-            if allow_cover
-            else None
+    if overwrite and replace_existing:
+        for key, assoc in existing.items():
+            if site(assoc.source) == site(source_name) and assoc.source != "user" and key not in incoming:
+                await session.delete(assoc)
+                changed = True
+    for key, (name, scraped) in incoming.items():
+        assoc = existing.get(key)
+        if assoc is not None:
+            if not overwrite or assoc.source == "user" or site(assoc.source) != site(source_name):
+                continue
+            if (assoc.weight, assoc.is_spoiler) != (scraped.rating, scraped.is_spoiler):
+                assoc.weight, assoc.is_spoiler = scraped.rating, scraped.is_spoiler
+                changed = True
+            continue
+        tag = await session.scalar(select(Tag).where(Tag.name == name))
+        if tag is None:
+            tag = Tag(name=name)
+            session.add(tag)
+            await session.flush()
+        session.add(
+            GameTag(
+                game_id=game.id,
+                tag_id=tag.id,
+                source=source_name,
+                weight=scraped.rating,
+                is_spoiler=scraped.is_spoiler,
+            )
         )
-        if copied_cover and not game.cover_path:
-            game.cover_path = copied_cover
-            changed = True
-        if config is not None and allow_background:
-            copied_bg = _copy_local_asset(
-                candidate.bg_path,
-                config.backgrounds_path,
-                f"{game.id}_hero",
-            )
-            if copied_bg and not game.bg_path:
-                game.bg_path = copied_bg
-                changed = True
-
-    if not images_only:
-        for attr in (
-            "developer",
-            "description",
-            "release_date",
-            "vndb_id",
-            "steam_id",
-            "bangumi_id",
-            "hikarinagi_id",
-            "length",
-            "length_minutes",
-            "alias",
-        ):
-            if getattr(game, attr, None):
-                continue
-            value = getattr(candidate, attr, None)
-            if value:
-                setattr(game, attr, value)
-                changed = True
-        if candidate.is_nsfw and not game.is_nsfw:
-            applied = await session.execute(
-                update(Game)
-                .where(
-                    Game.id == game.id,
-                    Game.nsfw_manual.is_(False),
-                    Game.metadata_locked.is_(False),
-                )
-                .values(is_nsfw=True)
-                .execution_options(synchronize_session="fetch")
-            )
-            changed = changed or bool(applied.rowcount)
-
-        for assoc in candidate.tags:
-            if (assoc.source or "") == "user":
-                continue
-            assoc_result = await session.execute(
-                select(GameTag).where(
-                    GameTag.game_id == game.id,
-                    GameTag.tag_id == assoc.tag_id,
-                )
-            )
-            existing = assoc_result.scalar_one_or_none()
-            if existing is None:
-                session.add(
-                    GameTag(
-                        game_id=game.id,
-                        tag_id=assoc.tag_id,
-                        source=assoc.source,
-                        weight=assoc.weight,
-                        is_spoiler=assoc.is_spoiler,
-                    )
-                )
-                changed = True
-            elif (existing.source or "") != "user":
-                if existing.source != assoc.source:
-                    existing.source = assoc.source
-                    changed = True
-                if assoc.weight > (existing.weight or 0.0):
-                    existing.weight = assoc.weight
-                    changed = True
-                if assoc.is_spoiler and not existing.is_spoiler:
-                    existing.is_spoiler = True
-                    changed = True
-
-    if changed:
-        game.updated_at = datetime.utcnow()
-        session.add(game)
-        await session.commit()
-        logger.info("Reused metadata from game %s for duplicate game %s", candidate.id, game.id)
+        changed = True
     return changed
 
 
-async def scrape_single_game(
-    game: Game,
-    scrapers: list[BaseScraper],
-    client: httpx.AsyncClient,
-    covers_dir: Path,
-    session: AsyncSession,
-    config: "Config | None" = None,
-    mode: str = "missing",
-    job: ScrapeJob | None = None,
-    allow_cover: bool = True,
-    background_policy: AgentBackgroundPolicy | None = None,
-) -> dict:
-    """Scrape a single game across all available sources.
-
-    Returns:
-        Dict with {source_name: ScraperResult or None}
-    """
-    if game.metadata_locked:
-        await _update_job_progress(
-            session,
-            job,
-            game=game,
-            source=None,
-            query=None,
-            stage="locked",
+def _text_values(game, results, overwrite, nsfw_enable_only=False):
+    values = {}
+    for source, row in results.items():
+        options = dict(
+            developer=(row.developer or "").strip()[:512],
+            description=(row.description or "").strip()[:2000],
+            release_date=(row.release_date or "").strip()[:64],
+            alias=build_alias_value(row.aliases, exclude=(game.name, row.title)),
         )
-        logger.info("Skipped scrape for locked game %s", game.id)
-        return {}
-
-    company_hint = game.company.name if game.company else None
-    results = {}
-
-    await _update_job_progress(
-        session,
-        job,
-        game=game,
-        source=None,
-        query=None,
-        stage="reuse_metadata",
-    )
-    if mode != "background" and await _reuse_existing_metadata(
-        session, game, covers_dir, config, mode, allow_cover=allow_cover,
-        allow_background=background_policy is None,
-    ):
-        results["metadata_cache"] = ScraperResult(
-            title=game.name,
-            source_name="metadata_cache",
-        )
-        await _update_job_progress(
-            session,
-            job,
-            game=game,
-            source="metadata_cache",
-            query=game.name,
-            stage="reused",
-            last_error=None,
-        )
-        needs_background = background_policy is not None and (background_policy.overwrite or not game.bg_path)
-        if mode in {"missing", "images"} and game.cover_path and not needs_background:
-            return results
-        if mode == "metadata" and game.description and game.developer:
-            return results
-
-    async def handle_result(scraper: BaseScraper, result: ScraperResult) -> None:
-        results[scraper.source_name] = result
-
-    async def search_best(
-        scraper: BaseScraper,
-        query: str,
-        context: str,
-        refs_hint: str | None = None,
-    ) -> ScraperResult | None:
-        await _update_job_progress(
-            session,
-            job,
-            game=game,
-            source=scraper.source_name,
-            query=query,
-            stage="search",
-        )
-        try:
-            result = await asyncio.wait_for(
-                stoppable_request(scraper.search_best(query, company_hint, refs_hint=refs_hint)),
-                timeout=_SCRAPER_SEARCH_TIMEOUT,
-            )
-            if result is not None:
-                await _update_job_progress(
-                    session,
-                    job,
-                    game=game,
-                    source=scraper.source_name,
-                    query=query,
-                    stage="matched",
-                    last_error=None,
-                )
-            return result
-        except asyncio.TimeoutError:
-            message = (
-                f"{scraper.source_name} {context} 查询超时"
-                f"（{_SCRAPER_SEARCH_TIMEOUT}s）：{query}"
-            )
-            logger.warning(
-                "Scraper %s timed out after %ss for %s '%s'",
-                scraper.source_name,
-                _SCRAPER_SEARCH_TIMEOUT,
-                context,
-                query,
-            )
-            await _update_job_progress(
-                session,
-                job,
-                game=game,
-                source=scraper.source_name,
-                query=query,
-                stage="search_timeout",
-                last_error=message,
-            )
-            return None
-        except OAuthTokenError:
-            raise
-        except Exception as exc:
-            message = f"{scraper.source_name} {context} 查询失败：{_exception_summary(exc)}"
-            logger.warning(
-                "Scraper %s failed for %s '%s': %s",
-                scraper.source_name,
-                context,
-                query,
-                _exception_summary(exc),
-            )
-            await _update_job_progress(
-                session,
-                job,
-                game=game,
-                source=scraper.source_name,
-                query=query,
-                stage="search_failed",
-                last_error=message,
-            )
-            return None
-
-    # ── Build search candidates (best → worst) ──
-    candidates: list[str] = []
-    raw_name = game.name
-
-    # Extract folder name for additional candidate
-    folder_name = ""
-    try:
-        folder_name = Path(game.folder_path).name
-    except Exception:
-        pass
-
-    candidates.append(clean_title(raw_name))
-    if folder_name and clean_title(folder_name) not in candidates:
-        candidates.append(clean_title(folder_name))
-    for c in list(candidates):
-        if c and c != raw_name and raw_name not in candidates:
-            candidates.append(raw_name)
-    candidates = [c for c in candidates if c]
-
-    # Prefer an explicitly saved VNDB ID for VNDB scrapers only.
-    if game.vndb_id:
-        for scraper in scrapers:
-            if scraper.source_name not in {"vndb_kana", "vndb"}:
-                continue
-            try:
-                result = await search_best(scraper, game.vndb_id, "VNDB ID")
-                if result:
-                    await handle_result(scraper, result)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.error("Scraper %s error for VNDB ID '%s': %s", scraper.source_name, game.vndb_id, redact_exception(e))
-
-    # Prefer an explicitly saved Bangumi ID for the Bangumi scraper only.
-    if game.bangumi_id:
-        for scraper in scrapers:
-            if scraper.source_name != "bangumi":
-                continue
-            try:
-                result = await search_best(scraper, game.bangumi_id, "Bangumi ID")
-                if result:
-                    await handle_result(scraper, result)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.error("Scraper %s error for Bangumi ID '%s': %s", scraper.source_name, game.bangumi_id, redact_exception(e))
-
-    # Prefer an explicitly saved Hikarinagi ID for the Hikarinagi scraper only.
-    if game.hikarinagi_id:
-        for scraper in scrapers:
-            if scraper.source_name != "hikarinagi":
-                continue
-            try:
-                result = await search_best(
-                    scraper,
-                    game.hikarinagi_id,
-                    "Hikarinagi ID",
-                )
-                if result:
-                    await handle_result(scraper, result)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.error(
-                    "Scraper %s error for Hikarinagi ID '%s': %s",
-                    scraper.source_name,
-                    game.hikarinagi_id,
-                    redact_exception(e),
-                )
-
-    # Prefer saved external anchors for NextMoe's refs lookup; a weak or
-    # missing ref falls through to the standard name search below.
-    nextmoe_refs = _nextmoe_refs_hint(game)
-    if nextmoe_refs:
-        for scraper in scrapers:
-            if scraper.source_name != "nextmoe":
-                continue
-            try:
-                result = await search_best(
-                    scraper,
-                    game.name,
-                    "NextMoe refs",
-                    refs_hint=nextmoe_refs,
-                )
-                if result:
-                    await handle_result(scraper, result)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.error(
-                    "Scraper nextmoe error for refs '%s': %s",
-                    nextmoe_refs,
-                    redact_exception(e),
-                )
-
-    # ── Standard search: try candidates × scrapers ──
-    for query in candidates:
-        for scraper in scrapers:
-            if scraper.source_name in results:
-                continue
-            try:
-                result = await search_best(scraper, query, "query")
-                if result:
-                    await handle_result(scraper, result)
-            except OAuthTokenError:
-                raise
-            except Exception as e:
-                logger.error("Scraper %s error for '%s': %s", scraper.source_name, query, redact_exception(e))
-
-    ordered_results = [
-        (scraper.source_name, results[scraper.source_name])
-        for scraper in scrapers
-        if scraper.source_name in results
-    ]
-    if background_policy is not None and mode != 'metadata':
-        await background_policy.apply(
-            (r for _, r in ordered_results), game, client, session, config,
-        )
-        if mode == "background":
-            await session.commit()
-            return results
-    if mode in {"overwrite", "images"}:
-        ordered_results.reverse()
-    replaced_tags = False
-    for source_name, result in ordered_results:
-        replace_tags = mode == "overwrite" and not replaced_tags
-        await _apply_result(
-            result,
-            source_name,
-            game,
-            client,
-            covers_dir,
-            session,
-            config,
-            mode,
-            job=job,
-            replace_tags=replace_tags,
-            allow_cover=allow_cover,
-            allow_background=background_policy is None,
-        )
-        if replace_tags:
-            replaced_tags = True
-
-    await session.commit()
-    return results
+        if source in _PLAYTIME_SOURCES:
+            if row.length and 1 <= row.length <= 5:
+                options["length"] = row.length
+            if row.length_minutes and row.length_minutes > 0:
+                options["length_minutes"] = row.length_minutes
+        for key, value in options.items():
+            if value and (overwrite or not str(getattr(game, key) or "").strip()):
+                values.setdefault(key, value)
+        if (
+            overwrite
+            and not game.nsfw_manual
+            and row.is_nsfw is not None
+            and (not nsfw_enable_only or row.is_nsfw)
+        ):
+            values.setdefault("is_nsfw", row.is_nsfw)
+        for key, value in identifiers(source, row).items():
+            if not getattr(game, f"{key}_id"):
+                values.setdefault(f"{key}_id", ("v" if key == "vndb" else "") + value)
+    return {k: v for k, v in values.items() if getattr(game, k) != v}
 
 
 async def _apply_result(
-    result: ScraperResult,
-    source_name: str,
-    game: Game,
-    client: httpx.AsyncClient,
-    covers_dir: Path,
-    session: AsyncSession,
-    config: "Config | None" = None,
-    mode: str = "missing",
-    job: ScrapeJob | None = None,
-    replace_tags: bool | None = None,
-    nsfw_enable_only: bool = False,
-    allow_cover: bool = True,
-    cover_data: bytes | None = None,
-    allow_background: bool = True,
-) -> bool:
-    """Apply a scraper result to a game, respecting the scrape mode."""
-    if game.metadata_locked:
-        logger.debug("Skip scraper result apply for locked game %s", game.id)
+    result,
+    source_name,
+    game,
+    client,
+    covers_dir,
+    session,
+    config=None,
+    mode="missing",
+    job=None,
+    replace_tags=None,
+    nsfw_enable_only=False,
+    allow_cover=True,
+    cover_data=None,
+    allow_background=True,
+):
+    """Apply a manually selected or agent-verified result in the caller's transaction."""
+    if game.metadata_locked or game.is_deleted:
         return False
-
     overwrite = mode == "overwrite"
-    images_only = mode == "images"
-    metadata_only = mode == "metadata"
-    cover_saved = False
-
-    # ── Images ──
-    if not metadata_only:
-        # Cover
+    saved = False
+    if mode != "metadata":
+        if allow_cover and result.cover_url and (overwrite or mode == "images" or not game.cover_path):
+            path = (
+                covers_dir / f"{game.id}_{site(source_name) if site(source_name) in SITES else 'manual'}.jpg"
+            )
+            try:
+                if cover_data is not None:
+                    await asyncio.to_thread(_save_verified_image, path, cover_data)
+                    saved = True
+                else:
+                    saved = await _download_cover(client, result.cover_url, path)
+                if saved:
+                    game.cover_path = str(path)
+            except OSError:
+                logger.warning("Failed to save verified cover for game %s", game.id)
         if (
-            allow_cover
-            and result.cover_url
-            and (overwrite or images_only or not game.cover_path)
+            allow_background
+            and config
+            and result.hero_url
+            and (overwrite or mode == "images" or not game.bg_path)
         ):
-            await _update_job_progress(
-                session,
-                job,
-                game=game,
-                source=source_name,
-                query=result.title or game.name,
-                stage="download_cover",
+            path = config.backgrounds_path / f"{game.id}_hero.jpg"
+            if await _download_cover(client, result.hero_url, path):
+                game.bg_path = str(path)
+    if mode != "images":
+        values = _text_values(game, {source_name: result}, overwrite, nsfw_enable_only)
+        if "is_nsfw" in values:
+            await session.execute(
+                update(Game)
+                .where(Game.id == game.id, Game.nsfw_manual.is_(False), Game.metadata_locked.is_(False))
+                .values(is_nsfw=values.pop("is_nsfw"))
+                .execution_options(synchronize_session="fetch")
             )
-            ext = ".jpg"
-            cover_path = covers_dir / f"{game.id}_{source_name}{ext}"
-            if cover_data is None:
-                success = await _download_cover(client, result.cover_url, cover_path)
-            else:
-                try:
-                    await asyncio.to_thread(_save_verified_image, cover_path, cover_data)
-                    success = True
-                except OSError:
-                    logger.warning("Failed to save verified cover for game %s", game.id)
-                    success = False
-            if success:
-                game.cover_path = str(cover_path)
-                cover_saved = True
-                session.add(game)
-        # Hero/landscape
-        if allow_background and result.hero_url and config is not None and (overwrite or images_only or not game.bg_path):
-            await _update_job_progress(
-                session,
-                job,
-                game=game,
-                source=source_name,
-                query=result.title or game.name,
-                stage="download_hero",
-            )
-            logger.info("Downloading hero for game %s from %s", game.id, source_name)
-            bg_dir = config.backgrounds_path
-            bg_dir.mkdir(parents=True, exist_ok=True)
-            bg_path = bg_dir / f"{game.id}_hero.jpg"
-            success = await _download_cover(client, result.hero_url, bg_path)
-            if success:
-                game.bg_path = str(bg_path)
-                session.add(game)
-            else:
-                logger.warning(f"Hero download failed for game {game.id}")
-        elif allow_background and result.hero_url and config is not None and game.bg_path:
-            logger.debug(f"Hero skipped for game {game.id}: already has bg_path ({game.bg_path})")
-
-    # ── Text metadata ──
-    await _update_job_progress(
-        session,
-        job,
-        game=game,
-        source=source_name,
-        query=result.title or game.name,
-        stage="apply_metadata",
-    )
-    # Only an explicit overwrite run may infer NSFW: the flag changes how
-    # covers render, and a fill-missing run cannot tell "unset" from "false".
-    if (
-        overwrite
-        and result.is_nsfw is not None
-        and (not nsfw_enable_only or result.is_nsfw)
-    ):
-        await session.execute(
-            update(Game)
-            .where(
-                Game.id == game.id,
-                Game.nsfw_manual.is_(False),
-                Game.metadata_locked.is_(False),
-            )
-            .values(is_nsfw=result.is_nsfw)
-            .execution_options(synchronize_session="fetch")
-        )
-
-    if not images_only:
-        if result.developer and (overwrite or not game.developer):
-            game.developer = result.developer
-            session.add(game)
-        if result.description and (overwrite or not game.description):
-            game.description = result.description[:2000]
-            session.add(game)
-        if result.release_date and (overwrite or not game.release_date):
-            game.release_date = result.release_date
-            session.add(game)
-        if source_name in _PLAYTIME_SOURCES and result.length and (
-            overwrite or not game.length
-        ):
-            game.length = result.length
-            session.add(game)
-        if source_name in _PLAYTIME_SOURCES and result.length_minutes and (
-            overwrite or not game.length_minutes
-        ):
-            game.length_minutes = result.length_minutes
-            session.add(game)
-        if result.aliases and (overwrite or not game.alias):
-            alias_value = build_alias_value(
-                result.aliases,
-                exclude=(game.name, result.title),
-            )
-            if alias_value:
-                game.alias = alias_value
-                session.add(game)
-        # Source ID — map scraper to game ID column
-        _id_map = {
-            "vndb_kana": "vndb_id",
-            "vndb": "vndb_id",
-            "steam": "steam_id",
-            "bangumi": "bangumi_id",
-            "hikarinagi": "hikarinagi_id",
-            "nextmoe": "nextmoe_id",
-        }
-        col = _id_map.get(source_name)
-        if col and result.source_id and (overwrite or not getattr(game, col, None)):
-            setattr(game, col, result.source_id)
-            session.add(game)
-        for anchor, external_id in result.external_ids.items():
-            anchor_col = _id_map.get(anchor)
-            if not anchor_col or not external_id:
-                continue
-            if overwrite or not getattr(game, anchor_col, None):
-                setattr(game, anchor_col, external_id)
-                session.add(game)
-        if replace_tags is True and not result.tags:
-            await _clear_game_tags(session, game)
+        for key, value in values.items():
+            setattr(game, key, value)
         if result.tags:
             await _apply_scraped_tags(
                 session,
@@ -899,99 +276,263 @@ async def _apply_result(
                 overwrite=overwrite,
                 replace_existing=overwrite if replace_tags is None else replace_tags,
             )
-    return cover_saved
+    return saved
 
 
-async def _clear_game_tags(session: AsyncSession, game: Game) -> None:
-    existing_result = await session.execute(
-        select(GameTag).where(GameTag.game_id == game.id)
-    )
-    for assoc in existing_result.scalars():
-        await session.delete(assoc)
-    await session.flush()
-
-
-async def _apply_scraped_tags(
-    session: AsyncSession,
-    game: Game,
-    source_name: str,
-    tags: list[ScrapedTag],
-    *,
-    overwrite: bool,
-    replace_existing: bool = False,
-) -> None:
-    if replace_existing:
-        await _clear_game_tags(session, game)
-
-    for scraped in tags:
-        name = scraped.name.strip()
-        if not name:
-            continue
-
-        result = await session.execute(select(Tag).where(Tag.name == name))
-        tag = result.scalar_one_or_none()
-        if tag is None:
-            tag = Tag(name=name)
-            session.add(tag)
-            await session.flush()
-
-        assoc_result = await session.execute(
-            select(GameTag).where(
-                GameTag.game_id == game.id,
-                GameTag.tag_id == tag.id,
+async def _version_state(session, game_id):
+    return (
+        await session.execute(
+            select(
+                GameVersion.id,
+                GameVersion.file_path,
+                GameVersion.filename,
+                GameVersion.source_type,
+                GameVersion.source_id,
+                GameVersion.source_path,
+                GameVersion.source_revision,
+                GameVersion.file_size,
             )
+            .where(GameVersion.game_id == game_id)
+            .order_by(GameVersion.id)
         )
-        assoc = assoc_result.scalar_one_or_none()
-        if assoc is None:
-            session.add(
-                GameTag(
-                    game_id=game.id,
-                    tag_id=tag.id,
-                    source=source_name,
-                    weight=scraped.rating,
-                    is_spoiler=scraped.is_spoiler,
-                )
+    ).all()
+
+
+async def _binding_conflict(session, game, ids):
+    if not ids:
+        return False
+    matches = [getattr(Game, f"{k}_id").in_([v, f"v{v}"] if k == "vndb" else [v]) for k, v in ids.items()]
+    siblings = await session.scalars(
+        select(Game)
+        .where(Game.id != game.id, Game.is_deleted.is_(False), Game.merged_into_id.is_(None), or_(*matches))
+        .execution_options(populate_existing=True)
+    )
+    for other in siblings:
+        saved = anchors(other)
+        if (
+            any(saved[k] != ids[k] for k in saved.keys() & ids.keys())
+            or game.release_date
+            and other.release_date
+            and game.release_date != other.release_date
+        ):
+            return True
+    return False
+
+
+async def finish_images(session, game_id, config, report):
+    report.pending_images.clear()
+    if not report.replaced_images or config is None:
+        return
+    directories = {'cover_path': config.covers_path, 'bg_path': config.backgrounds_path}
+    # Cleanup rolls back its read transaction; don't expire the worker's game and job.
+    async with AsyncSession(bind=session.bind) as cleanup:
+        await _prune_unreferenced(cleanup, game_id, report.replaced_images, directories)
+
+
+async def _publish_regular(
+    session, game, version_state, results, images, report, config, covers_dir, mode, job
+):
+    changes = {} if mode in ("images", "background") else _text_values(game, results, mode == "overwrite")
+    pending = []
+    try:
+        for attr, data in images.items():
+            if await asyncio.to_thread(same_content, getattr(game, attr), data):
+                continue
+            folder = covers_dir if attr == "cover_path" else config.backgrounds_path
+            worker = asyncio.create_task(asyncio.to_thread(_publish, folder, game.id, data))
+            try:
+                path = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                pending.append(await worker)
+                raise
+            pending.append(path)
+            changes[attr] = path
+        checkpoint()
+        # Take SQLite's writer lock only after network I/O. The original revision also protects manual edits.
+        original = [
+            "updated_at",
+            "root_id",
+            "folder_path",
+            "name",
+            "name_locked",
+            "company_id",
+            "cover_path",
+            "bg_path",
+            "nsfw_manual",
+            "is_nsfw",
+            "alias",
+            "description",
+            "developer",
+            "release_date",
+            "length",
+            "length_minutes",
+            *(f"{s}_id" for s in SITES),
+        ]
+        filters = batch_filter() if job and (job.request or {}).get("mode") else []
+        guard = await session.execute(
+            update(Game)
+            .where(
+                *filters,
+                Game.id == game.id,
+                Game.metadata_locked.is_(False),
+                Game.is_deleted.is_(False),
+                Game.merged_into_id.is_(None),
+                *(getattr(Game, f) == getattr(game, f) for f in original),
             )
-            continue
+            .values(updated_at=Game.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if not guard.rowcount or version_state != await _version_state(session, game.id):
+            report.skip = "刮削期间条目已修改、锁定或版本归属变化，保留最新资料"
+            if await session.scalar(select(Game.id).where(Game.id == game.id)) is not None:
+                await session.refresh(game)
+            return
+        if await _binding_conflict(session, game, report.anchors):
+            report.reviews.append("与库中其他发行版本共享编号且资料冲突，请人工核对")
+            return
+        for attr, value in changes.items():
+            if attr in images and getattr(game, attr):
+                report.replaced_images[attr] = getattr(game, attr)
+            setattr(game, attr, value)
+        report.fields.extend(changes)
+        if mode not in ("images", "background"):
+            for source, row in results.items():
+                if row.tags and await _apply_scraped_tags(
+                    session,
+                    game,
+                    source,
+                    row.tags,
+                    overwrite=mode == "overwrite",
+                    replace_existing=mode == "overwrite",
+                ):
+                    if "tags" not in report.fields:
+                        report.fields.append("tags")
+        if report.fields:
+            game.updated_at = datetime.utcnow()
+        checkpoint()
+        await session.flush()
+        if job is None:
+            await session.commit()
+            pending.clear()
+            await finish_images(session, game.id, config, report)
+        else:
+            report.pending_images.extend(pending)
+        pending.clear()
+    finally:
+        for path in pending:
+            Path(path).unlink(missing_ok=True)
 
-        if (assoc.source or "") != "user":
-            assoc.source = source_name
-        if overwrite or scraped.rating > (assoc.weight or 0.0):
-            assoc.weight = scraped.rating
-        assoc.is_spoiler = bool(assoc.is_spoiler) or scraped.is_spoiler
-        session.add(assoc)
 
-
-async def run_batch_scrape(
-    config,
-    game_ids,
+async def scrape_single_game(
+    game,
+    scrapers,
+    client,
+    covers_dir,
     session,
-    job,
-    sources=None,
+    config=None,
     mode="missing",
-    hikarinagi_user_id=None,
-) -> dict:
-    job_id = job.id
-    with stop_scope(("scrape", job_id)):
-        try:
-            return await _run_batch_scrape(
-                config, game_ids, session, job, sources, mode, hikarinagi_user_id
+    job=None,
+    allow_cover=True,
+    background_policy=None,
+    report=None,
+):
+    report = report or Outcome()
+    if game.metadata_locked or game.is_deleted or game.merged_into_id:
+        report.skip = "条目已锁定或不可用"
+        return {}
+    version_state = await _version_state(session, game.id)
+    for version in version_state:
+        evidence = edition_keys(Path(version.filename).stem) & {'fd', 'remake', 'remaster', 'collection', 'trial', 'complete'}
+        if evidence - edition_keys(game.name):
+            report.reviews.append('版本文件名包含额外的发行标记，请人工核对')
+            return {}
+
+    async def progress(source, query):
+        await _update_job_progress(
+            session, job, current_source=source, current_query=query[:512], current_stage="search"
+        )
+
+    results = await match_game(game, scrapers, report, progress, _SCRAPER_SEARCH_TIMEOUT)
+    if not results or report.reviews:
+        return {}
+    images = {}
+    if mode not in ("metadata", "background"):
+        replace = mode in ("overwrite", "images")
+        cover = allow_cover and (replace or not await asyncio.to_thread(valid_image, game.cover_path))
+        background = (
+            background_policy is None
+            and config is not None
+            and (replace or not await asyncio.to_thread(valid_image, game.bg_path))
+        )
+        if cover or background:
+            await _update_job_progress(
+                session, job, current_stage="download_cover" if cover else "download_hero"
             )
-        except TaskStopped:
-            await finish_stopped_scrape(session, job_id)
-            return {"status": "cancelled"}
+            images = await choose_images(list(results.values()), client, cover, background, report)
+    await _update_job_progress(session, job, current_stage="apply_metadata")
+    await _publish_regular(
+        session, game, version_state, results, images, report, config, covers_dir, mode, job
+    )
+    if report.skip or report.reviews and not report.fields:
+        return {}
+    if background_policy is not None and mode != "metadata":
+        await background_policy.apply(results.values(), game, client, session, config)
+        await session.commit()
+    return results
+
+
+def batch_filter(game_ids=None, root_ids=None):
+    filters = [
+        Game.is_deleted.is_(False),
+        Game.merged_into_id.is_(None),
+        ~Game.root_id.in_(select(RootDirectory.id).where(RootDirectory.enable_batch_scrape.is_(False))),
+    ]
+    if game_ids is not None:
+        filters.append(Game.id.in_(game_ids))
+    if root_ids is not None:
+        filters.append(Game.root_id.in_(root_ids))
+    return filters
+
+
+async def _needs_scrape(game, mode, sources):
+    if mode in ("images", "overwrite"):
+        return True
+    if any(not (value or '').strip() for value in (game.description, game.developer, game.release_date)):
+        return True
+    if set(sources) - {'steam'} and not (game.alias or '').strip():
+        return True
+    if not game.tags or any(not getattr(game, f"{site(s)}_id") for s in sources):
+        return True
+    if _PLAYTIME_SOURCES.intersection(sources) and not game.length_minutes:
+        return True
+    return mode == "missing" and (
+        not await asyncio.to_thread(valid_image, game.cover_path)
+        or not await asyncio.to_thread(valid_image, game.bg_path)
+    )
 
 
 async def finish_stopped_scrape(session, job_id):
     await session.rollback()
+    job = await session.get(ScrapeJob, job_id, populate_existing=True)
+    if (
+        job
+        and job.status in ACTIVE_SCRAPE
+        and job.current_game_id
+        and not await session.get(ScrapeItem, (job_id, job.current_game_id))
+    ):
+        session.add(
+            ScrapeItem(
+                job_id=job_id,
+                game_id=job.current_game_id,
+                game_name=job.current_game or "",
+                status="cancelled",
+                sources=[job.current_source] if job.current_source else [],
+                message="任务已停止，当前条目未写入",
+            )
+        )
     await session.execute(
         update(ScrapeJob)
-        .where(
-            ScrapeJob.id == job_id,
-            ScrapeJob.status.in_(
-                [JobStatus.PENDING, JobStatus.RUNNING, JobStatus.STOPPING]
-            ),
-        )
+        .where(ScrapeJob.id == job_id, ScrapeJob.status.in_(ACTIVE_SCRAPE))
         .values(
             status=JobStatus.CANCELLED,
             current_stage="cancelled",
@@ -1007,295 +548,171 @@ async def finish_stopped_scrape(session, job_id):
     await session.commit()
 
 
-async def _run_batch_scrape(
-    config: Config,
-    game_ids: list[int] | None,
-    session: AsyncSession,
-    job: ScrapeJob,
-    sources: list[str] | None = None,
-    mode: str = "missing",
-    hikarinagi_user_id: int | None = None,
-) -> dict:
-    """Run batch scraping for specified games (or all without covers).
-
-    Args:
-        config: Application config.
-        game_ids: Specific game IDs to scrape, or None for all missing covers.
-        session: Database session.
-        job: ScrapeJob record for progress tracking.
-
-    Returns:
-        Dict with stats: {total, completed, failed}
-    """
-    # Re-attach job to this session (it may come from a different session)
-    job = await session.get(ScrapeJob, job.id, populate_existing=True)
-    if job.status in (JobStatus.CANCELLED, JobStatus.STOPPING):
-        raise TaskStopped()
-
-    # Get games to scrape
-    if game_ids:
-        result = await session.execute(
-            select(Game).options(selectinload(Game.company))
-            .where(
-                Game.id.in_(game_ids),
-                Game.is_deleted == False,
-                Game.metadata_locked == False,
+async def run_batch_scrape(
+    config, game_ids, session, job, sources=None, mode="missing", hikarinagi_user_id=None, root_ids=None
+):
+    job_id = job if isinstance(job, int) else job.id
+    with stop_scope(("scrape", job_id)):
+        try:
+            return await _run_batch_scrape(
+                config, game_ids, session, job_id, sources, mode, hikarinagi_user_id, root_ids
             )
-        )
-    elif mode in ("overwrite", "images"):
-        # overwrite/images mode: scrape ALL games (not just missing covers)
-        result = await session.execute(
-            select(Game).options(selectinload(Game.company))
-            .where(Game.is_deleted == False, Game.metadata_locked == False)
-            .order_by(Game.imported_at.desc())
-        )
-    elif mode == "metadata":
-        from sqlalchemy import or_
-        # metadata mode: games missing text fields (but may have covers)
-        result = await session.execute(
-            select(Game).options(selectinload(Game.company))
-            .where(
-                Game.is_deleted == False,
-                Game.metadata_locked == False,
-                or_(
-                    Game.description == None, Game.description == "",
-                    Game.developer == None, Game.developer == "",
-                ),
-            ).order_by(Game.imported_at.desc())
-        )
-    else:
-        # missing mode: only games without covers
-        result = await session.execute(
-            select(Game).options(selectinload(Game.company))
-            .where(
-                Game.is_deleted == False,
-                Game.metadata_locked == False,
-                Game.cover_path == None,
-            ).order_by(Game.imported_at.desc())
-        )
+        except TaskStopped:
+            await finish_stopped_scrape(session, job_id)
+            return {"status": "cancelled"}
 
-    games = result.scalars().all()
 
-    if not games:
-        await _update_job_progress(
-            session,
-            job,
-            status=JobStatus.COMPLETED,
-            total_games=0,
-            processed_games=0,
-            successful_games=0,
-            completed_games=0,
-            failed_games=0,
-            source=None,
-            query=None,
-            stage="completed",
-            last_error=None,
-            log="No games to scrape.",
+async def _run_batch_scrape(config, game_ids, session, job_id, sources, mode, actor_id, root_ids):
+    job = await session.get(ScrapeJob, job_id, populate_existing=True)
+    if job is None or job.status not in (JobStatus.PENDING, JobStatus.RUNNING):
+        raise TaskStopped()
+    if mode not in _MODES or game_ids == []:
+        raise ValueError("无效的刮削范围或模式")
+    scrapers = select_scrapers(_build_scrapers(config, hikarinagi_user_id=actor_id), sources)
+    chosen = [s.source_name for s in scrapers]
+    job.request = {**(job.request or {}), "mode": mode, "sources": chosen, "root_ids": root_ids}
+    filters = batch_filter(game_ids, root_ids)
+    rows = (
+        await session.execute(
+            select(Game.id, Game.name).where(*filters).order_by(Game.imported_at.desc(), Game.id)
         )
-        return {"total": 0, "completed": 0, "successful": 0, "failed": 0}
-
+    ).all()
     await _update_job_progress(
         session,
         job,
         status=JobStatus.RUNNING,
-        total_games=len(games),
+        total_games=len(rows),
+        current_stage="started",
+        started_at=datetime.utcnow(),
+    )
+    counts = dict(
         processed_games=0,
-        successful_games=0,
         completed_games=0,
+        successful_games=0,
         failed_games=0,
-        source=None,
-        query=None,
-        stage="started",
-        last_error=None,
+        partial_games=0,
+        skipped_games=0,
     )
-    job.started_at = datetime.utcnow()
-    await session.commit()
-
-    scrapers = _build_scrapers(
-        config, hikarinagi_user_id=hikarinagi_user_id
-    )
-    if sources:
-        source_set = {str(source) for source in sources if str(source) in _VALID_SOURCES}
-        if "vndb_kana" in source_set:
-            source_set.add("vndb")
-        scrapers = [s for s in scrapers if s.source_name in source_set]
-    covers_dir = config.covers_path
-    processed = 0
-    successful = 0
-    failed = 0
-
-    client_kwargs = {"timeout": httpx.Timeout(30.0)}
-    if config.proxy:
-        client_kwargs["proxy"] = config.proxy
+    last_error = None
+    fatal = False
+    report = None
     try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            for game in games:
-                await session.refresh(job)
-                if job.status == JobStatus.FAILED:
-                    await _update_job_progress(
-                        session,
-                        job,
-                        game=None,
-                        processed_games=processed,
-                        successful_games=successful,
-                        completed_games=processed,
-                        failed_games=failed,
-                        source=None,
-                        query=None,
-                        stage=job.current_stage or "cancelled",
-                        log=(job.log or "") + " 已停止。",
-                    )
-                    break
-
+        async with httpx.AsyncClient(timeout=30, proxy=config.proxy or None, trust_env=False) as client:
+            for game_id, name in rows:
                 await _update_job_progress(
                     session,
                     job,
-                    game=game,
-                    processed_games=processed,
-                    successful_games=successful,
-                    completed_games=processed,
-                    failed_games=failed,
-                    source=None,
-                    query=None,
-                    stage="game",
+                    current_game_id=game_id,
+                    current_game=name,
+                    current_source=None,
+                    current_query=None,
+                    current_stage="game",
                 )
-
+                report = Outcome()
                 try:
-                    results = await asyncio.wait_for(
-                        scrape_single_game(
-                            game,
-                            scrapers,
-                            client,
-                            covers_dir,
-                            session,
-                            config,
-                            mode=mode,
-                            job=job,
-                        ),
-                        timeout=_GAME_SCRAPE_TIMEOUT,
+                    game = await session.scalar(
+                        select(Game)
+                        .where(Game.id == game_id, *batch_filter(None, root_ids))
+                        .options(selectinload(Game.company), selectinload(Game.tags))
+                        .execution_options(populate_existing=True)
                     )
-                    processed += 1
-                    if any(results.values()):
-                        successful += 1
-                        last_error = None
+                    if game is None or game.metadata_locked:
+                        report.skip = "条目已移除、锁定或目录已停用"
+                    elif not await _needs_scrape(game, mode, chosen):
+                        report.skip = "所需资料已经完整"
                     else:
-                        failed += 1
-                        last_error = f"未匹配到可用元数据：{game.name}"
-                    await _update_job_progress(
-                        session,
-                        job,
-                        game=game,
-                        processed_games=processed,
-                        successful_games=successful,
-                        completed_games=processed,
-                        failed_games=failed,
-                        source=None,
-                        query=None,
-                        stage="completed_game",
-                        last_error=last_error,
-                    )
-                except asyncio.TimeoutError:
+                        await asyncio.wait_for(
+                            scrape_single_game(
+                                game,
+                                scrapers,
+                                client,
+                                config.covers_path,
+                                session,
+                                config,
+                                mode,
+                                job=job,
+                                report=report,
+                            ),
+                            timeout=_GAME_SCRAPE_TIMEOUT,
+                        )
+                    status, message = report.result()
+                except Exception as exc:
                     await session.rollback()
-                    job = await session.merge(job)
-                    processed += 1
-                    failed += 1
-                    message = f"单个游戏刮削超过 {_GAME_SCRAPE_TIMEOUT}s，已跳过：{game.name}"
-                    logger.error(message)
-                    await _update_job_progress(
-                        session,
-                        job,
-                        game=game,
-                        processed_games=processed,
-                        successful_games=successful,
-                        completed_games=processed,
-                        failed_games=failed,
-                        source=None,
-                        query=None,
-                        stage="game_timeout",
-                        last_error=message,
+                    report.discard_images()
+                    job = await session.get(ScrapeJob, job_id, populate_existing=True)
+                    report.fields.clear()
+                    status = "failed"
+                    if isinstance(exc, OAuthTokenError):
+                        fatal = True
+                        status, message = "source_error", "来源授权不可用，请检查账号绑定或应用凭据"
+                    elif isinstance(exc, asyncio.TimeoutError):
+                        message = f"单个游戏刮削超过 {_GAME_SCRAPE_TIMEOUT} 秒"
+                    else:
+                        message = f"资料处理失败（{type(exc).__name__}）"
+                session.add(
+                    ScrapeItem(
+                        job_id=job_id,
+                        game_id=game_id,
+                        game_name=name,
+                        status=status,
+                        sources=report.sources or report.attempted,
+                        fields=report.fields,
+                        message=message,
                     )
-                except OAuthTokenError as e:
-                    await session.rollback()
-                    job = await session.merge(job)
-                    message = str(e)
-                    logger.error(
-                        "Batch scrape stopped for authorization: %s", message
-                    )
-                    await _update_job_progress(
-                        session,
-                        job,
-                        game=game,
-                        processed_games=processed,
-                        successful_games=successful,
-                        completed_games=processed,
-                        failed_games=failed,
-                        source=None,
-                        query=None,
-                        stage="authorization_required",
-                        status=JobStatus.FAILED,
-                        last_error=message,
-                        log=(job.log or "") + f" [授权失效] {message}",
-                    )
+                )
+                counter = {
+                    "success": "successful_games",
+                    "partial": "partial_games",
+                    "unchanged": "skipped_games",
+                    "skipped": "skipped_games",
+                }.get(status, "failed_games")
+                counts[counter] += 1
+                counts["processed_games"] += 1
+                counts["completed_games"] += 1
+                if counter in {"failed_games", "partial_games"}:
+                    last_error = f"#{game_id}：{message}"
+                await _update_job_progress(
+                    session, job, current_stage="completed_game", last_error=last_error, **counts
+                )
+                if status in ('success', 'partial'):
+                    await finish_images(session, game_id, config, report)
+                logger.info(
+                    "Scrape item job=%s game=%s result=%s fields=%s reason=%s",
+                    job_id,
+                    game_id,
+                    status,
+                    report.fields,
+                    message,
+                )
+                if fatal:
                     break
-                except Exception as e:
-                    await session.rollback()
-                    job = await session.merge(job)
-                    processed += 1
-                    failed += 1
-                    message = f"刮削失败：{game.name}：{_exception_summary(e)}"
-                    logger.error(message)
-                    await _update_job_progress(
-                        session,
-                        job,
-                        game=game,
-                        processed_games=processed,
-                        successful_games=successful,
-                        completed_games=processed,
-                        failed_games=failed,
-                        source=None,
-                        query=None,
-                        stage="game_failed",
-                        last_error=message,
-                    )
-
-        await session.refresh(job)
-        if job.status != JobStatus.FAILED:
-            from services.library_identity import reconcile_library
-            await reconcile_library(session, {g.root_id for g in games})
-            await _update_job_progress(
-                session,
-                job,
-                status=JobStatus.COMPLETED,
-                processed_games=processed,
-                successful_games=successful,
-                completed_games=processed,
-                failed_games=failed,
-                source=None,
-                query=None,
-                stage="completed",
-                log=f"Completed: {successful}, Failed: {failed}",
-            )
-            job.current_game_id = None
-            job.current_game = None
-            await session.commit()
-        else:
-            await _update_job_progress(
-                session,
-                job,
-                processed_games=processed,
-                successful_games=successful,
-                completed_games=processed,
-                failed_games=failed,
-                source=None,
-                query=None,
-                stage=job.current_stage or "cancelled",
-                log=(job.log or "") + f" 停止前处理: {processed}, 成功: {successful}, 失败: {failed}",
-            )
-            job.current_game_id = None
-            job.current_game = None
-            await session.commit()
+        summary = (
+            f"处理 {counts['processed_games']}，成功 {counts['successful_games']}，部分成功 {counts['partial_games']}，"
+            f"跳过 {counts['skipped_games']}，未完成 {counts['failed_games']}"
+        )
+        await _update_job_progress(
+            session,
+            job,
+            status=JobStatus.FAILED if fatal else JobStatus.COMPLETED,
+            current_stage="authorization_required" if fatal else "completed",
+            current_game_id=None,
+            current_game=None,
+            current_query=None,
+            current_source=None,
+            log=summary,
+            **counts,
+        )
     finally:
+        if report:
+            report.discard_images()
         for scraper in scrapers:
             await scraper.close()
-
-    return {"total": len(games), "completed": processed, "successful": successful, "failed": failed}
+    return {
+        "total": len(rows),
+        "completed": counts["processed_games"],
+        "successful": counts["successful_games"],
+        "partial": counts["partial_games"],
+        "skipped": counts["skipped_games"],
+        "failed": counts["failed_games"],
+        "status": "failed" if fatal else "completed",
+    }

@@ -13,6 +13,10 @@ Future<ScraperSources?> readScraperSources(
   bool current() => scope == api.sessionScope && route?.isCurrent != false;
   try {
     final sources = await api.getScraperSources();
+    if (sources.enabled.isEmpty && context.mounted && current()) {
+      await showFeedbackDialog(context, '请先在扫描设置中启用至少一个刮削源');
+      return null;
+    }
     return context.mounted && current() ? sources : null;
   } catch (error) {
     if (context.mounted && current()) {

@@ -231,6 +231,7 @@ class _NewGameDialogState extends State<NewGameDialog> {
     final payload = <String, dynamic>{
       "name": title,
       "entry_source": "metadata",
+      if (_string(result['alias']).isNotEmpty) 'alias': _string(result['alias']),
       "source": _source,
       "source_id": _string(result["source_id"]),
       "developer": _string(result["developer"]),

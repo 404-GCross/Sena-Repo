@@ -69,8 +69,8 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   };
 
   Timer? _scraperSaveTimer;
-  bool _scraperSaveInFlight = false;
-  bool _scraperSaveQueued = false;
+  Future<bool> _scraperWrite = Future.value(true);
+  late final (int, int) _settingsScope;
 
 
   String _scraperMode = "classic";
@@ -85,6 +85,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   @override
   void initState() {
     super.initState();
+    _settingsScope = widget.api.sessionScope;
     _loadRoots().whenComplete(() {
       if (mounted) setState(() => _rootsPending = false);
     });
@@ -196,6 +197,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         await _startAgentScan();
         return;
       }
+      if (!await _flushScraperSave() || !mounted || scope != widget.api.sessionScope) return;
       final sources = await readScraperSources(context, widget.api);
       if (sources == null || !mounted || scope != widget.api.sessionScope) return;
       if (sources.enabled.isEmpty) {
@@ -203,12 +205,17 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
         return;
       }
       setState(() => _scrapeJob = null);
-      final result = await widget.api.refreshAllRoots();
+      final result = await widget.api.refreshAllRoots(scrape: true);
       await _loadRoots();
       if (!mounted || scope != widget.api.sessionScope) return;
-      _chainScanId = result['run_id'] as String?;
-      _chainScope = scope;
-      _scrapeAfterScan = true;
+      if (result['scrape_job_id'] case final int jobId) {
+        _watchScrape(jobId);
+      } else {
+        // Older servers only support a client-triggered follow-up.
+        _chainScanId = result['run_id'] as String?;
+        _chainScope = scope;
+        _scrapeAfterScan = _chainScanId != null;
+      }
       _startScanStatusPolling();
       if (mounted) _toast(context, "扫描已触发，完成后会自动刮削");
     } catch (e) {
@@ -330,24 +337,27 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
   }
 
   Future<void> _checkActiveJob() async {
+    final scope = widget.api.sessionScope;
     try {
       final resp = await http.get(
         Uri.parse("${widget.api.baseUrl}/api/scrape/jobs"),
         headers: widget.api.headers,
       );
-      if (resp.statusCode == 200) {
+      if (resp.statusCode == 200 && mounted && scope == widget.api.sessionScope && _polledJobId == null) {
         final jobs =
             (jsonDecode(resp.body) as List).cast<Map<String, dynamic>>();
         final running = jobs.cast<Map<String, dynamic>?>().firstWhere(
               (j) => taskActive(j?['status']),
               orElse: () => null,
             );
-        if (running != null && mounted) {
+        if (running != null) {
           setState(() {
             _scrapeJob = running;
             _scraping = true;
           });
           _pollJob(running["id"] as int);
+        } else if (jobs.isNotEmpty && jobs.first['id'] != _scrapeJob?['id']) {
+          _pollJob(jobs.first['id'] as int);
         }
       }
     } catch (_) {}
@@ -387,17 +397,30 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
     }
   }
 
+  void _watchScrape(int id) {
+    if (!mounted) return;
+    setState(() {
+      _scrapeJob = {'id': id, 'status': 'pending'};
+      _scraping = true;
+    });
+    unawaited(_pollJob(id));
+  }
+
   Future<void> _pollJob(int jobId) async {
     if (_polledJobId == jobId) return;
     _polledJobId = jobId;
-    while (mounted && _polledJobId == jobId) {
-      await Future.delayed(const Duration(seconds: 2));
-      if (!mounted) return;
+    final scope = widget.api.sessionScope;
+    while (mounted && _polledJobId == jobId && scope == widget.api.sessionScope) {
       try {
         final resp = await http.get(
           Uri.parse("${widget.api.baseUrl}/api/scrape/jobs/$jobId"),
           headers: widget.api.headers,
         );
+        if (!mounted || scope != widget.api.sessionScope || _polledJobId != jobId) return;
+        if ([401, 403, 404].contains(resp.statusCode)) {
+          setState(() { _scrapeJob = null; _scraping = false; _polledJobId = null; });
+          return;
+        }
         if (resp.statusCode == 200) {
           final job = jsonDecode(resp.body) as Map<String, dynamic>;
           if (_polledJobId != jobId) return;
@@ -409,6 +432,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
           }
         }
       } catch (_) {}
+      await Future.delayed(const Duration(seconds: 2));
     }
   }
 
@@ -541,7 +565,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
                   // ── Scrape job progress ──
                   if (_scrapeJob != null) ...[
                     const SizedBox(height: 20),
-                    _sectionHeader("刮削进度", Icons.cloud_sync),
+                    _sectionHeader("刮削任务", Icons.cloud_sync),
                     const SizedBox(height: 8),
                     _buildScrapeJobStatusCard(),
                   ],
@@ -796,7 +820,7 @@ class _ScanSettingsPageState extends State<_ScanSettingsPage> {
 
   @override
   void dispose() {
-    _scraperSaveTimer?.cancel();
+    unawaited(_flushScraperSave());
     _scanStatusTimer?.cancel();
     for (final c in _keys.values) {
       c.dispose();
