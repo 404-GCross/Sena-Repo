@@ -233,6 +233,18 @@ void main() {
         await Directory("${single.path}/Wrapper").resolveSymbolicLinks());
   });
 
+  test('Mac installation retains a single .app bundle without relaxing link checks', () async {
+    final staging = await directory('mac');
+    await file('mac/My Game.app/Contents/MacOS/My Game', 'binary');
+    expect(await archiveInstallSource(staging.path, preserveAppBundle: true),
+        await staging.resolveSymbolicLinks());
+    if (!Platform.isWindows) {
+      await Link('${staging.path}/My Game.app/Contents/escape').create('../..');
+      await expectLater(archiveInstallSource(staging.path, preserveAppBundle: true),
+          throwsA(isA<ArchiveSafetyException>()));
+    }
+  });
+
   test("cancelled directory replacement restores previous install", () async {
     final staging = await directory("staging");
     final target = await directory("target");

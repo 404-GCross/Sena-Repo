@@ -41,7 +41,7 @@ String safeArchiveRelativePath(String value) {
 }
 
 void validateArchiveListing(String listing, {bool? caseInsensitive, void Function(String path, bool directory)? onEntry}) {
-  final insensitive = caseInsensitive ?? Platform.isWindows;
+  final insensitive = caseInsensitive ?? (Platform.isWindows || Platform.isMacOS);
   final entries = <String, bool>{};
   var fields = <String, String>{};
   void finish() {
@@ -248,7 +248,7 @@ class SafeFileTree {
   }
 }
 
-Future<String> archiveInstallSource(String staging) async {
+Future<String> archiveInstallSource(String staging, {bool? preserveAppBundle}) async {
   final tree = await SafeFileTree.open(staging);
   await tree.entries();
   final children = await Directory(tree.root).list(followLinks: false).toList();
@@ -256,6 +256,9 @@ Future<String> archiveInstallSource(String staging) async {
   if (children.length == 1 && children.single is Directory) {
     final name =
         children.single.uri.pathSegments.where((s) => s.isNotEmpty).last;
+    if ((preserveAppBundle ?? Platform.isMacOS) && name.toLowerCase().endsWith('.app')) {
+      return tree.root;
+    }
     return tree.checkedPath(name);
   }
   return tree.root;

@@ -20,6 +20,9 @@ class ClientInstaller {
       final code = await _native.invokeMethod<int>('installedCode');
       return ClientBuild(ClientPackage.apk, arch, androidCode: code);
     }
+    if (Platform.isMacOS && (Abi.current() == Abi.macosArm64 || Abi.current() == Abi.macosX64)) {
+      return ClientBuild(ClientPackage.dmg, Abi.current() == Abi.macosArm64 ? 'arm64' : 'x86_64');
+    }
     if (Platform.isWindows && Abi.current() == Abi.windowsX64) {
       final installed = await _bundle.list().any(
         (entry) =>
@@ -114,6 +117,11 @@ class ClientInstaller {
           });
           if (started != true) throw const UpdateFailure('请允许 Sena Repo 安装应用，返回后再次点击「安装更新」。');
           return null;
+        case ClientPackage.dmg:
+          if (!Platform.isMacOS || (await Process.run('/usr/bin/open', [file.path])).exitCode != 0) {
+            throw UpdateFailure('无法打开磁盘映像，请手动打开 ${file.path}');
+          }
+          return '已打开磁盘映像。请按 ⌘Q 退出 Sena Repo，将新版拖入「应用程序」并选择替换，然后重新打开。';
         case ClientPackage.deb:
         case ClientPackage.rpm:
           if (!await File('/usr/bin/xdg-open').exists() ||

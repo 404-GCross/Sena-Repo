@@ -11,7 +11,7 @@
 ![Release](https://img.shields.io/github/v/release/404-GCross/Sena-Repo)
 ![Downloads](https://img.shields.io/github/downloads/404-GCross/Sena-Repo/total)
 ![License](https://img.shields.io/github/license/404-GCross/Sena-Repo)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20macOS%20Preview-blue)
 
 项目名中的 **Sena** 取自《[想要传达给你的爱恋](https://www.kungal.com/galgame/31)》的女主角[姬野星奏](https://www.kungal.com/galgame/character/38022)。
 
@@ -22,6 +22,8 @@
 **Sena Repo** 让你在自己的服务器或 NAS 上集中管理收藏的 Galgame。无论使用 Windows、Linux 还是 Android，你都可以浏览同一个游戏库，选择适合当前设备的版本下载安装。
 
 服务端负责扫描游戏和补丁，整理作品资料。客户端负责下载和解压游戏，还能为本机已安装的 Steam 游戏应用补丁。
+
+**macOS 预览版**：在[开发版发布页](https://github.com/404-GCross/Sena-Repo/releases/tag/dev-release)下载通用 DMG（macOS 12 及以上，Apple Silicon / Intel），打开后将 Sena Repo 拖入「应用程序」。预览版使用临时签名，未经 Apple 公证。
 
 ## 主要功能
 

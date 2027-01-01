@@ -1,5 +1,5 @@
 /// System tray service — minimize to tray on close.
-/// Windows / Linux desktop only, using tray_manager.
+/// Desktop clients using tray_manager.
 /// Pattern based on PiliPlus implementation.
 library;
 
@@ -23,19 +23,22 @@ class TrayService with TrayListener {
     if (_initialized) return;
     _onQuit = onQuit;
 
-    if (!Platform.isWindows && !Platform.isLinux) return;
+    if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
 
     trayManager.addListener(this);
 
-    // Materialize the bundled app icon for tray_manager.
-    String iconPath = "";
-    try {
-      final dir = await getTemporaryDirectory();
-      final iconFile = File("${dir.path}/sena_tray_asset.png");
-      await iconFile.writeAsBytes(await _loadTrayIcon(), flush: true);
-      iconPath = iconFile.path;
-    } catch (_) {}
-    await trayManager.setIcon(iconPath);
+    if (Platform.isMacOS) {
+      await trayManager.setIcon('assets/icon.png');
+    } else {
+      String iconPath = '';
+      try {
+        final dir = await getTemporaryDirectory();
+        final iconFile = File("${dir.path}/sena_tray_asset.png");
+        await iconFile.writeAsBytes(await _loadTrayIcon(), flush: true);
+        iconPath = iconFile.path;
+      } catch (_) {}
+      await trayManager.setIcon(iconPath);
+    }
     if (Platform.isWindows) {
       await trayManager.setToolTip("Sena Repo");
     }
@@ -111,7 +114,7 @@ class TrayService with TrayListener {
 
   @override
   void onTrayIconRightMouseDown() {
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isMacOS) {
       trayManager.popUpContextMenu();
     }
   }

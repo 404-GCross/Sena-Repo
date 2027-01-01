@@ -26,6 +26,7 @@ class UpdateFailure implements Exception {
 
 enum ClientPackage {
   apk('Android', 'APK'),
+  dmg('macOS', 'DMG'),
   setup('Windows', '安装版'),
   zip('Windows', '便携版'),
   image('Linux', 'AppImage'),
@@ -41,6 +42,7 @@ enum ClientPackage {
     final prefix = 'Sena-Repo_${system}_$version';
     return switch (this) {
       apk => '${prefix}_universal.apk',
+      dmg => '${prefix}_universal.dmg',
       setup => '${prefix}_${arch}_Setup.exe',
       zip => '${prefix}_$arch.zip',
       image => '${prefix}_$arch.AppImage',

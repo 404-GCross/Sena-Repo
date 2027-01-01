@@ -11,7 +11,7 @@
 ![Release](https://img.shields.io/github/v/release/404-GCross/Sena-Repo)
 ![Downloads](https://img.shields.io/github/downloads/404-GCross/Sena-Repo/total)
 ![License](https://img.shields.io/github/license/404-GCross/Sena-Repo)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20macOS%20Preview-blue)
 
 Sena Repo takes its name from [Himeno Sena](https://www.kungal.com/galgame/character/38022), one of the heroines of [*Koi x Shin Ai Kanojo*](https://www.kungal.com/galgame/31).
 
@@ -22,6 +22,8 @@ Sena Repo takes its name from [Himeno Sena](https://www.kungal.com/galgame/chara
 With **Sena Repo**, you can keep your visual novel collection on your own server or NAS and browse the same library from Windows, Linux, or Android. Pick the version that suits your device and install it directly from the client.
 
 The server scans your games and patches and organizes game metadata. The client downloads and extracts files and applies patches to locally installed Steam games.
+
+**macOS preview:** Download the universal DMG for macOS 12 or later (Apple Silicon and Intel) from the [development release](https://github.com/404-GCross/Sena-Repo/releases/tag/dev-release). Open it and drag Sena Repo into Applications. The preview is ad-hoc signed and has not been notarized by Apple.
 
 ## Key Features
 

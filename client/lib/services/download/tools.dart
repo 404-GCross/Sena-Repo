@@ -1,6 +1,9 @@
 part of '../download_service.dart';
 
 extension _ToolLocator on DownloadService {
+  String _macHelper(String name) =>
+      '${File(Platform.resolvedExecutable).parent.parent.path}/Helpers/$name';
+
   Future<int?> _get7zaVersion(String path) async {
     try {
       final r = await Process.run(
@@ -18,6 +21,12 @@ extension _ToolLocator on DownloadService {
       throw Exception("解压组件与设备不兼容：$_extractorFailure");
     }
     if (_sevenZipPath != null) return _sevenZipPath!;
+
+    if (Platform.isMacOS) {
+      final path = _macHelper('7zz');
+      await _verifyExtractorRuns(path);
+      return _sevenZipPath = path;
+    }
 
     final dir = await getApplicationSupportDirectory();
     final exeName = Platform.isWindows ? "7z.exe" : "7zz";

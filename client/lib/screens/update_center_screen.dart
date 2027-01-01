@@ -229,6 +229,7 @@ class _UpdateCenterScreenState extends State<UpdateCenterScreen> {
       item: '${client.installedVersion}  →  ${target.version}\n${client.build!.label}',
       message: switch (client.build!.package) {
         ClientPackage.apk => '将打开 Android 系统安装器，请按提示覆盖安装。',
+        ClientPackage.dmg => '将打开已校验的 DMG。请退出客户端，再将新版 Sena Repo 拖到「应用程序」替换旧版。',
         ClientPackage.deb || ClientPackage.rpm => '将使用系统软件安装器，请按系统提示完成更新。',
         _ => '确认后将退出客户端，更新程序并重新启动。请先保存正在编辑的内容。',
       },

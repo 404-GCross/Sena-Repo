@@ -3,6 +3,11 @@ part of '../download_service.dart';
 extension _Aria2Engine on DownloadService {
   Future<String?> _getAria2Path() async {
     if (_aria2Path != null) return _aria2Path;
+    if (Platform.isMacOS) {
+      final path = _macHelper('aria2c');
+      if (!await _probeAria2(path)) return null;
+      return _aria2Path = path;
+    }
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isAndroid) return null;
     final exe = Platform.isWindows ? 'aria2c.exe' : 'aria2c';
     final target = Platform.isWindows
@@ -31,14 +36,7 @@ extension _Aria2Engine on DownloadService {
     if (!Platform.isWindows) {
       await Process.run(Platform.isAndroid ? '/system/bin/chmod' : 'chmod', ['+x', file.path]);
     }
-    final invocation = _externalToolInvocation(file.path, ['--version']);
-    final result = await Process.run(
-      invocation.$1,
-      invocation.$2,
-    ).timeout(const Duration(seconds: 5));
-    if (result.exitCode != 0 || !'${result.stdout}${result.stderr}'.contains('aria2 version')) {
-      return null;
-    }
+    if (!await _probeAria2(file.path)) return null;
     if (Platform.isAndroid) {
       final certs = Directory('/system/etc/security/cacerts');
       if (await certs.exists()) {
@@ -58,6 +56,12 @@ extension _Aria2Engine on DownloadService {
       }
     }
     return _aria2Path = file.path;
+  }
+
+  Future<bool> _probeAria2(String path) async {
+    final (exe, args) = _externalToolInvocation(path, ['--version']);
+    final result = await Process.run(exe, args).timeout(const Duration(seconds: 5));
+    return result.exitCode == 0 && '${result.stdout}${result.stderr}'.contains('aria2 version');
   }
 
   (String, List<String>) _externalToolInvocation(String exe, List<String> args) {

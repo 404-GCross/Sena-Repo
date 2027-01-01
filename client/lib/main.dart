@@ -127,15 +127,20 @@ void main() {
     unawaited(DownloadService().ready);
     LoggerService().cleanOldLogs();
     LoggerService().info("client startup: platform=${Platform.operatingSystem}");
+    if (Platform.isMacOS) {
+      unawaited(WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) {
+        LoggerService().info('macOS first frame rendered');
+      }));
+    }
 
-    if (Platform.isWindows || Platform.isLinux) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       if (!await _acquireSingleInstanceLock()) {
         LoggerService().warn("client startup blocked: another instance is active");
         await LoggerService().flush();
         exit(0);
       }
       await windowManager.ensureInitialized();
-      windowManager.setTitle("Sena-Repo,bye~bye~");
+      windowManager.setTitle(Platform.isMacOS ? 'Sena Repo' : 'Sena-Repo,bye~bye~');
       _startInstanceListener();
     }
 
@@ -339,7 +344,7 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
     DownloadService().confirmRestart = _confirmDownloadRestart;
     _storageChanged();
     unawaited(SecureStore.migrateLegacy());
-    if (Platform.isWindows || Platform.isLinux) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
       windowManager.addListener(this);
       _initTray();
     }
@@ -353,7 +358,10 @@ class _SenaRepoAppState extends State<SenaRepoApp> with WindowListener {
       await trayService.init(onQuit: () {
         exit(0);
       });
-    } catch (_) {}
+    } catch (error) {
+      LoggerService().warn('托盘初始化失败 reason=${error.runtimeType}');
+      if (Platform.isMacOS) await windowManager.setPreventClose(false);
+    }
     final prefs = await SharedPreferences.getInstance();
     final enabled = prefs.getBool("minimize_to_tray") ?? false;
     await trayService.setEnabled(enabled);

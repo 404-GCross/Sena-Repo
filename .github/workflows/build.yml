@@ -344,6 +344,51 @@ jobs:
           name: Sena-Repo_Windows_amd64_Installer
           path: client/dist/**/*.exe
 
+  build-macos:
+    name: macOS universal preview
+    needs: [flutter-analyze]
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.8"
+          channel: "stable"
+          cache: true
+
+      - name: Generate macOS desktop runner
+        run: |
+          flutter config --enable-macos-desktop --no-enable-swift-package-manager
+          flutter create . --platforms=macos --project-name sena_repo --org com.github --no-pub
+          python3 ../.github/scripts/prepare_macos.py
+          for size in 16 32 64 128 256 512 1024; do
+            sips -z "$size" "$size" assets/icon.png --out "macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_$size.png"
+          done
+          flutter pub get
+
+      - name: Build macOS release app
+        run: flutter build macos --release --build-number="$GITHUB_RUN_NUMBER" --dart-define=SENA_COMMIT="$GITHUB_SHA"
+
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: client/build/macos-tools
+          key: macos-15-universal-${{ hashFiles('.github/scripts/build_macos_tools.sh') }}
+
+      - name: Build universal aria2 and 7-Zip helpers
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: bash ../.github/scripts/build_macos_tools.sh
+
+      - name: Sign, mount and smoke test macOS DMG
+        run: bash ../.github/scripts/package_macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: client/dist/*.dmg
+          if-no-files-found: error
+
   # ── Linux (AppImage) ─────────────────
   build-linux:
     needs: [server-checks, flutter-analyze]
@@ -819,7 +864,7 @@ jobs:
   # ── Publish Dev Pre-Release ─────────────────────
   publish-dev-pre-release:
     if: github.event_name != 'pull_request'
-    needs: [build-android, build-windows, build-linux, build-linux-arm64, build-server]
+    needs: [build-android, build-windows, build-linux, build-linux-arm64, build-macos, build-server]
     concurrency:
       group: sena-android-publication
       cancel-in-progress: false
@@ -870,6 +915,7 @@ jobs:
           }
 
           require_one "Android APK" "Sena-Repo_Android_${VERSION}_universal.apk"
+          require_one "macOS universal preview" "Sena-Repo_macOS_${VERSION}_universal.dmg"
           require_one "Windows portable zip" "Sena-Repo_Windows_${VERSION}_amd64.zip"
           require_one "Windows installer" "Sena-Repo_Windows_${VERSION}_amd64_Setup.exe"
           require_one "Linux AppImage" "Sena-Repo_Linux_${VERSION}_amd64.AppImage"
@@ -924,6 +970,7 @@ jobs:
             printf '| 文件 | 平台/用途 | 说明 |\n'
             printf '|------|-----------|------|\n'
             printf '| `Sena-Repo_Android_%s_universal.apk` | Android (universal) | Android 客户端安装包，含 armeabi-v7a / arm64-v8a / x86_64 |\n' "$VERSION"
+            printf '| `Sena-Repo_macOS_%s_universal.dmg` | macOS 12+ (Apple Silicon / Intel) | 预览版，临时签名、未经 Apple 公证。打开镜像，将应用拖入「应用程序」 |\n' "$VERSION"
             printf '| `Sena-Repo_Windows_%s_amd64_Setup.exe` | Windows amd64 | Windows 安装版 |\n' "$VERSION"
             printf '| `Sena-Repo_Windows_%s_amd64.zip` | Windows amd64 | Windows 便携版，解压即用 |\n' "$VERSION"
             printf '| `Sena-Repo_Linux_%s_amd64.AppImage` | Linux amd64 | Linux AppImage 客户端 |\n' "$VERSION"

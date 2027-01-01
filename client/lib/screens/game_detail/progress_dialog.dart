@@ -156,7 +156,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
                         ),
                       ),
                     ),
-                    OutlinedButton.icon(
+                    if (!Platform.isMacOS) OutlinedButton.icon(
                       onPressed: () => InstalledGameActions(context, _task).addToSteam(),
                       icon: const Icon(Icons.gamepad, size: 16),
                       label: const Text(
@@ -170,7 +170,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
                         ),
                       ),
                     ),
-                    OutlinedButton.icon(
+                    if (!Platform.isMacOS) OutlinedButton.icon(
                       onPressed: () => InstalledGameActions(context, _task).createShortcut(),
                       icon: const Icon(Icons.desktop_windows, size: 16),
                       label: const Text("快捷方式", style: TextStyle(fontSize: 12)),

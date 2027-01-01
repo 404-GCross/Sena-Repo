@@ -37,6 +37,7 @@ Map<String, dynamic> _published(
     'assets': [
       for (final entry in [
         'Android_${version}_universal.apk',
+        if (tag == 'dev-release') 'macOS_${version}_universal.dmg',
         'Linux_${version}_arm64.tar.gz',
         'Linux_${version}_amd64.AppImage',
         'Windows_${version}_amd64_Setup.exe',
@@ -106,6 +107,18 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final device = ClientBuild(ClientPackage.apk, 'arm64', commit: _old, androidCode: 40);
   setUp(() => SharedPreferences.setMockInitialValues({'client_update_channel': 'dev'}));
+
+  test('Mac preview selects the same verified DMG for both architectures and never a different platform', () async {
+    for (final arch in ['arm64', 'x86_64']) {
+      final mac = ClientBuild(ClientPackage.dmg, arch, commit: _old);
+      final release = await _catalog().check(mac, 'dev');
+      expect(release.filename, 'Sena-Repo_macOS_dev-bbbbbbb_universal.dmg');
+      expect(release.available, isTrue);
+      expect(release.digest, _digest);
+      await expectLater(_catalog().check(mac, 'beta'), throwsA(isA<UpdateFailure>()));
+      await expectLater(_catalog(digest: false).check(mac, 'dev'), throwsA(isA<UpdateFailure>()));
+    }
+  });
 
   test('only chooses official published assets, by channel, architecture and packaging', () async {
     final catalog = _catalog();

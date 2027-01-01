@@ -8,7 +8,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'logger_service.dart';
 
 class SecureStore {
-  static const _storage = FlutterSecureStorage();
+  // Ad-hoc Mac builds use the login keychain without a provisioned access group.
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'com.github.senarepo', useDataProtectionKeyChain: false),
+  );
   static final _volatile = <String, String?>{};
   static final unavailable = ValueNotifier(false);
   static Future<void> _pending = Future.value();

@@ -483,7 +483,9 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
             const SizedBox(height: 6),
             FutureBuilder<List<String>>(
               key: ValueKey(t.taskId),
-              future: _executables[t] ??= ShortcutService.findAllExecutables(t.outputPath!, gameName: t.gameName),
+              future: Platform.isMacOS
+                  ? null
+                  : (_executables[t] ??= ShortcutService.findAllExecutables(t.outputPath!, gameName: t.gameName)),
               builder: (_, snapshot) {
                 final exes = snapshot.data ?? const <String>[];
                 final exeCount = exes.length > 1 ? " (${exes.length}个)" : "";
