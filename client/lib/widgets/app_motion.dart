@@ -110,15 +110,91 @@ class _PageMotionBuilder extends PageTransitionsBuilder {
 // The wallpaper stays below the Navigator. Only paint the exposed part of the
 // previous route so its controls never show through the incoming page.
 class _ExposedPage extends CustomClipper<Rect> {
-  const _ExposedPage(this.covered);
+  const _ExposedPage(this.covered, {this.rtl = false});
   final double covered;
+  final bool rtl;
 
   @override
-  Rect getClip(Size size) =>
-      Rect.fromLTWH(0, 0, size.width * (1 - covered), size.height);
+  Rect getClip(Size size) => Rect.fromLTWH(
+    rtl ? size.width * covered : 0,
+    0,
+    size.width * (1 - covered),
+    size.height,
+  );
 
   @override
-  bool shouldReclip(_ExposedPage oldClipper) => covered != oldClipper.covered;
+  bool shouldReclip(_ExposedPage oldClipper) =>
+      covered != oldClipper.covered || rtl != oldClipper.rtl;
+}
+
+class MacDetailRoute extends MaterialPageRoute<void> {
+  MacDetailRoute({required super.builder, required this.reduced});
+
+  final bool reduced;
+  final _arrived = ValueNotifier(false);
+  late final CurvedAnimation _slide;
+
+  @override
+  Duration get transitionDuration =>
+      reduced ? Duration.zero : super.transitionDuration;
+
+  @override
+  Duration get reverseTransitionDuration =>
+      reduced ? Duration.zero : super.reverseTransitionDuration;
+
+  @override
+  void install() {
+    super.install();
+    // Flutter temporarily completes the route proxy during offstage Hero layout.
+    // Follow the real controller and CupertinoPageTransition's leading edge.
+    _slide = CurvedAnimation(
+      parent: controller!.view,
+      curve: Curves.fastEaseInToSlowEaseOut,
+      reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped,
+    )..addStatusListener(_onStatus);
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) _arrived.value = true;
+  }
+
+  @override
+  DelegatedTransitionBuilder get delegatedTransition =>
+      (context, _, secondary, _, child) => ClipRect(
+        clipper: _ExposedPage(
+          popGestureInProgress ? secondary.value : _slide.value,
+          rtl: Directionality.of(context) == TextDirection.rtl,
+        ),
+        child: child,
+      );
+
+  Widget artworkFrame(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    bool synchronous,
+  ) {
+    if (reduced || MediaQuery.disableAnimationsOf(context)) return child;
+    return ValueListenableBuilder<bool>(
+      valueListenable: _arrived,
+      child: child,
+      builder: (context, arrived, image) => TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: arrived && frame != null ? 1 : 0),
+        duration: AppMotion.fast,
+        curve: AppMotion.curve,
+        builder: (_, opacity, child) => Opacity(opacity: opacity, child: child),
+        child: image,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _slide.removeStatusListener(_onStatus);
+    _slide.dispose();
+    _arrived.dispose();
+    super.dispose();
+  }
 }
 
 class _PageMotion extends StatefulWidget {

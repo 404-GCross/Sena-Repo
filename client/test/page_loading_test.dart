@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:ui' show PictureRecorder, PointerDeviceKind;
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +34,10 @@ Future<void> _mount(
   WidgetTester tester, {
   bool jobs = false,
   bool narrow = false,
+  TargetPlatform? platform,
+  Map<String, dynamic> summary = _game,
+  GlobalKey? frame,
+  bool reduced = false,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = Size(narrow ? 390 : 1140, 800);
@@ -49,14 +54,22 @@ Future<void> _mount(
       ],
       child: MaterialApp(
         theme: ThemeData(
-          platform: narrow ? TargetPlatform.android : TargetPlatform.linux,
+          platform:
+              platform ??
+              (narrow ? TargetPlatform.android : TargetPlatform.linux),
           pageTransitionsTheme: AppMotion.routes,
           inputDecorationTheme: const InputDecorationTheme(
             filled: true,
             fillColor: Colors.white,
           ),
         ),
-        builder: (_, child) => AppBackdrop(child: child!),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+          child: RepaintBoundary(
+            key: frame,
+            child: AppBackdrop(child: child!),
+          ),
+        ),
         home: Builder(
           builder: (context) => AppScaffold(
             title: 'Library',
@@ -72,10 +85,19 @@ Future<void> _mount(
                     ),
                   );
                 } else {
-                  GameDetailScreen.open(context, GameSummary.fromJson(_game));
+                  GameDetailScreen.open(context, GameSummary.fromJson(summary));
                 }
               },
-              child: const Text('Open'),
+              child: frame == null
+                  ? const Text('Open')
+                  : const ColoredBox(
+                      color: Color(0xff00ff00),
+                      child: SizedBox(
+                        width: 1000,
+                        height: 540,
+                        child: Center(child: Text('Open')),
+                      ),
+                    ),
             ),
           ),
         ),
@@ -86,8 +108,189 @@ Future<void> _mount(
   await tester.tap(find.text('Open'));
 }
 
+const _summary = {..._game, 'cover_path': 'cover.jpg', 'cover_revision': 'v1'};
+const _cover = CachedNetworkImageProvider(
+  'http://localhost:11451/api/files/covers/cover.jpg?t=v1',
+);
+
+Future<void> _cacheRed(WidgetTester tester, ImageProvider provider) async {
+  final recorder = PictureRecorder();
+  Canvas(recorder).drawColor(const Color(0xffff0000), BlendMode.src);
+  final picture = recorder.endRecording();
+  final image = await tester.runAsync(() => picture.toImage(10, 10));
+  picture.dispose();
+  imageCache.putIfAbsent(
+    provider,
+    () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image!))),
+  );
+  addTearDown(() => imageCache.evict(provider));
+}
+
+Future<List<int>> _pixels(
+  WidgetTester tester,
+  GlobalKey frame,
+  List<Offset> points,
+) async {
+  final boundary =
+      frame.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  return (await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    try {
+      final data = (await image.toByteData())!;
+      return [
+        for (final point in points)
+          data.getUint32(
+            (point.dy.floor() * image.width + point.dx.floor()) * 4,
+          ),
+      ];
+    } finally {
+      image.dispose();
+    }
+  }))!;
+}
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({'is_admin': true}));
+
+  testWidgets(
+    'Mac slide hides library pixels and reveals warm artwork only in place',
+    (tester) async {
+      final frame = GlobalKey();
+      final response = Completer<http.Response>();
+      await _cacheRed(tester, _cover);
+      await _cacheRed(
+        tester,
+        const NetworkImage(
+          'http://localhost:11451/api/files/backgrounds/bg.jpg?t=v1-1',
+        ),
+      );
+      Future<List<int>> pixels(List<Offset> points) =>
+          _pixels(tester, frame, points);
+
+      await http.runWithClient(() async {
+        await _mount(
+          tester,
+          platform: TargetPlatform.macOS,
+          summary: _summary,
+          frame: frame,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 110));
+        response.complete(
+          _reply({..._summary, 'bg_path': 'bg.jpg', 'updated_at': 'v1'}),
+        );
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 105));
+        final detail = find.byType(GameDetailScreen);
+        final art = find.descendant(
+          of: detail,
+          matching: find.byType(RawImage),
+        );
+        expect(tester.getTopLeft(detail).dx, greaterThan(0));
+        expect(find.text('Summer'), findsOneWidget);
+        expect(art, findsNWidgets(2));
+        List<Offset> centers() => [
+          tester.getCenter(art.first),
+          tester.getCenter(art.last),
+        ];
+        final moving = await pixels([...centers(), const Offset(520, 530)]);
+        expect(
+          moving.last,
+          isNot(0x00ff00ff),
+          reason: 'library visible through the incoming detail',
+        );
+        for (final pixel in moving.take(2)) {
+          expect(
+            (pixel >> 16) & 255,
+            greaterThan(160),
+            reason: 'artwork was painted during the slide',
+          );
+        }
+        final duration = ModalRoute.of(
+          tester.element(detail),
+        )!.transitionDuration;
+        await tester.pump(duration - const Duration(milliseconds: 215));
+        await tester.pump(const Duration(milliseconds: 1));
+        final settled = centers();
+        expect(tester.getTopLeft(detail).dx, 0);
+        await tester.pump(const Duration(milliseconds: 80));
+        for (final pixel in await pixels(centers())) {
+          expect((pixel >> 16) & 255, inExclusiveRange(0, 220));
+        }
+        await tester.pumpAndSettle();
+        expect(centers(), settled);
+        expect(await pixels(centers()), [0xff0000ff, 0xff0000ff]);
+        Navigator.of(tester.element(detail)).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 45));
+        expect(await pixels(centers()), [0xff0000ff, 0xff0000ff]);
+        await tester.pumpAndSettle();
+        expect(find.text('Open'), findsOneWidget);
+      }, () => MockClient((_) => response.future));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'narrow Mac waits for a late banner decision before showing the cover',
+    (tester) async {
+      final frame = GlobalKey();
+      final response = Completer<http.Response>();
+      await _cacheRed(tester, _cover);
+      await http.runWithClient(() async {
+        await _mount(
+          tester,
+          narrow: true,
+          platform: TargetPlatform.macOS,
+          summary: _summary,
+          frame: frame,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 750));
+        await tester.pump(AppMotion.normal);
+        final art = find.byType(RawImage);
+        final pending = tester.getCenter(art);
+        expect(
+          (await _pixels(tester, frame, [pending])).single,
+          isNot(0xff0000ff),
+        );
+        response.complete(_reply(_summary));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final position = tester.getCenter(art);
+        expect(position.dy, lessThan(pending.dy));
+        await tester.pumpAndSettle();
+        expect(tester.getCenter(art), position);
+        expect((await _pixels(tester, frame, [position])).single, 0xff0000ff);
+      }, () => MockClient((_) => response.future));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'Mac reduced motion skips both the slide and cover fade',
+    (tester) async {
+      final frame = GlobalKey();
+      await _cacheRed(tester, _cover);
+      await http.runWithClient(() async {
+        await _mount(
+          tester,
+          platform: TargetPlatform.macOS,
+          summary: _summary,
+          frame: frame,
+          reduced: true,
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(tester.getTopLeft(find.byType(GameDetailScreen)), Offset.zero);
+        final position = tester.getCenter(find.byType(RawImage));
+        expect((await _pixels(tester, frame, [position])).single, 0xff0000ff);
+      }, () => MockClient((_) async => _reply(_summary)));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 
   testWidgets(
     'a slow route keeps its wallpaper and shows only local progress',

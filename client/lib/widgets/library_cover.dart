@@ -11,12 +11,14 @@ class LibraryCover extends StatefulWidget {
   final GameSummary game;
   final String baseUrl;
   final WidgetBuilder placeholder;
+  final ImageFrameBuilder? frameBuilder;
 
   const LibraryCover({
     super.key,
     required this.game,
     required this.baseUrl,
     required this.placeholder,
+    this.frameBuilder,
   });
 
   @override
@@ -51,6 +53,18 @@ class _LibraryCoverState extends State<LibraryCover> {
         )
         .toString();
     final headers = mediaHeadersFor(url);
+    if (widget.frameBuilder != null) {
+      return NsfwImage(
+        isNsfw: game.isNsfw,
+        child: Image(
+          key: ValueKey(url),
+          image: CachedNetworkImageProvider(url, headers: headers),
+          fit: BoxFit.cover,
+          frameBuilder: widget.frameBuilder,
+          errorBuilder: (context, error, _) => _error(context, url, error),
+        ),
+      );
+    }
     return NsfwImage(
       isNsfw: game.isNsfw,
       child: defaultTargetPlatform == TargetPlatform.android

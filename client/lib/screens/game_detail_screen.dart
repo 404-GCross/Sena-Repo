@@ -26,6 +26,7 @@ import "../providers/game_provider.dart";
 import "../utils/local_dirs.dart";
 import "../utils/theme_utils.dart";
 import "../widgets/app_shell.dart";
+import '../widgets/app_motion.dart' show MacDetailRoute;
 import "../widgets/game_description.dart";
 import '../widgets/library_cover.dart';
 import "../widgets/nsfw_image.dart";
@@ -58,7 +59,12 @@ class GameDetailScreen extends StatefulWidget {
     );
     return Navigator.push<void>(
       context,
-      MaterialPageRoute(builder: (_) => screen),
+      Theme.of(context).platform == TargetPlatform.macOS
+          ? MacDetailRoute(
+              builder: (_) => screen,
+              reduced: MediaQuery.disableAnimationsOf(context),
+            )
+          : MaterialPageRoute<void>(builder: (_) => screen),
     );
   }
 
@@ -173,7 +179,17 @@ class _GameDetailScreenState extends State<GameDetailScreen>
     });
   }
 
-  Widget _cover(GameDetail? game) {
+  ImageFrameBuilder? _artworkFrame({bool waitingForBanner = false}) {
+    final route = ModalRoute.of(context);
+    if (route is! MacDetailRoute) return null;
+    // Narrow windows cannot place the cover until we know if a banner exists.
+    if (waitingForBanner) {
+      return (_, child, _, _) => Opacity(opacity: 0, child: child);
+    }
+    return route.artworkFrame;
+  }
+
+  Widget _cover(GameDetail? game, {bool desktop = false}) {
     final summary = widget.summary;
     if (summary != null &&
         _refreshKey <= 1 &&
@@ -184,6 +200,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
       return LibraryCover(
         game: summary,
         baseUrl: _baseUrl,
+        frameBuilder: _artworkFrame(waitingForBanner: !desktop && game == null),
         placeholder: (_) => _coverPlaceholder(),
       );
     }
@@ -201,6 +218,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
         url,
         headers: mediaHeadersFor(url),
         fit: BoxFit.cover,
+        frameBuilder: _artworkFrame(),
         errorBuilder: (_, __, ___) => _coverPlaceholder(),
       ),
     );
@@ -208,25 +226,27 @@ class _GameDetailScreenState extends State<GameDetailScreen>
 
   Widget _mobileHero(GameDetail? game, bool wide) {
     final path = game?.bgPath;
+    final banner = game != null && (path == null || path.isEmpty)
+        ? const SizedBox(width: double.infinity)
+        : Padding(
+            padding: EdgeInsets.fromLTRB(wide ? 16 : 0, wide ? 12 : 0, wide ? 16 : 0, 0),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(wide ? 14 : 0),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: ColoredBox(
+                  color: cardBg(context),
+                  child: game == null ? null : _background(game),
+                ),
+              ),
+            ),
+          );
+    if (ModalRoute.of(context) is MacDetailRoute) return banner;
     return AnimatedSize(
       alignment: Alignment.topCenter,
       curve: AppMotion.curve,
       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.fast,
-      child: game != null && (path == null || path.isEmpty)
-          ? const SizedBox(width: double.infinity)
-          : Padding(
-              padding: EdgeInsets.fromLTRB(wide ? 16 : 0, wide ? 12 : 0, wide ? 16 : 0, 0),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(wide ? 14 : 0),
-                child: AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: ColoredBox(
-                    color: cardBg(context),
-                    child: game == null ? null : _background(game),
-                  ),
-                ),
-              ),
-            ),
+      child: banner,
     );
   }
 
@@ -244,6 +264,7 @@ class _GameDetailScreenState extends State<GameDetailScreen>
         headers: mediaHeadersFor(url),
         width: double.infinity,
         fit: BoxFit.cover,
+        frameBuilder: _artworkFrame(),
         gaplessPlayback: true,
         errorBuilder: (_, __, ___) => desktop ? _desktopMediaPlaceholder() : const SizedBox.shrink(),
       ),

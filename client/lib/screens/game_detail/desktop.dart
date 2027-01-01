@@ -125,7 +125,7 @@ extension _Desktop on _GameDetailScreenState {
                   ),
                 ],
               ),
-              child: _cover(game),
+              child: _cover(game, desktop: true),
             ),
             SizedBox(width: compact ? 12 : 18),
             Expanded(
