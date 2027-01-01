@@ -40,6 +40,10 @@ void main() {
   var active = 0;
   var peak = 0;
   final dropped = <int>{};
+  final signedRequests = <String>[];
+
+  String internalLink(String revision) =>
+      'http://internal.invalid:11451/api/download/signed/12/1?signature=$revision';
 
   Future<void> serve(HttpRequest request) async {
     final route = request.uri.pathSegments;
@@ -48,8 +52,19 @@ void main() {
       final id = int.parse(route[2]);
       links[id] = (links[id] ?? 0) + 1;
       final prefix = id == 11 ? 'file' : 'api/files';
-      response.write(jsonEncode({'url': '$origin/$prefix/$id?fresh=1'}));
+      final url = switch (id) {
+        12 => internalLink('renewed'),
+        13 => internalLink('mismatched'),
+        _ => '$origin/$prefix/$id?fresh=1',
+      };
+      response.write(jsonEncode({'url': url}));
       await response.close();
+      return;
+    }
+    if (request.uri.path == '/api/download/signed/12/1') {
+      final revision = request.uri.queryParameters['signature']!;
+      signedRequests.add(revision);
+      await response.redirect(Uri.parse('$origin/api/files/12?revision=$revision'), status: 302);
       return;
     }
     final id = int.parse(route.last);
@@ -88,14 +103,14 @@ void main() {
       await response.close();
       return;
     }
-    if ((id == 9 || id == 11) && !probe && dropped.add(id)) {
+    if ((id == 9 || id == 11 || id == 12) && !probe && dropped.add(id)) {
       final socket = await response.detachSocket();
-      final chunks = (size * .8 / block.length).ceil();
+      final chunks = id == 12 ? 1 : (size * .8 / block.length).ceil();
       for (var i = 0; i < chunks; i++) {
         socket.add(block);
       }
       transferred[id] = chunks * block.length;
-      if (id == 11) faults[id] = 403;
+      if (id == 11 || id == 12) faults[id] = 403;
       await socket.flush();
       await socket.close();
       return;
@@ -187,7 +202,10 @@ void main() {
       companyName: 'test',
       expectedBytes: size,
       expectedSha256: digest,
-      downloadUrl: '$origin/${aria ? 'file' : 'api/files'}/$id',
+      sourceType: id == 12 ? 'openlist' : 'local',
+      downloadUrl: id == 12
+          ? internalLink('initial')
+          : '$origin/${aria ? 'file' : 'api/files'}/$id',
     );
   }
 
@@ -312,6 +330,35 @@ void main() {
     expect(task.retryCount, 1);
     expect(ranges[9]!.last, startsWith('bytes='));
     expect(transferred[9], size);
+  });
+
+  test('OpenList drop at 5% followed by 403 resumes through the original proxy endpoint', () async {
+    final size = block.length * 20;
+    final digest = (await sha256.bind(Stream.fromIterable(List.filled(20, block))).first)
+        .toString();
+    await service.setDownloadSpeedLimitKbps(4096);
+    try {
+      final task = start(12, size, digest: digest);
+      await waitFor(task, () => task.state == DownloadStatus.done);
+      expect(task.digestVerified, isTrue);
+      expect(signedRequests, ['initial', 'initial', 'renewed']);
+      expect(links[12], 1);
+      expect(ranges[12]!.last, 'bytes=${block.length}-');
+      expect(transferred[12], size);
+    } finally {
+      await service.setDownloadSpeedLimitKbps(0);
+    }
+  });
+
+  test('a wrong signed route is rejected without retrying it as a gateway failure', () async {
+    faults[13] = 403;
+    final task = start(13, mib);
+    await waitFor(task, () => task.state == DownloadStatus.failed);
+    expect(task.error, contains('无效下载链接'));
+    expect(task.error, isNot(contains('502')));
+    expect(task.retryCount, 0);
+    expect(links[13], 1);
+    expect(task.outputPath, isNull);
   });
 
   test('an active task pauses and disappears on account switch', () async {

@@ -134,6 +134,68 @@ void main() {
   });
 
   test(
+    'signed game and patch routes use the owning HTTPS endpoint behind a proxy',
+    () {
+      const origin = 'https://library.test:8443';
+      const game = '/api/download/signed/1218/1444';
+      const patch = '/api/download/signed/steam-patch/sp_fixture';
+      const query = '?expires_at=7&signature=sample%2Bvalue&proxy=1';
+      String? resolve(String url, {String? key, String server = origin}) =>
+          resolveDownloadUrl(
+            server,
+            url,
+            gameId: 1218,
+            versionId: 1444,
+            patchLookupKey: key,
+          );
+      for (final host in [
+        '',
+        'http://backend.test:11451',
+        'http://library.test',
+        'https://library.test',
+        origin,
+      ]) {
+        expect(resolve('$host$game$query'), '$origin$game$query');
+        expect(
+          resolve('$host$patch$query', key: 'sp_fixture'),
+          '$origin$patch$query',
+        );
+      }
+      expect(resolve('https://cdn.test/file?a=1'), 'https://cdn.test/file?a=1');
+      expect(
+        resolve(
+          'https://library.test$game$query',
+          server: 'http://library.test',
+        ),
+        'https://library.test$game$query',
+      );
+      expect(
+        resolve('http://backend.test$game$query', server: 'http://[::1]:11451'),
+        'http://[::1]:11451$game$query',
+      );
+      for (final url in [
+        '',
+        'http://cdn.test/file',
+        '//backend.test$game$query',
+        'https://user@backend.test$game$query',
+        'http://backend.test$patch$query',
+        'https://backend.test/api/download/signed/1218/1445$query',
+        '$origin$game',
+        '$origin$game?signature=',
+        '$origin$game$query&signature=duplicate',
+        'https://library.test$game$query#fragment',
+        'ftp://backend.test$game$query',
+        '/api/auth/profile/me$query',
+        'http://backend.test/api/download/signed/1218/1444/other$query',
+      ]) {
+        expect(resolve(url), isNull);
+      }
+      expect(resolve('$origin$patch$query', key: 'sp_other'), isNull);
+      expect(resolve('$origin$game$query', key: 'sp_fixture'), isNull);
+    },
+  );
+
+  test(
     'resume identity survives signature renewal but not resource changes',
     () {
       final uri = Uri.parse('https://a.test/file?signature=old');

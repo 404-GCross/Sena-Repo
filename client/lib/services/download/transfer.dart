@@ -18,6 +18,35 @@ extension _Transfer on DownloadService {
     _emit();
   }
 
+  String _checkedDownloadUrl(DownloadTask task, String value, {required bool refreshed}) {
+    final url = resolveDownloadUrl(
+      task.serverBaseUrl,
+      value,
+      gameId: task.gameId,
+      versionId: task.versionId,
+      patchLookupKey: task.patchLookupKey,
+    );
+    if (url == null || url != value) {
+      _logTaskEvent(
+        url == null ? 'download.link_rejected' : 'download.link_rebased',
+        url == null ? '下载地址无效或与任务不符' : '签名下载路径已使用当前服务器入口',
+        task,
+        level: url == null ? LogLevel.warning : LogLevel.info,
+        fields: {
+          'version_id': task.versionId,
+          'stage': refreshed ? 'refresh' : 'initial',
+          'source': task.sourceType,
+          'received': task.receivedBytes,
+        },
+      );
+    }
+    if (url == null) {
+      task.downloadUrl = '';
+      throw const ApiResponseException('服务器返回无效下载链接，请检查反向代理的 HTTPS 和端口配置');
+    }
+    return url;
+  }
+
   Future<void> _refreshSignedDownloadLink(DownloadTask task) async {
     final origin = serverOrigin(task.serverBaseUrl);
     final key = task.patchLookupKey;
@@ -47,14 +76,14 @@ extension _Transfer on DownloadService {
           retryAfterSeconds: _retryAfterSeconds(response.headers['retry-after']),
         );
       }
-      final payload =
-          jsonDecode(await response.stream.bytesToString().timeout(_downloadConnectTimeout))
-              as Map<String, dynamic>;
-      final url = payload['url']?.toString() ?? '';
-      if (serverOrigin(url) == null || (origin.startsWith('https:') && !url.startsWith('https:'))) {
-        throw DownloadHttpException(502, '服务器返回无效下载链接');
-      }
-      final digest = payload['sha256']?.toString().toLowerCase();
+      final payload = tryDecodeJsonMap(
+        await response.stream.bytesToString().timeout(_downloadConnectTimeout),
+      );
+      if (_stopped(task)) return;
+      if (!_ownsSession(task)) return _pauseForLogin(task);
+      final raw = payload?['url'];
+      final url = _checkedDownloadUrl(task, raw is String ? raw : '', refreshed: true);
+      final digest = payload?['sha256']?.toString().toLowerCase();
       if (digest != null && digest.isNotEmpty) {
         if (task.expectedSha256 != null && task.expectedSha256 != digest) {
           throw Exception('远端文件校验值已变化，请重新选择版本');
@@ -62,7 +91,7 @@ extension _Transfer on DownloadService {
         task.expectedSha256 = digest;
       }
       task.downloadUrl = url;
-      task.expiresAt = int.tryParse('${payload['expires_at']}') ?? 0;
+      task.expiresAt = int.tryParse('${payload?['expires_at']}') ?? 0;
       _logTaskEvent('download.refreshed', '已获取新下载地址', task, fields: {'count': task.refreshCount});
     } finally {
       client.close();
@@ -150,6 +179,7 @@ extension _Transfer on DownloadService {
         t.downloadUrl.isEmpty ||
         (t.expiresAt > 0 && t.expiresAt <= DateTime.now().millisecondsSinceEpoch ~/ 1000 + 30);
     try {
+      if (!renew) t.downloadUrl = _checkedDownloadUrl(t, t.downloadUrl, refreshed: false);
       while (!_stopped(t)) {
         if (!_ownsSession(t)) return _pauseForLogin(t);
         t.headersReceived = false;
@@ -219,6 +249,21 @@ extension _Transfer on DownloadService {
             if (renew && code == 401) return _pauseForLogin(t);
             if (refreshes > 0 && t.receivedBytes > lastRefreshProgress) refreshes = 0;
             if (renew || refreshes >= 2) throw Exception('下载授权失效或无权访问该资源（HTTP $code）');
+            _logTaskEvent(
+              'download.refresh_required',
+              '文件请求被拒绝，正在刷新下载地址',
+              t,
+              level: LogLevel.warning,
+              fields: {
+                'status': code,
+                'engine': t.engine,
+                'received': t.receivedBytes,
+                'source': t.sourceType,
+              },
+            );
+            if (t.sourceType == 'openlist' && code == 403 && t.maxConnections > 1) {
+              _reduceConnections(t, 'OpenList 分段请求被拒绝');
+            }
             refreshes++;
             lastRefreshProgress = t.receivedBytes;
             renew = true;
@@ -241,14 +286,16 @@ extension _Transfer on DownloadService {
               ? (error is TimeoutException ? '连接超时' : '网络连接中断')
               : '${httpError!.message}（HTTP $code）';
           if (code == 429 || code == 503 || code == null) _reduceConnections(t, reason);
-          if (t.engine == 'Aria2' &&
+          if (!renew &&
+              t.engine == 'Aria2' &&
               retries == _maxRetries - 1 &&
               (!await dest.exists() || await dest.length() == 0)) {
             t._useDart = true;
             _logTaskEvent('download.fallback', 'Aria2 未收到文件，切换 Dart 重试', t);
           }
           if (retries >= _maxRetries) {
-            if (t.engine == 'Aria2' &&
+            if (!renew &&
+                t.engine == 'Aria2' &&
                 !t._pendingAriaCheck &&
                 await dest.exists() &&
                 await dest.length() > 0) {

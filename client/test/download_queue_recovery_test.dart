@@ -35,7 +35,7 @@ void main() {
     await ApiClient.persistSessionInfo(
       accessToken: 'fixture',
       userId: 7,
-      serverBaseUrl: 'https://origin.test',
+      serverBaseUrl: 'https://origin.test:8443',
     );
     final prefs = await SharedPreferences.getInstance();
     final saved = <String>[];
@@ -44,7 +44,7 @@ void main() {
         DownloadTask(
             gameId: 3,
             versionId: 1,
-            serverBaseUrl: 'https://origin.test',
+            serverBaseUrl: 'https://origin.test:8443',
             authUserId: 7,
             fileName: '3.apk',
             downloadUrl: '',
@@ -79,7 +79,7 @@ void main() {
           DownloadTask(
               gameId: id,
               versionId: 1,
-              serverBaseUrl: 'https://origin.test',
+              serverBaseUrl: 'https://origin.test:8443',
               authUserId: 7,
               fileName: '$id.apk',
               downloadUrl: '',
@@ -125,10 +125,25 @@ void main() {
       () => MockClient((req) async {
         final path = req.url.path;
         if (req.url.host == 'origin.test') {
+          expect(req.url.origin, 'https://origin.test:8443');
           expect(req.headers['authorization'], 'Bearer fixture');
+          if (path == '/api/download/signed/1/1') {
+            requests.add('signed:1');
+            expect(req.url.query, 'expires_at=100&signature=fixture-signed-value&proxy=1');
+            return http.Response('', 302, headers: {'location': 'https://cdn.test/api/files/1'});
+          }
           if (path.endsWith('/link')) {
             final id = req.url.pathSegments[2];
             requests.add('link:$id');
+            if (id == '1') {
+              return http.Response(
+                jsonEncode({
+                  'url':
+                      'http://internal.test:11451/api/download/signed/1/1?expires_at=100&signature=fixture-signed-value&proxy=1',
+                }),
+                200,
+              );
+            }
             return http.Response(jsonEncode({'url': 'https://cdn.test/api/files/$id'}), 200);
           }
           return http.Response('{"versions":[]}', 200);
@@ -152,7 +167,15 @@ void main() {
         return http.Response('newend', 200, headers: {'etag': tag});
       }),
     );
-    expect(requests, containsAll(['link:1', 'link:2', '1:bytes=3-', '2:null']));
+    expect(requests, containsAll(['link:1', 'link:2', 'signed:1', '1:bytes=3-', '2:null']));
+    expect(requests.where((r) => r == 'link:1'), hasLength(1));
+    await LoggerService().flush();
+    final logs = StringBuffer();
+    await for (final file in temp.list(recursive: true)) {
+      if (file is File && file.path.endsWith('.jsonl')) logs.write(await file.readAsString());
+    }
+    expect(logs.toString(), contains('download.link_rebased'));
+    expect(logs.toString(), isNot(contains('fixture-signed-value')));
     expect(requests, isNot(contains('2:bytes=3-')));
     expect(requests.where((r) => r.startsWith('3:')), ['3:bytes=0-0', '3:bytes=3-3']);
   });

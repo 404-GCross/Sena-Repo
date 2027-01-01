@@ -22,6 +22,7 @@ import "package:shared_preferences/shared_preferences.dart";
 
 import "package:permission_handler/permission_handler.dart";
 import "api_client.dart" show ApiClient, tokenForServer, userIdForServer;
+import 'api_response_utils.dart' show ApiResponseException, tryDecodeJsonMap;
 import "server_origin.dart";
 import "download_origin.dart";
 import 'download_layout.dart';
