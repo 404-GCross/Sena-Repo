@@ -53,7 +53,7 @@ void main() {
     if (request.method == 'POST') {
       final id = int.parse(route[2]);
       links[id] = (links[id] ?? 0) + 1;
-      final prefix = id == 11 ? 'file' : 'api/files';
+      final prefix = id == 11 || id == 17 ? 'file' : 'api/files';
       final url = switch (id) {
         12 => internalLink('renewed'),
         13 => internalLink('mismatched'),
@@ -78,6 +78,11 @@ void main() {
     final match = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(range ?? '');
     final start = int.tryParse(match?[1] ?? '') ?? 0;
     final end = int.tryParse(match?[2] ?? '') ?? size - 1;
+    if (id == 14 && request.method == 'HEAD') {
+      response.statusCode = 503;
+      await response.close();
+      return;
+    }
     if (!probe && faults.containsKey(id)) {
       response.statusCode = faults.remove(id)!;
       response.headers.set('Retry-After', '1');
@@ -127,14 +132,14 @@ void main() {
       await socket.close();
       return;
     }
-    if ((id == 9 || id == 11 || id == 12) && !probe && dropped.add(id)) {
+    if ({9, 11, 12, 17}.contains(id) && !probe && dropped.add(id)) {
       final socket = await response.detachSocket();
       final chunks = id == 12 ? 1 : (size * .8 / block.length).ceil();
       for (var i = 0; i < chunks; i++) {
         socket.add(block);
       }
       transferred[id] = chunks * block.length;
-      if (id == 11 || id == 12) faults[id] = 403;
+      if (id != 9) faults[id] = 403;
       await socket.flush();
       await socket.close();
       return;
@@ -226,7 +231,7 @@ void main() {
       companyName: 'test',
       expectedBytes: size,
       expectedSha256: digest,
-      sourceType: {12, 14, 15, 16}.contains(id) ? 'openlist' : 'local',
+      sourceType: {12, 14, 15, 16, 17}.contains(id) ? 'openlist' : 'local',
       downloadUrl: id == 12
           ? internalLink('initial')
           : '$origin/${aria ? 'file' : 'api/files'}/$id',
@@ -282,6 +287,10 @@ void main() {
       await waitFor(t, () => t.state == DownloadStatus.done);
       expect(t.digestVerified, isTrue);
       expect(await control.exists(), isFalse);
+      final stopped = (await taskLogs(
+        t,
+      )).singleWhere((e) => e['event'] == 'download.aria2_stopped');
+      expect(stopped['fields']['reason'], 'paused');
       final resumed = ranges[1]!
           .skip(before)
           .where((range) => range != 'HEAD' && range != 'bytes=0-0');
@@ -429,9 +438,12 @@ void main() {
           );
         }
       }
-      expect(ranges[14]!.where((range) => range == 'bytes=0-0').length, lessThanOrEqualTo(2));
+      expect(ranges[14], contains('HEAD'));
+      expect(ranges[14]!.where((range) => range == 'bytes=0-0'), hasLength(3));
       expect(await File('${root.path}/.tmp_${task.fileKey}.apk.aria2').exists(), isFalse);
       final entries = await taskLogs(task);
+      final native = entries.where((e) => e['event'] == 'download.aria2');
+      expect(native.map((e) => e['fields']['split']), [2, 1]);
       final handoff = entries.singleWhere((e) => e['event'] == 'download.aria2_handoff');
       expect(handoff['fields']['retained'], size - transferred[14]!);
     },
@@ -510,21 +522,33 @@ void main() {
     await service.setDownloadSpeedLimitKbps(0);
   });
 
-  test('aria2 survives interrupted data followed by an expired URL', () async {
-    const size = 12 * mib;
-    final digest =
-        (await sha256.bind(Stream.fromIterable(List.filled(size ~/ block.length, block))).first)
-            .toString();
-    final task = start(11, size, digest: digest, aria: true);
-    await waitFor(
-      task,
-      () => task.state == DownloadStatus.done || task.state == DownloadStatus.paused,
+  for (final id in [11, 17]) {
+    test(
+      'aria2 retains ${id == 17 ? 'OpenList' : 'local'} data through interruption and 403',
+      () async {
+        const size = 12 * mib;
+        final digest =
+            (await sha256.bind(Stream.fromIterable(List.filled(size ~/ block.length, block))).first)
+                .toString();
+        final task = start(id, size, digest: digest, aria: true);
+        await waitFor(
+          task,
+          () => task.state == DownloadStatus.done || task.state == DownloadStatus.paused,
+        );
+        expect(task.state, DownloadStatus.done, reason: '${task.error} ${ranges[id]}');
+        expect(links[id], 1);
+        expect(ranges[id], contains('HEAD'));
+        expect(task.engine, 'Aria2');
+        expect(task.digestVerified, isTrue);
+        expect(transferred[id], lessThan(size + 2 * mib), reason: '${ranges[id]}');
+        final entries = await taskLogs(task);
+        final rejected = entries.singleWhere(
+          (e) => e['event'] == 'download.aria2_failed' && e['fields']['status'] == 403,
+        );
+        expect(rejected['fields']['reason'], 'http');
+        expect(entries.any((e) => e['event'] == 'download.aria2_handoff'), isFalse);
+      },
+      skip: !Platform.isLinux,
     );
-    expect(task.state, DownloadStatus.done, reason: '${task.error} ${ranges[11]}');
-    expect(links[11], 1);
-    expect(ranges[11], contains('HEAD'));
-    expect(task.engine, 'Aria2');
-    expect(task.digestVerified, isTrue);
-    expect(transferred[11], lessThan(size + 2 * mib), reason: '${ranges[11]}');
-  }, skip: !Platform.isLinux);
+  }
 }

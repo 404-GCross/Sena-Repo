@@ -6,9 +6,7 @@ extension _OpenListTransfer on DownloadService {
   bool _useOpenListRanges(DownloadTask task, {required bool sparse}) {
     if (task.sourceType != 'openlist' || !task.supportsResume || task._sequential) return false;
     if (!sparse && task.totalBytes < _openListRangeSize) return false;
-    return Platform.isAndroid ||
-        task._useDart ||
-        (!sparse && _transferBudget > 0 && task.maxConnections == 1);
+    return task._useDart || (!sparse && _transferBudget > 0 && task.maxConnections == 1);
   }
 
   Future<List<MissingRange>?> _ariaGaps(DownloadTask task, File file) async {

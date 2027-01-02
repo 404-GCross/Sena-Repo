@@ -260,15 +260,11 @@ extension _Transfer on DownloadService {
           final httpError = error is DownloadHttpException ? error : null;
           final code = httpError?.statusCode;
           retryProbe = null;
-          if (startedAria &&
-              t.sourceType == 'openlist' &&
-              t.engine == 'Aria2' &&
-              !t._pendingAriaCheck) {
-            t._useDart = true;
-          }
+          final ariaTransfer = startedAria && t.engine == 'Aria2' && !t._pendingAriaCheck;
+          final openListAria = ariaTransfer && t.sourceType == 'openlist';
           if (code == 401 || code == 403) {
             if (renew && code == 401) return _pauseForLogin(t);
-            final progressStep = bounded ? _openListRangeSize : 1;
+            final progressStep = bounded || openListAria ? _openListRangeSize : 1;
             if (refreshes > 0 && t.receivedBytes - lastRefreshProgress >= progressStep) {
               refreshes = 0;
             }
@@ -288,6 +284,7 @@ extension _Transfer on DownloadService {
             if (t.sourceType == 'openlist' && code == 403 && t.maxConnections > 1) {
               _reduceConnections(t, 'OpenList 分段请求被拒绝');
             }
+            if (openListAria && refreshes > 0) t._useDart = true;
             if (refreshes == 0) lastRefreshProgress = t.receivedBytes;
             refreshes++;
             renew = true;
@@ -313,8 +310,8 @@ extension _Transfer on DownloadService {
           if (bounded && code == null && t._transferred - retryProgress >= _openListRangeSize) {
             retries = 0;
           }
-          if (startedAria &&
-              t.engine == 'Aria2' &&
+          if (openListAria && retries > 0) t._useDart = true;
+          if (ariaTransfer &&
               !t._useDart &&
               retries == _maxRetries - 1 &&
               (!await dest.exists() || await dest.length() == 0)) {
@@ -322,12 +319,7 @@ extension _Transfer on DownloadService {
             _logTaskEvent('download.fallback', 'Aria2 未收到文件，切换 Dart 重试', t);
           }
           if (retries >= _maxRetries) {
-            if (startedAria &&
-                t.engine == 'Aria2' &&
-                !t._useDart &&
-                !t._pendingAriaCheck &&
-                await dest.exists() &&
-                await dest.length() > 0) {
+            if (ariaTransfer && !t._useDart && await dest.exists() && await dest.length() > 0) {
               await _restartOrPause(t, dest, '$reason，Aria2 无法继续，切换备用引擎需要重新下载', useDart: true);
               if (!_stopped(t)) {
                 retries = 0;

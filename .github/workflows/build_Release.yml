@@ -57,6 +57,9 @@ jobs:
           cp assets/binaries/7zip-zstd/Android-arm64/7zz assets/binaries/7zz
           cp assets/binaries/7zip-zstd/NOTICE.txt assets/binaries/NOTICE-7zip-zstd.txt
           cp assets/binaries/aria2/android-aarch64/aria2c assets/binaries/aria2c
+          cp assets/binaries/aria2/android-aarch64/COPYING assets/binaries/COPYING-aria2.txt
+          cp assets/binaries/aria2/android-aarch64/LICENSE.OpenSSL assets/binaries/LICENSE-OpenSSL.txt
+          cp assets/binaries/aria2/android-aarch64/LICENSE.Expat assets/binaries/LICENSE-Expat.txt
           chmod +x assets/binaries/7zz
           chmod +x assets/binaries/aria2c
       - name: Verify bundled 7zz targets 16 KB pages

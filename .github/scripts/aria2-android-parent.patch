@@ -1,0 +1,44 @@
+--- a/src/WatchProcessCommand.cc
++++ b/src/WatchProcessCommand.cc
+@@ -58,3 +58,4 @@
+ #include "fmt.h"
+-
++#include <unistd.h>
++
+ #ifdef __APPLE__
+@@ -71,2 +72,7 @@
+ {
++  // Diagnostic only: Android may hide the live app's /proc entry.
++  if (static_cast<unsigned int>(getppid()) == pid_ &&
++      access(fmt("/proc/%u", pid_).c_str(), F_OK) == -1) {
++    A2_LOG_WARN("SENA_PARENT_PROC_HIDDEN");
++  }
+ }
+@@ -107,7 +113,9 @@
+     waiting = false;
+   }
+ #else
+-  if (access(fmt("/proc/%u", pid_).c_str(), F_OK) == -1) {
++  // Sena launches this helper directly, without a detached shell.
++  if (static_cast<unsigned int>(getppid()) != pid_) {
++    A2_LOG_WARN("SENA_PARENT_CHANGED");
+     waiting = false;
+   }
+ #endif
+--- a/src/MultiUrlRequestInfo.cc
++++ b/src/MultiUrlRequestInfo.cc
+@@ -94,5 +94,8 @@
++volatile sig_atomic_t stopSignal = 0;
++
+ static void handler(int signal)
+ {
++  stopSignal = signal;
+   if (
+ #ifdef SIGHUP
+       signal == SIGHUP ||
+@@ -335,2 +338,5 @@
+   }
++  if (returnValue == error_code::IN_PROGRESS && stopSignal != 0) {
++    A2_LOG_WARN(fmt("SENA_STOP_SIGNAL=%d", static_cast<int>(stopSignal)));
++  }
+   SessionSerializer sessionSerializer{e_->getRequestGroupMan().get()};

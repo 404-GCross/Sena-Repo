@@ -158,6 +158,8 @@ jobs:
           cp assets/binaries/aria2/android-aarch64/aria2c assets/binaries/aria2c
           cp assets/binaries/7zip-zstd/Android-arm64/License.txt assets/binaries/LICENSE-7z.txt
           cp assets/binaries/aria2/android-aarch64/COPYING assets/binaries/COPYING-aria2.txt
+          cp assets/binaries/aria2/android-aarch64/LICENSE.OpenSSL assets/binaries/LICENSE-OpenSSL.txt
+          cp assets/binaries/aria2/android-aarch64/LICENSE.Expat assets/binaries/LICENSE-Expat.txt
           chmod +x assets/binaries/7zz
           chmod +x assets/binaries/aria2c
 

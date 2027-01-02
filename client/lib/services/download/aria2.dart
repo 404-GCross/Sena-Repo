@@ -161,8 +161,15 @@ extension _Aria2Engine on DownloadService {
       'download.aria2',
       '启动 Aria2',
       t,
-      fields: {'resume': resume, 'split': split, 'limit': budget, 'source': t.sourceType},
+      fields: {
+        'resume': resume,
+        'split': split,
+        'limit': budget,
+        'source': t.sourceType,
+        if (Platform.isAndroid) 'parent_watch': 'getppid',
+      },
     );
+    final elapsed = Stopwatch()..start();
     final Process proc;
     try {
       proc = await Process.start(invocation.$1, invocation.$2);
@@ -176,6 +183,10 @@ extension _Aria2Engine on DownloadService {
       caseSensitive: false,
     );
     int? status;
+    int? stopSignal;
+    var parentChanged = false;
+    var hiddenParent = false;
+    final signalPattern = RegExp(r'SENA_STOP_SIGNAL=(1|2|15)\b');
     Future<void> consume(Stream<List<int>> stream) async {
       final reader = Aria2ProgressReader();
       var tail = '';
@@ -184,7 +195,16 @@ extension _Aria2Engine on DownloadService {
         for (final match in statusPattern.allMatches(text)) {
           status = int.tryParse(match[1]!);
         }
-        tail = text.substring(max(0, text.length - 24));
+        if (text.contains('SENA_')) {
+          if (!hiddenParent && text.contains('SENA_PARENT_PROC_HIDDEN')) {
+            hiddenParent = true;
+            _logTaskEvent('download.aria2_parent_hidden', '系统隐藏了宿主进程目录，父进程仍在运行', t);
+          }
+          if (text.contains('SENA_PARENT_CHANGED')) parentChanged = true;
+          final signal = signalPattern.firstMatch(text);
+          if (signal != null) stopSignal = int.parse(signal[1]!);
+        }
+        tail = text.substring(max(0, text.length - 48));
         final sample = reader.add(bytes);
         if (sample == null || _stopped(t)) continue;
         t.connections = reader.connections;
@@ -223,23 +243,44 @@ extension _Aria2Engine on DownloadService {
       monitor.cancel();
       forceStop?.cancel();
       await outputs;
-      if (_stopped(t)) return true;
-      final size = await dest.exists() ? await dest.length() : 0;
-      if (code == 0 && size == t.totalBytes && !await File('${dest.path}.aria2').exists()) {
-        t._transferred += max(0, size - t.receivedBytes);
-        t.receivedBytes = size;
-        t.progress = 1;
-        return true;
+      if (!_stopped(t) && code == 0) {
+        final size = await dest.exists() ? await dest.length() : 0;
+        if (size == t.totalBytes && !await File('${dest.path}.aria2').exists()) {
+          t._transferred += max(0, size - t.receivedBytes);
+          t.receivedBytes = size;
+          t.progress = 1;
+          return true;
+        }
       }
+      final requested = _stopped(t) || budgetChanged;
+      final reason = switch (code) {
+        _ when _stopped(t) => t.status,
+        _ when budgetChanged => 'bandwidth',
+        _ when stalled => 'idle_timeout',
+        _ when parentChanged => 'parent_changed',
+        _ when stopSignal != null || code < 0 => 'signal',
+        _ when (status ?? 0) >= 400 => 'http',
+        2 => 'timeout',
+        7 => 'unfinished',
+        _ => 'engine',
+      };
+      _logTaskEvent(
+        requested ? 'download.aria2_stopped' : 'download.aria2_failed',
+        requested ? '已按任务要求停止 Aria2' : 'Aria2 下载中断',
+        t,
+        level: requested ? LogLevel.info : LogLevel.warning,
+        fields: {
+          'exit': code,
+          'reason': reason,
+          'status': status,
+          'received': t.receivedBytes,
+          'duration_ms': elapsed.elapsedMilliseconds,
+          if (stopSignal != null || code < 0) 'signal': stopSignal ?? -code,
+        },
+      );
+      if (_stopped(t)) return true;
       if (budgetChanged) throw _BandwidthChanged();
       if (stalled || code == 2) throw TimeoutException('Aria2 长时间无数据');
-      _logTaskEvent(
-        'download.aria2_failed',
-        code == 7 ? 'Aria2 在下载完成前停止' : 'Aria2 下载中断',
-        t,
-        level: LogLevel.warning,
-        fields: {'exit': code, 'status': status, 'received': t.receivedBytes},
-      );
       if (code == 9) throw const FileSystemException('磁盘空间不足', '', OSError('No space', 28));
       if (status != null && status! >= 400) throw DownloadHttpException(status!, 'Aria2 请求失败');
       // Exit 7 can be a signal or a lost parent watch, not a failed HTTP request.
