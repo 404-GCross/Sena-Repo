@@ -92,6 +92,14 @@ extension _Aria2Engine on DownloadService {
         exe != null && _canUseAria2Download(task) && await _runAria2(task, dest, exe, resume);
     if (_stopped(task)) return true;
     if (!available) {
+      if (task.sourceType == 'openlist' &&
+          task.supportsResume &&
+          await File('${dest.path}.aria2').exists() &&
+          await dest.exists() &&
+          await dest.length() > 0) {
+        await _attemptOpenList(task, dest, sparse: true);
+        return true;
+      }
       if (resume || await dest.exists() && await dest.length() > 0) {
         await _restartOrPause(task, dest, 'Aria2 无法恢复原分片，使用备用引擎需要重新下载', useDart: true);
         if (_stopped(task)) return true;
@@ -227,13 +235,15 @@ extension _Aria2Engine on DownloadService {
       if (stalled || code == 2) throw TimeoutException('Aria2 长时间无数据');
       _logTaskEvent(
         'download.aria2_failed',
-        'Aria2 下载中断',
+        code == 7 ? 'Aria2 在下载完成前停止' : 'Aria2 下载中断',
         t,
         level: LogLevel.warning,
         fields: {'exit': code, 'status': status, 'received': t.receivedBytes},
       );
       if (code == 9) throw const FileSystemException('磁盘空间不足', '', OSError('No space', 28));
       if (status != null && status! >= 400) throw DownloadHttpException(status!, 'Aria2 请求失败');
+      // Exit 7 can be a signal or a lost parent watch, not a failed HTTP request.
+      if (code == 7 && t.sourceType == 'openlist') return false;
       if (code == 3) throw DownloadHttpException(404, '文件不存在');
       if (code == 24) throw DownloadHttpException(401, '下载授权过期');
       if (code == 8 || code == 10 || code == 11 || code == 22 || code == 28) {

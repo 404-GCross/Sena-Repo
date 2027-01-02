@@ -61,19 +61,32 @@ extension _HttpTransfer on DownloadService {
     http.StreamedResponse response,
     File file,
     int offset,
-    int length,
-  ) async {
-    final writer = await file.open(mode: offset == 0 ? FileMode.write : FileMode.append);
+    int length, {
+    bool fillGap = false,
+  }) async {
+    final writer = await file.open(
+      mode: offset == 0 && !fillGap ? FileMode.write : FileMode.append,
+    );
     var received = offset;
     var lastSave = DateTime.now();
     var lastUi = DateTime.fromMillisecondsSinceEpoch(0);
     final buffer = BytesBuilder(copy: false);
     Future<void> flush() async {
-      if (buffer.isNotEmpty) await writer.writeFrom(buffer.takeBytes());
+      if (buffer.isEmpty) return;
+      final bytes = buffer.takeBytes();
+      await writer.writeFrom(bytes);
+      if (fillGap) t._filledThrough += bytes.length;
     }
 
     try {
-      if (await writer.length() != offset) throw Exception('本地下载文件已被修改');
+      final size = await writer.length();
+      if (fillGap) {
+        if (size < offset || size > t.totalBytes) throw Exception('本地下载文件已被修改');
+        await writer.setPosition(offset);
+        t._filledThrough = offset;
+      } else if (size != offset) {
+        throw Exception('本地下载文件已被修改');
+      }
       await for (final chunk in response.stream.timeout(_downloadIdleTimeout)) {
         if (_stopped(t)) return;
         if (length > 0 && received + chunk.length > length) {

@@ -41,6 +41,8 @@ class DownloadTask {
   bool _useDart = false;
   bool _sequential = false;
   bool _pendingAriaCheck = false;
+  int _filledThrough = 0;
+  String? _controlDigest;
   DateTime? _lastData;
   DateTime? _retryAt;
   final _clock = Stopwatch();
@@ -114,6 +116,10 @@ class DownloadTask {
       task.streamPrefix = data['streamPrefix'] == true;
       task.needsPassword = data['needsPassword'] == true;
       task._pendingAriaCheck = data['pendingAriaCheck'] == true;
+      if (data['filledThrough'] is int && data['controlDigest'] is String) {
+        task._filledThrough = data['filledThrough'];
+        task._controlDigest = data['controlDigest'];
+      }
       task._useDart = data['useDart'] == true;
     }
     return task;
@@ -238,6 +244,10 @@ class DownloadTask {
     "expectedBytes": expectedBytes,
     'expectedSha256': expectedSha256,
     'pendingAriaCheck': _pendingAriaCheck,
+    if (_controlDigest != null) ...{
+      'controlDigest': _controlDigest,
+      'filledThrough': _filledThrough,
+    },
     'useDart': _useDart,
     "status": status,
     "progress": progress,

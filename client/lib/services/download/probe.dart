@@ -85,11 +85,15 @@ extension _Probing on DownloadService {
     task.maxConnections = next;
   }
 
-  Future<void> _prepareTransfer(DownloadTask task, File dest) async {
+  Future<({bool aria, bool parallel})?> _prepareTransfer(
+    DownloadTask task,
+    File dest, {
+    _DownloadProbe? previous,
+  }) async {
     task._etag = null;
-    task.phase = '正在核对下载来源';
-    final probe = await _probeTarget(task);
-    if (_stopped(task)) return;
+    task.phase = previous == null ? '正在核对下载来源' : null;
+    final probe = previous ?? await _probeTarget(task);
+    if (_stopped(task)) return null;
     task._probe = probe;
     final same = probe.resumable && task.entityFingerprint == probe.fingerprint;
     final length = await dest.exists() ? await dest.length() : 0;
@@ -107,7 +111,7 @@ extension _Probing on DownloadService {
     } else if (!aria) {
       if (length > 0 || parts != null || await _parallelDownloadStateFile(dest).exists()) {
         await _restartOrPause(task, dest, !same ? '文件版本已变化或来源不支持可靠续传' : '下载断点不完整');
-        if (_stopped(task)) return;
+        if (_stopped(task)) return null;
       } else {
         if (control) await _deleteAria2ControlFile(dest);
         task.receivedBytes = 0;
@@ -124,8 +128,8 @@ extension _Probing on DownloadService {
     task._lastSpeedTime = DateTime.now();
     task.phase = null;
     _logTaskEvent(
-      'download.probed',
-      '已核对下载来源',
+      previous == null ? 'download.probed' : 'download.range_retry',
+      previous == null ? '已核对下载来源' : '沿用已核实的文件标识重试分段',
       task,
       fields: {
         'range': probe.ranged,
@@ -141,6 +145,7 @@ extension _Probing on DownloadService {
       },
     );
     await _saveTasks();
+    return (aria: aria, parallel: parallel);
   }
 
   Future<void> _restartOrPause(
@@ -185,6 +190,8 @@ extension _Probing on DownloadService {
     await _deleteParallelDownloadState(dest);
     task._useDart = useDart;
     task._pendingAriaCheck = false;
+    task._filledThrough = 0;
+    task._controlDigest = null;
     task.streamPrefix = false;
     task.receivedBytes = 0;
     task.progress = 0;

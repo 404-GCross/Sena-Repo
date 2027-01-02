@@ -68,6 +68,9 @@ extension _PatchInstall on DownloadService {
       task.entityFingerprint = resume.task.entityFingerprint;
       task.streamPrefix = resume.task.streamPrefix;
       task._pendingAriaCheck = resume.task._pendingAriaCheck;
+      task._filledThrough = resume.task._filledThrough;
+      task._controlDigest = resume.task._controlDigest;
+      task._useDart = resume.task._useDart;
       task.receivedBytes = resume.task.receivedBytes;
       task.totalBytes = resume.task.totalBytes;
       task.progress = resume.task.progress;

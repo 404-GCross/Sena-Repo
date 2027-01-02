@@ -123,7 +123,12 @@ extension _Transfer on DownloadService {
       reason,
       task,
       level: LogLevel.warning,
-      fields: {'retry': task.retryCount, 'delay': seconds},
+      fields: {
+        'retry': task.retryCount,
+        'delay': seconds,
+        'engine': task.engine,
+        'received': task.receivedBytes,
+      },
     );
     _setStatus(task, DownloadStatus.retrying);
     while (!_stopped(task) && DateTime.now().isBefore(task._retryAt!)) {
@@ -173,6 +178,8 @@ extension _Transfer on DownloadService {
     t.checkedBytes = null;
     var retries = 0;
     var rebalance = false;
+    _DownloadProbe? retryProbe;
+    var retryProgress = 0;
     var refreshes = 0;
     var lastRefreshProgress = -1;
     var renew =
@@ -182,6 +189,8 @@ extension _Transfer on DownloadService {
       if (!renew) t.downloadUrl = _checkedDownloadUrl(t, t.downloadUrl, refreshed: false);
       while (!_stopped(t)) {
         if (!_ownsSession(t)) return _pauseForLogin(t);
+        var bounded = false;
+        var startedAria = false;
         t.headersReceived = false;
         t.speedBytesPerSecond = 0;
         t.connections = null;
@@ -191,30 +200,35 @@ extension _Transfer on DownloadService {
             renew = false;
           }
           if (_stopped(t)) return;
-          await _prepareTransfer(t, dest);
-          if (_stopped(t)) return;
+          final resume = await _prepareTransfer(t, dest, previous: retryProbe);
+          retryProbe = null;
+          if (resume == null || _stopped(t)) return;
           if (!(t.streamPrefix && t.totalBytes > 0 && t.receivedBytes == t.totalBytes)) {
             _transfers.add(t);
             t._clock.start();
             t._lastData = DateTime.now();
             try {
-              final control = await File('${dest.path}.aria2').exists();
-              final aria =
-                  control ||
-                  (!t._useDart &&
-                      !t.streamPrefix &&
-                      !t._sequential &&
-                      t.supportsResume &&
-                      _transferBudget == 0 &&
-                      _canUseAria2Download(t));
-              if (aria && await _attemptAria2(t, dest, resume: control)) {
+              bounded = !resume.parallel && _useOpenListRanges(t, sparse: resume.aria);
+              startedAria =
+                  !bounded &&
+                  (resume.aria ||
+                      (!t._useDart &&
+                          !t.streamPrefix &&
+                          !t._sequential &&
+                          t.supportsResume &&
+                          _transferBudget == 0 &&
+                          _canUseAria2Download(t)));
+              if (bounded) {
+                if (retries == 0) retryProgress = t._transferred;
+                await _attemptOpenList(t, dest, sparse: resume.aria);
+              } else if (startedAria && await _attemptAria2(t, dest, resume: resume.aria)) {
                 if (_stopped(t)) return;
               } else if (!_stopped(t)) {
                 t._useDart = true;
                 if (!t.streamPrefix &&
                     t.supportsResume &&
                     !t._sequential &&
-                    (t.maxConnections > 1 || await _parallelDownloadStateFile(dest).exists())) {
+                    (t.maxConnections > 1 || resume.parallel)) {
                   await _attemptParallel(t, dest);
                 } else {
                   await _attempt(t, dest);
@@ -245,9 +259,19 @@ extension _Transfer on DownloadService {
           if (_stopped(t)) return;
           final httpError = error is DownloadHttpException ? error : null;
           final code = httpError?.statusCode;
+          retryProbe = null;
+          if (startedAria &&
+              t.sourceType == 'openlist' &&
+              t.engine == 'Aria2' &&
+              !t._pendingAriaCheck) {
+            t._useDart = true;
+          }
           if (code == 401 || code == 403) {
             if (renew && code == 401) return _pauseForLogin(t);
-            if (refreshes > 0 && t.receivedBytes > lastRefreshProgress) refreshes = 0;
+            final progressStep = bounded ? _openListRangeSize : 1;
+            if (refreshes > 0 && t.receivedBytes - lastRefreshProgress >= progressStep) {
+              refreshes = 0;
+            }
             if (renew || refreshes >= 2) throw Exception('下载授权失效或无权访问该资源（HTTP $code）');
             _logTaskEvent(
               'download.refresh_required',
@@ -264,8 +288,8 @@ extension _Transfer on DownloadService {
             if (t.sourceType == 'openlist' && code == 403 && t.maxConnections > 1) {
               _reduceConnections(t, 'OpenList 分段请求被拒绝');
             }
+            if (refreshes == 0) lastRefreshProgress = t.receivedBytes;
             refreshes++;
-            lastRefreshProgress = t.receivedBytes;
             renew = true;
             continue;
           }
@@ -286,16 +310,21 @@ extension _Transfer on DownloadService {
               ? (error is TimeoutException ? '连接超时' : '网络连接中断')
               : '${httpError!.message}（HTTP $code）';
           if (code == 429 || code == 503 || code == null) _reduceConnections(t, reason);
-          if (!renew &&
+          if (bounded && code == null && t._transferred - retryProgress >= _openListRangeSize) {
+            retries = 0;
+          }
+          if (startedAria &&
               t.engine == 'Aria2' &&
+              !t._useDart &&
               retries == _maxRetries - 1 &&
               (!await dest.exists() || await dest.length() == 0)) {
             t._useDart = true;
             _logTaskEvent('download.fallback', 'Aria2 未收到文件，切换 Dart 重试', t);
           }
           if (retries >= _maxRetries) {
-            if (!renew &&
+            if (startedAria &&
                 t.engine == 'Aria2' &&
+                !t._useDart &&
                 !t._pendingAriaCheck &&
                 await dest.exists() &&
                 await dest.length() > 0) {
@@ -310,6 +339,8 @@ extension _Transfer on DownloadService {
           }
           final wait = httpError?.retryAfterSeconds ?? _retryDelays[retries];
           if (wait > 3600) throw Exception('$reason，请在 $wait 秒后重试');
+          // A bounded read checks If-Match, the final origin and Content-Range on each request.
+          if (bounded && !t._sequential && code == null && retries == 0) retryProbe = t._probe;
           retries++;
           await _waitForRetry(t, reason, wait);
         }

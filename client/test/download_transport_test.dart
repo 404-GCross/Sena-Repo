@@ -41,6 +41,8 @@ void main() {
   var peak = 0;
   final dropped = <int>{};
   final signedRequests = <String>[];
+  final interruptedSegments = <int, int>{};
+  final recoveredSegments = <(int, int)>[];
 
   String internalLink(String revision) =>
       'http://internal.invalid:11451/api/download/signed/12/1?signature=$revision';
@@ -103,6 +105,28 @@ void main() {
       await response.close();
       return;
     }
+    if (id == 14 && !probe) {
+      if (range == null || stop - start > 8 * mib) {
+        final socket = await response.detachSocket();
+        final bytes = 24 * block.length;
+        interruptedSegments[start] = bytes;
+        for (var n = 0; n < 24; n++) {
+          socket.add(block);
+          await socket.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 4));
+        }
+        await socket.close();
+        return;
+      }
+      recoveredSegments.add((start, stop));
+    }
+    if (id == 15 && !probe && dropped.add(id)) {
+      final socket = await response.detachSocket();
+      socket.add(block);
+      await socket.flush();
+      await socket.close();
+      return;
+    }
     if ((id == 9 || id == 11 || id == 12) && !probe && dropped.add(id)) {
       final socket = await response.detachSocket();
       final chunks = id == 12 ? 1 : (size * .8 / block.length).ceil();
@@ -115,7 +139,7 @@ void main() {
       await socket.close();
       return;
     }
-    final paced = !probe && (id == 1 || id == 2 || id == 8);
+    final paced = !probe && (id == 1 || id == 2 || id == 8 || id == 16 && range == null);
     Socket? socket;
     var disconnected = false;
     if (paced) {
@@ -202,7 +226,7 @@ void main() {
       companyName: 'test',
       expectedBytes: size,
       expectedSha256: digest,
-      sourceType: id == 12 ? 'openlist' : 'local',
+      sourceType: {12, 14, 15, 16}.contains(id) ? 'openlist' : 'local',
       downloadUrl: id == 12
           ? internalLink('initial')
           : '$origin/${aria ? 'file' : 'api/files'}/$id',
@@ -220,6 +244,18 @@ void main() {
           );
     }
     expect(condition(), isTrue, reason: '${t.status}: ${t.error} ${ranges[t.gameId]}');
+  }
+
+  Future<List<Map>> taskLogs(DownloadTask task) async {
+    await LoggerService().flush();
+    final entries = <Map>[];
+    await for (final file in Directory('${root.path}/logs').list(recursive: true)) {
+      if (file is File && file.path.endsWith('.jsonl')) {
+        final rows = (await file.readAsLines()).map(jsonDecode).whereType<Map>();
+        entries.addAll(rows.where((e) => e['task_id'] == task.taskId));
+      }
+    }
+    return entries;
   }
 
   test(
@@ -360,6 +396,105 @@ void main() {
     expect(links[13], 1);
     expect(task.outputPath, isNull);
   });
+
+  test(
+    'Dart fills real aria2 OpenList holes without requesting completed ranges again',
+    () async {
+      const size = 128 * mib;
+      final digest =
+          (await sha256.bind(Stream.fromIterable(List.filled(size ~/ block.length, block))).first)
+              .toString();
+      var asked = false;
+      service.confirmRestart = (_, _) async {
+        asked = true;
+        return false;
+      };
+      final task = start(14, size, aria: true, digest: digest);
+      await waitFor(
+        task,
+        () => task.state == DownloadStatus.done || task.state == DownloadStatus.paused,
+      );
+      expect(asked, isFalse);
+      expect(task.digestVerified, isTrue);
+      expect(task.engine, 'Dart 单连接');
+      expect(interruptedSegments, hasLength(2));
+      expect(interruptedSegments, contains(0));
+      expect(recoveredSegments, isNotEmpty);
+      for (final (start, end) in recoveredSegments) {
+        for (final retained in interruptedSegments.keys) {
+          expect(
+            end <= retained || start >= retained + mib,
+            isTrue,
+            reason: 'repeated a complete piece at $retained: $start-$end',
+          );
+        }
+      }
+      expect(ranges[14]!.where((range) => range == 'bytes=0-0').length, lessThanOrEqualTo(2));
+      expect(await File('${root.path}/.tmp_${task.fileKey}.apk.aria2').exists(), isFalse);
+      final entries = await taskLogs(task);
+      final handoff = entries.singleWhere((e) => e['event'] == 'download.aria2_handoff');
+      expect(handoff['fields']['retained'], size - transferred[14]!);
+    },
+    skip: !Platform.isLinux,
+  );
+
+  test(
+    'OpenList takes over exit 7 from a stopped aria2 child without a retry or another probe',
+    () async {
+      const size = 32 * mib;
+      final digest =
+          (await sha256.bind(Stream.fromIterable(List.filled(size ~/ block.length, block))).first)
+              .toString();
+      final task = start(16, size, aria: true, digest: digest);
+      await waitFor(task, () => task.receivedBytes >= mib || task.state == DownloadStatus.done);
+      expect(task.engine, 'Aria2');
+      task.processes.stop();
+      await waitFor(
+        task,
+        () => task.state == DownloadStatus.done || task.state == DownloadStatus.paused,
+      );
+      expect(task.state, DownloadStatus.done, reason: task.error);
+      expect(task.engine, 'Dart 单连接');
+      expect(task.retryCount, 0);
+      expect(task.refreshCount, 0);
+      expect(task.digestVerified, isTrue);
+      expect(ranges[16]!.where((r) => r == 'bytes=0-0'), hasLength(1));
+      final entries = await taskLogs(task);
+      final failure = entries.singleWhere((e) => e['event'] == 'download.aria2_failed');
+      expect(failure['fields']['exit'], 7);
+      expect(failure['fields']['status'], isNull);
+      final handoff = entries.singleWhere((e) => e['event'] == 'download.aria2_handoff');
+      final retained = handoff['fields']['retained'] as int;
+      expect(retained, greaterThan(0));
+      expect(ranges[16]![2], startsWith('bytes=$retained-'));
+    },
+    skip: !Platform.isLinux,
+  );
+
+  test(
+    'interrupted bounded OpenList reads retry just the remainder with no second probe',
+    () async {
+      const size = 10 * mib;
+      final digest =
+          (await sha256.bind(Stream.fromIterable(List.filled(size ~/ block.length, block))).first)
+              .toString();
+      await service.setDownloadSpeedLimitKbps(32768);
+      try {
+        final task = start(15, size, digest: digest);
+        await waitFor(task, () => task.state == DownloadStatus.done);
+        expect(task.digestVerified, isTrue);
+        expect(task.maxConnections, 1);
+        expect(ranges[15], [
+          'bytes=0-0',
+          'bytes=0-8388607',
+          'bytes=65536-8454143',
+          'bytes=8454144-10485759',
+        ]);
+      } finally {
+        await service.setDownloadSpeedLimitKbps(0);
+      }
+    },
+  );
 
   test('an active task pauses and disappears on account switch', () async {
     await service.setDownloadSpeedLimitKbps(512);

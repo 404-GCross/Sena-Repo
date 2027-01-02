@@ -30,6 +30,7 @@ import "tls_policy.dart";
 import "archive_safety.dart";
 import "download_tool_policy.dart";
 import "notification_service.dart";
+import 'download/aria2_checkpoint.dart';
 import 'download/task_processes.dart';
 
 part 'download/queue.dart';
@@ -37,6 +38,7 @@ part 'download/task.dart';
 part 'download/archive.dart';
 part 'download/tools.dart';
 part 'download/aria2.dart';
+part 'download/openlist.dart';
 part 'download/parallel.dart';
 part 'download/http.dart';
 part 'download/transfer.dart';
