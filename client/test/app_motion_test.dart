@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,6 +78,55 @@ void main() {
   });
 
   testWidgets(
+    'Mac routes clip at the visible edge during push, early reversal and a cancelled swipe',
+    (tester) async {
+      final nav = await _openDetails(tester, TargetPlatform.macOS);
+      void checkEdge() {
+        final x = tester.getTopLeft(find.byKey(_details)).dx;
+        expect(x, inExclusiveRange(0, 800));
+        final clips = find.ancestor(
+          of: find.byKey(_library),
+          matching: find.byType(ClipRect),
+        );
+        final exposed = tester
+            .widgetList<ClipRect>(clips)
+            .where((c) => c.clipper != null);
+        expect(
+          exposed.single.clipper!.getClip(const Size(800, 600)).right,
+          closeTo(x, .01),
+        );
+      }
+
+      await tester.pump(const Duration(milliseconds: 98));
+      checkEdge();
+      nav.pop();
+      await tester.pump();
+      checkEdge();
+      await tester.pump(const Duration(milliseconds: 30));
+      checkEdge();
+      await tester.pumpAndSettle();
+      nav.push(
+        MaterialPageRoute<bool>(builder: (_) => const Scaffold(key: _details)),
+      );
+      await tester.pumpAndSettle();
+      final drag = await tester.startGesture(const Offset(2, 250));
+      await drag.moveBy(const Offset(30, 0));
+      await tester.pump();
+      await drag.moveBy(const Offset(210, 0));
+      await tester.pump();
+      expect(nav.userGestureInProgress, isTrue);
+      checkEdge();
+      await drag.cancel();
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.byKey(_details)), Offset.zero);
+      nav.pop(true);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.byKey(_library)), Offset.zero);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
     'Android back gesture can cancel, then commit at the dragged position',
     (tester) async {
       final nav = await _openDetails(tester, TargetPlatform.android);
@@ -109,6 +159,79 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(find.byKey(_details)), Offset.zero);
   });
+
+  testWidgets(
+    'Mac sidebar changes keep adjacent panes joined during quick switches',
+    (tester) async {
+      final selected = ValueNotifier(0);
+      addTearDown(selected.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.macOS),
+          home: Scaffold(
+            body: Row(
+              children: [
+                const SizedBox(width: 76),
+                Expanded(
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: selected,
+                    builder: (_, index, _) => MotionTabStack(
+                      desktop: true,
+                      index: index,
+                      children: const [
+                        Align(key: ValueKey(0), child: TextField()),
+                        ColoredBox(key: ValueKey(1), color: Colors.green),
+                        ColoredBox(key: ValueKey(2), color: Colors.blue),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      Finder tab(int i) => find.byKey(ValueKey(i));
+      await tester.enterText(find.byType(TextField), 'retained');
+      Future<void> checkFrames(int frames) async {
+        for (var i = 0; i < frames; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          final panels = [
+            for (var j = 0; j < 3; j++)
+              if (tab(j).evaluate().isNotEmpty) tester.getRect(tab(j)),
+          ]..sort((a, b) => a.left.compareTo(b.left));
+          expect(panels.first.left, lessThanOrEqualTo(76.01));
+          expect(panels.last.right, greaterThanOrEqualTo(799.99));
+          for (var j = 1; j < panels.length; j++) {
+            expect(
+              panels[j].left,
+              closeTo(panels[j - 1].right, .01),
+              reason: 'overlap or gap on frame $i',
+            );
+          }
+        }
+      }
+
+      selected.value = 2;
+      await tester.pump();
+      await checkFrames(4);
+      expect(tab(1), findsNothing);
+      final position = tester.getTopLeft(tab(2));
+      selected.value = 0;
+      await tester.pump();
+      expect(tester.getTopLeft(tab(2)), position);
+      await checkFrames(2);
+      selected.value = 1;
+      await tester.pump();
+      await checkFrames(24);
+      expect(tab(0), findsNothing);
+      expect(tab(2), findsNothing);
+      expect(tester.getTopLeft(tab(1)), const Offset(76, 0));
+      selected.value = 0;
+      await tester.pumpAndSettle();
+      expect(find.text('retained'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'rapid tab reversal preserves field contents and never taps the outgoing page',
@@ -247,10 +370,12 @@ void main() {
       addTearDown(
         tester.binding.platformDispatcher.clearAccessibilityFeaturesTestValue,
       );
-      final nav = await _openDetails(tester, TargetPlatform.android);
+      final nav = await _openDetails(tester, defaultTargetPlatform);
       await tester.pump();
       expect(tester.getTopLeft(find.byKey(_details)), Offset.zero);
       final context = tester.element(find.byKey(_details));
+      expect(ModalRoute.of(context)!.transitionDuration, Duration.zero);
+      expect(ModalRoute.of(context)!.reverseTransitionDuration, Duration.zero);
       expect(AppMotion.sheet(context).duration, Duration.zero);
       final result = showAppDialog<int>(
         context: context,
@@ -275,5 +400,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(_library), findsOneWidget);
     },
+    variant: const TargetPlatformVariant(<TargetPlatform>{
+      TargetPlatform.android,
+      TargetPlatform.macOS,
+    }),
   );
 }

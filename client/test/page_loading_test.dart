@@ -19,6 +19,11 @@ import 'package:sena_repo/screens/agent_screen.dart';
 import 'package:sena_repo/screens/backup_screen.dart';
 import 'package:sena_repo/screens/game_detail_screen.dart';
 import 'package:sena_repo/screens/game_edit_screen.dart';
+import 'package:sena_repo/screens/home_screen.dart';
+import 'package:sena_repo/screens/platform_categories_screen.dart';
+import 'package:sena_repo/screens/profile_screen.dart';
+import 'package:sena_repo/screens/settings_screen.dart';
+import 'package:sena_repo/services/client_update_service.dart';
 import 'package:sena_repo/widgets/app_shell.dart';
 import 'package:sena_repo/widgets/game_description.dart';
 
@@ -149,8 +154,284 @@ Future<List<int>> _pixels(
   }))!;
 }
 
+Widget _macApp({
+  required Widget home,
+  GameProvider? games,
+  bool withUpdates = false,
+  GlobalKey<NavigatorState>? nav,
+  GlobalKey? frame,
+}) => MultiProvider(
+  providers: [
+    if (games != null) ChangeNotifierProvider(create: (_) => games),
+    ChangeNotifierProvider(create: (_) => SettingsProvider()),
+    ChangeNotifierProvider(create: (_) => ThemeProvider()),
+    if (withUpdates)
+      ChangeNotifierProvider(create: (_) => ClientUpdateService()),
+  ],
+  child: MaterialApp(
+    navigatorKey: nav,
+    theme: ThemeData(
+      platform: TargetPlatform.macOS,
+      pageTransitionsTheme: AppMotion.routes,
+    ),
+    builder: (_, child) => RepaintBoundary(
+      key: frame,
+      child: games == null
+          ? ColoredBox(color: Colors.black, child: child)
+          : AppBackdrop(child: child!),
+    ),
+    home: home,
+  ),
+);
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({'is_admin': true}));
+
+  testWidgets(
+    'Mac library actions follow the pane while the sidebar stays fixed',
+    (tester) async {
+      await http.runWithClient(
+        () async {
+          final provider = GameProvider();
+          await provider.api.connect('localhost');
+          await provider.loadGames();
+          await tester.pumpWidget(
+            _macApp(games: provider, home: const HomeScreen()),
+          );
+          await tester.pumpAndSettle();
+          final sidebar = find.text('我的');
+          final add = find.text('新建条目');
+          final game = find.text('Pane fixture').last;
+          final origin = tester.getCenter(sidebar);
+          final offset = tester.getCenter(add) - tester.getCenter(game);
+          await tester.tap(sidebar);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 48));
+          expect(tester.getCenter(sidebar), origin);
+          expect(
+            tester.getCenter(add).dx - tester.getCenter(game).dx,
+            closeTo(offset.dx, .01),
+          );
+          await tester.pumpAndSettle();
+          expect(add, findsNothing);
+          await tester.tap(find.text('游戏库'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip('多选'));
+          await tester.pumpAndSettle();
+          await tester.tap(game);
+          await tester.pumpAndSettle();
+          expect(find.text('刮削'), findsOneWidget);
+          await tester.tap(sidebar);
+          await tester.pumpAndSettle();
+          expect(find.text('刮削'), findsNothing);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(seconds: 11));
+        },
+        () => MockClient((req) async {
+          if (req.url.path == '/api/games' &&
+              req.url.queryParameters['page'] == '1') {
+            return _reply([
+              {'id': 1, 'name': 'Pane fixture'},
+            ]);
+          }
+          return _reply([]);
+        }),
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'Mac profile and nested settings reveal wallpaper rather than the previous menu',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final frame = GlobalKey();
+      final nav = GlobalKey<NavigatorState>();
+      const underlay = Color(0xff00ff00);
+      await http.runWithClient(() async {
+        final provider = GameProvider();
+        await provider.api.connect('localhost');
+        await tester.pumpWidget(
+          _macApp(
+            nav: nav,
+            frame: frame,
+            games: provider,
+            withUpdates: true,
+            home: const Material(color: underlay, child: ProfileScreen()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('设置'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 130));
+        final settings = find.byType(SettingsScreen);
+        final left = tester.getTopLeft(settings).dx;
+        expect(left, inExclusiveRange(0, 640));
+        final pixels = await _pixels(tester, frame, [
+          Offset(left + 7, 550),
+          Offset(left / 3, 550),
+        ]);
+        expect(
+          pixels.last,
+          0x00ff00ff,
+          reason: 'exposed profile removed too early',
+        );
+        expect(
+          pixels.first,
+          isNot(0x00ff00ff),
+          reason: 'profile visible through settings',
+        );
+        await tester.pumpAndSettle();
+        final menu = find.text('窗口行为');
+        await tester.tap(menu);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 130));
+        final window = find.byType(AppScaffold);
+        final before = tester.getTopLeft(window).dx;
+        expect(before, inExclusiveRange(0, 380));
+        const sample = [Offset(390, 330), Offset(404, 355), Offset(460, 390)];
+        final push = await _pixels(tester, frame, sample);
+        await tester.pumpAndSettle();
+        final wallpaper = await _pixels(tester, frame, sample);
+        expect(
+          push,
+          wallpaper,
+          reason: 'old menu leaked into the window settings page',
+        );
+        nav.currentState!.pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 65));
+        expect(tester.getTopLeft(window).dx, inExclusiveRange(0, 380));
+        expect(await _pixels(tester, frame, sample), wallpaper);
+        await tester.pumpAndSettle();
+        expect(menu, findsOneWidget);
+        nav.currentState!.pop();
+        await tester.pumpAndSettle();
+        expect(find.byType(ProfileScreen), findsOneWidget);
+      }, () => MockClient((_) async => http.Response('', 503)));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'Mac connection replacements and logout do not show the previous screen under the new one',
+    (tester) async {
+      final nav = GlobalKey<NavigatorState>();
+      final frame = GlobalKey();
+      await tester.pumpWidget(
+        _macApp(
+          nav: nav,
+          frame: frame,
+          home: const ColoredBox(color: Color(0xffff0000)),
+        ),
+      );
+      nav.currentState!.pushReplacement(
+        MaterialPageRoute<void>(
+          builder: (_) => const ColoredBox(color: Color(0x9900ff00)),
+        ),
+      );
+      const sample = [Offset(450, 300)];
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect((await _pixels(tester, frame, sample)).single, 0x009900ff);
+      await tester.pumpAndSettle();
+      nav.currentState!.pushAndRemoveUntil(
+        MaterialPageRoute<void>(builder: (_) => const SizedBox.expand()),
+        (_) => false,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect((await _pixels(tester, frame, sample)).single, 0x000000ff);
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'Mac rapid navigation never composites two translucent page bodies together',
+    (tester) async {
+      final nav = GlobalKey<NavigatorState>();
+      final frame = GlobalKey();
+      await tester.pumpWidget(
+        _macApp(
+          nav: nav,
+          frame: frame,
+          home: const ColoredBox(color: Color(0x99ff0000)),
+        ),
+      );
+      nav.currentState!.push(
+        MaterialPageRoute<bool>(
+          builder: (_) => const ColoredBox(color: Color(0x9900ff00)),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 70));
+      nav.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const ColoredBox(color: Color(0x990000ff)),
+        ),
+      );
+      await tester.pump();
+      final row = [for (var x = 0; x < 800; x += 4) Offset(x.toDouble(), 300)];
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final pixels = await _pixels(tester, frame, row);
+        for (final rgba in pixels) {
+          final channels = [rgba >> 24, (rgba >> 16) & 255, (rgba >> 8) & 255];
+          expect(
+            channels.where((c) => c > 20),
+            hasLength(1),
+            reason: 'gap or overlap on frame $i',
+          );
+        }
+      }
+      await tester.pumpAndSettle();
+      nav.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(
+        (await _pixels(tester, frame, [const Offset(200, 300)])).single,
+        0x009900ff,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'Mac category actions move with their own page instead of flying across menus',
+    (tester) async {
+      await http.runWithClient(
+        () async {
+          final provider = GameProvider();
+          await provider.api.connect('localhost');
+          await tester.pumpWidget(
+            _macApp(
+              games: provider,
+              home: PlatformCategoriesScreen(api: provider.api),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Mac fixture'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 95));
+          final page = find.byType(PlatformRulesScreen);
+          final action = find.descendant(of: page, matching: find.text('添加规则'));
+          expect(action, findsOneWidget);
+          final local = tester.getCenter(action) - tester.getTopLeft(page);
+          expect(tester.getTopLeft(page).dx, greaterThan(0));
+          await tester.pumpAndSettle();
+          expect(tester.getCenter(action).dx, closeTo(local.dx, .01));
+          Navigator.of(tester.element(page)).pop();
+          await tester.pumpAndSettle();
+        },
+        () => MockClient(
+          (_) async => _reply([
+            {'id': 1, 'name': 'Mac fixture'},
+          ]),
+        ),
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
 
   testWidgets(
     'Mac slide hides library pixels and reveals warm artwork only in place',

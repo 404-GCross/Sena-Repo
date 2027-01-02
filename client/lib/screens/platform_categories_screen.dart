@@ -590,10 +590,13 @@ class _PlatformRulesScreenState extends State<PlatformRulesScreen> {
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _loading ? null : _addRule,
-        icon: const Icon(Icons.add),
-        label: const Text("添加规则"),
+      floatingActionButton: HeroMode(
+        enabled: Theme.of(context).platform != TargetPlatform.macOS,
+        child: FloatingActionButton.extended(
+          onPressed: _loading ? null : _addRule,
+          icon: const Icon(Icons.add),
+          label: const Text("添加规则"),
+        ),
       ),
     );
   }

@@ -1434,10 +1434,34 @@ class _HomeScreenState extends State<HomeScreen> {
     final wide = _isWide(context);
     final showSteam = !Platform.isAndroid && !Platform.isIOS; // Steam patch is PC-only
     final cs = Theme.of(context).colorScheme;
+    final mac = Theme.of(context).platform == TargetPlatform.macOS;
+    final library = _buildGameLibrary(gameProvider);
+    final bottomBar = _buildBottomBar(context, showSteam);
+    final addGame = _multiSelect || !_isAdmin
+        ? null
+        : FloatingActionButton.extended(
+            onPressed: mac || _currentTab == 0
+                ? () => _addNewGame(context, gameProvider)
+                : null,
+            icon: const Icon(Icons.add),
+            label: const Text("新建条目"),
+          );
 
     // Build page list and nav destinations dynamically
     final pages = <Widget>[
-      _buildGameLibrary(gameProvider),
+      if (mac)
+        HeroMode(
+          enabled: false,
+          child: Scaffold(
+            primary: false,
+            backgroundColor: Colors.transparent,
+            body: library,
+            floatingActionButton: addGame,
+            bottomNavigationBar: bottomBar,
+          ),
+        )
+      else
+        library,
       if (showSteam) const SteamPatchScreen(),
       const ProfileScreen(),
     ];
@@ -1554,21 +1578,15 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             ]),
           ),
-          floatingActionButton: _multiSelect || !_isAdmin
+          floatingActionButton: mac || addGame == null
               ? null
               : AnimatedScale(
                   duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : AppMotion.normal,
                   curve: _currentTab == 0 ? AppMotion.settle : AppMotion.curve,
                   scale: _currentTab == 0 ? 1.0 : 0.0,
-                  child: FloatingActionButton.extended(
-                    onPressed: _currentTab == 0
-                        ? () => _addNewGame(context, gameProvider)
-                        : null,
-                    icon: const Icon(Icons.add),
-                    label: const Text("新建条目"),
-                  ),
+                  child: addGame,
                 ),
-          bottomNavigationBar: _buildBottomBar(context, showSteam),
+          bottomNavigationBar: mac ? null : bottomBar,
         ),
       ]),
     );

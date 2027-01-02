@@ -14,6 +14,12 @@ abstract final class AppMotion {
   static const back = Duration(milliseconds: 305);
   static const entrance = Duration(milliseconds: 460);
 
+  static bool get _disabled => WidgetsBinding
+      .instance
+      .platformDispatcher
+      .accessibilityFeatures
+      .disableAnimations;
+
   static final tabs = SpringDescription.withDurationAndBounce(
     duration: const Duration(milliseconds: 345),
     bounce: .2,
@@ -60,7 +66,7 @@ abstract final class AppMotion {
       TargetPlatform.windows: _PageMotionBuilder(desktop: true),
       TargetPlatform.linux: _PageMotionBuilder(desktop: true),
       TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-      TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+      TargetPlatform.macOS: _MacPageTransitionsBuilder(),
     },
   );
 }
@@ -70,24 +76,18 @@ class _PageMotionBuilder extends PageTransitionsBuilder {
   final bool desktop;
 
   @override
-  Duration get transitionDuration => _disabled
+  Duration get transitionDuration => AppMotion._disabled
       ? Duration.zero
       : desktop
       ? AppMotion.normal
       : AppMotion.page;
 
   @override
-  Duration get reverseTransitionDuration => _disabled
+  Duration get reverseTransitionDuration => AppMotion._disabled
       ? Duration.zero
       : desktop
       ? AppMotion.fast
       : AppMotion.back;
-
-  bool get _disabled => WidgetsBinding
-      .instance
-      .platformDispatcher
-      .accessibilityFeatures
-      .disableAnimations;
 
   @override
   Widget buildTransitions<T>(
@@ -127,12 +127,109 @@ class _ExposedPage extends CustomClipper<Rect> {
       covered != oldClipper.covered || rtl != oldClipper.rtl;
 }
 
+class _MacPageTransitionsBuilder extends CupertinoPageTransitionsBuilder {
+  const _MacPageTransitionsBuilder();
+
+  @override
+  Duration get transitionDuration =>
+      AppMotion._disabled ? Duration.zero : super.transitionDuration;
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return Offstage(
+        offstage:
+            animation.status == AnimationStatus.reverse ||
+            secondaryAnimation.status == AnimationStatus.forward ||
+            secondaryAnimation.isCompleted,
+        child: child,
+      );
+    }
+    return _MacPageClip(
+      secondary: secondaryAnimation,
+      linear: route.popGestureInProgress,
+      // Keep parallax inside the moving viewport. Otherwise a second push
+      // shifts a still-entering page across the first page's clip boundary.
+      buildPage: (parallax) => super.buildTransitions(
+        route,
+        context,
+        animation,
+        kAlwaysDismissedAnimation,
+        ClipRect(
+          child: FractionalTranslation(
+            translation: Offset(parallax, 0),
+            transformHitTests: false,
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MacPageClip extends StatefulWidget {
+  const _MacPageClip({
+    required this.secondary,
+    required this.linear,
+    required this.buildPage,
+  });
+
+  final Animation<double> secondary;
+  final bool linear;
+  final Widget Function(double parallax) buildPage;
+
+  @override
+  State<_MacPageClip> createState() => _MacPageClipState();
+}
+
+class _MacPageClipState extends State<_MacPageClip> {
+  // Match the incoming Cupertino page's leading edge, not the slower parallax
+  // of the outgoing page. Keep the curve direction when a push reverses early.
+  CurvedAnimation _edge() => CurvedAnimation(
+    parent: widget.secondary,
+    curve: Curves.fastEaseInToSlowEaseOut,
+    reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped,
+  );
+
+  late CurvedAnimation _covered = _edge();
+
+  @override
+  void didUpdateWidget(_MacPageClip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.secondary != oldWidget.secondary) {
+      _covered.dispose();
+      _covered = _edge();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final covered = widget.linear ? widget.secondary.value : _covered.value;
+    return ClipRect(
+      clipper: _ExposedPage(covered, rtl: rtl),
+      child: widget.buildPage(covered * (rtl ? .25 : -.25)),
+    );
+  }
+
+  @override
+  void dispose() {
+    _covered.dispose();
+    super.dispose();
+  }
+}
+
 class MacDetailRoute extends MaterialPageRoute<void> {
   MacDetailRoute({required super.builder, required this.reduced});
 
   final bool reduced;
   final _arrived = ValueNotifier(false);
-  late final CurvedAnimation _slide;
 
   @override
   Duration get transitionDuration =>
@@ -146,27 +243,12 @@ class MacDetailRoute extends MaterialPageRoute<void> {
   void install() {
     super.install();
     // Flutter temporarily completes the route proxy during offstage Hero layout.
-    // Follow the real controller and CupertinoPageTransition's leading edge.
-    _slide = CurvedAnimation(
-      parent: controller!.view,
-      curve: Curves.fastEaseInToSlowEaseOut,
-      reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped,
-    )..addStatusListener(_onStatus);
+    controller!.addStatusListener(_onStatus);
   }
 
   void _onStatus(AnimationStatus status) {
     if (status == AnimationStatus.completed) _arrived.value = true;
   }
-
-  @override
-  DelegatedTransitionBuilder get delegatedTransition =>
-      (context, _, secondary, _, child) => ClipRect(
-        clipper: _ExposedPage(
-          popGestureInProgress ? secondary.value : _slide.value,
-          rtl: Directionality.of(context) == TextDirection.rtl,
-        ),
-        child: child,
-      );
 
   Widget artworkFrame(
     BuildContext context,
@@ -190,8 +272,7 @@ class MacDetailRoute extends MaterialPageRoute<void> {
 
   @override
   void dispose() {
-    _slide.removeStatusListener(_onStatus);
-    _slide.dispose();
+    controller!.removeStatusListener(_onStatus);
     _arrived.dispose();
     super.dispose();
   }
@@ -367,12 +448,15 @@ class _MotionTabStackState extends State<MotionTabStack>
     with TickerProviderStateMixin {
   final _offsets = <AnimationController>[];
   bool _reduced = false;
+  bool _mac = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduced = MediaQuery.disableAnimationsOf(context);
-    if (_reduced || _offsets.isEmpty) _reset();
+    final mac = Theme.of(context).platform == TargetPlatform.macOS;
+    if (_reduced || _offsets.isEmpty || mac != _mac) _reset();
+    _mac = mac;
   }
 
   void _reset() {
@@ -395,9 +479,38 @@ class _MotionTabStackState extends State<MotionTabStack>
     } else if (oldWidget.index != widget.index) {
       final direction = (widget.index - oldWidget.index).sign.toDouble();
       final incoming = _offsets[widget.index];
+      if (_mac) {
+        _slideTabs(incoming, direction);
+        return;
+      }
       if (!incoming.isAnimating) incoming.value = direction;
       AppMotion.springTo(_offsets[oldWidget.index], -direction, AppMotion.tabs);
       AppMotion.springTo(incoming, 0, AppMotion.tabs);
+    }
+  }
+
+  void _slideTabs(AnimationController incoming, double direction) {
+    // A third selection can arrive while two panes are already partly visible.
+    // Join the new pane to their exposed edge and move the whole strip together.
+    for (final offset in _offsets) {
+      offset.stop();
+    }
+    final visible = _offsets.where((offset) => offset.value.abs() < 1).toList();
+    if (!visible.contains(incoming)) {
+      var edge = 0.0;
+      for (final pane in visible) {
+        if (pane.value * direction > edge) edge = pane.value * direction;
+      }
+      incoming.value = direction * (edge + 1);
+      visible.add(incoming);
+    }
+    final shift = incoming.value;
+    for (final pane in visible) {
+      pane.animateTo(
+        (pane.value - shift).roundToDouble(),
+        duration: AppMotion.normal,
+        curve: AppMotion.slide,
+      );
     }
   }
 
@@ -442,11 +555,13 @@ class _MotionTabStackState extends State<MotionTabStack>
             child: IgnorePointer(
               ignoring: !active || depth > .04,
               child: FractionalTranslation(
-                translation: Offset(x * (widget.desktop ? .12 : 1), 0),
-                child: Transform.scale(
-                  scale: 1 - depth * (widget.desktop ? .025 : .06),
-                  child: Opacity(opacity: 1 - depth, child: child),
-                ),
+                translation: Offset(x * (widget.desktop && !_mac ? .12 : 1), 0),
+                child: _mac
+                    ? ClipRect(child: child)
+                    : Transform.scale(
+                        scale: 1 - depth * (widget.desktop ? .025 : .06),
+                        child: Opacity(opacity: 1 - depth, child: child),
+                      ),
               ),
             ),
           ),
