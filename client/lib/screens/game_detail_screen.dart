@@ -21,6 +21,7 @@ import '../services/download_layout.dart';
 import "../services/file_open_service.dart";
 import "../services/logger_service.dart";
 import "../services/manager_install_service.dart";
+import '../widgets/game_apk_install_button.dart';
 import '../widgets/installed_game_actions.dart';
 import "../providers/game_provider.dart";
 import "../utils/local_dirs.dart";

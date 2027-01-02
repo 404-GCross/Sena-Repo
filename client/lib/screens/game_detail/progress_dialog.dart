@@ -1,15 +1,15 @@
 part of '../game_detail_screen.dart';
 
-class _DownloadProgressDialog extends StatefulWidget {
+class GameDownloadProgressDialog extends StatefulWidget {
   final DownloadTask task;
-  const _DownloadProgressDialog({required this.task});
+  const GameDownloadProgressDialog({super.key, required this.task});
 
   @override
-  State<_DownloadProgressDialog> createState() =>
+  State<GameDownloadProgressDialog> createState() =>
       _DownloadProgressDialogState();
 }
 
-class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
+class _DownloadProgressDialogState extends State<GameDownloadProgressDialog> {
   late DownloadTask _task;
   StreamSubscription<List<DownloadTask>>? _sub;
   final _pwdCtrl = TextEditingController();
@@ -33,6 +33,7 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: _task.state == DownloadStatus.done && _task.isApk,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       title: Row(
         children: [
@@ -129,7 +130,13 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
                     ),
                   ],
                 )
-        else if (_task.status == "done" || _task.status == "cancelled")
+        else if (GameApkInstallButton.available(context, _task)) ...[
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+          GameApkInstallButton(task: _task),
+        ] else if (_task.status == "done" || _task.status == "cancelled")
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -388,9 +395,11 @@ class _DownloadProgressDialogState extends State<_DownloadProgressDialog> {
               children: [
                 Icon(Icons.check_circle, color: Colors.green[300], size: 20),
                 const SizedBox(width: 8),
-                Text(
-                  "下载并解压完成",
-                  style: AppText.body.copyWith(color: Colors.green[300]),
+                Expanded(
+                  child: Text(
+                    _task.isApk ? 'APK 下载完成' : '下载并解压完成',
+                    style: AppText.body.copyWith(color: Colors.green[300]),
+                  ),
                 ),
               ],
             ),

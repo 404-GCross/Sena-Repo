@@ -7,9 +7,7 @@ import "dart:io" show Platform;
 
 import "package:flutter/material.dart";
 import '../widgets/feedback_dialog.dart';
-import "package:flutter/services.dart";
-
-
+import '../widgets/game_apk_install_button.dart';
 
 import "../services/download_service.dart";
 import "../services/file_open_service.dart";
@@ -460,12 +458,8 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
               "APK 就绪",
               style: AppText.caption.copyWith(color: Colors.green[300]),
             ),
-            FilledButton.icon(
-              onPressed: () => _installApk(t.outputPath!),
-              icon: const Icon(Icons.install_mobile, size: 16),
-              label: const Text("安装", style: TextStyle(fontSize: 12)),
-              style: _smallFilledButtonStyle(),
-            ),
+            if (GameApkInstallButton.available(context, t))
+              GameApkInstallButton(task: t, style: _smallFilledButtonStyle()),
           ],
         ),
       );
@@ -572,16 +566,6 @@ class _DownloadManagerScreenState extends State<DownloadManagerScreen> {
     if (bytes < 1048576) return "${(bytes / 1024).toStringAsFixed(1)} KB";
     if (bytes < 1073741824) return "${(bytes / 1048576).toStringAsFixed(1)} MB";
     return "${(bytes / 1073741824).toStringAsFixed(1)} GB";
-  }
-
-  static const _installChannel = MethodChannel("com.github.senarepo/installer");
-
-  Future<void> _installApk(String filePath) async {
-    try {
-      await _installChannel.invokeMethod("installApk", {"filePath": filePath});
-    } catch (e) {
-      _toast("安装失败: $e");
-    }
   }
 
   String _formatSpeed(int bytesPerSec) {

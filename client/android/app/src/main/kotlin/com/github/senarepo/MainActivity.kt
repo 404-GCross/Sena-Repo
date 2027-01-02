@@ -29,6 +29,10 @@ class MainActivity: FlutterActivity() {
         require(file.canonicalFile.parentFile?.parentFile == root && file.name.endsWith(".apk"))
         val info = requireNotNull(packageManager.getPackageArchiveInfo(file.absolutePath, 0))
         require(info.packageName == packageName && version(info) == target && target > installedCode())
+        return openPackageInstaller(file)
+    }
+
+    private fun openPackageInstaller(file: File, newTask: Boolean = false): Boolean {
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             return false
@@ -37,6 +41,7 @@ class MainActivity: FlutterActivity() {
         startActivity(Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (newTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
         return true
     }
@@ -60,24 +65,15 @@ class MainActivity: FlutterActivity() {
                     } catch (_: Exception) {
                         result.error("UPDATE_ERROR", "无法打开更新包，请核对应用和版本", null)
                     }
-                    "installApk" -> {
-                        val filePath = call.argument<String>("filePath")!!
-                        try {
-                            val file = File(filePath)
-                            val uri = FileProvider.getUriForFile(
-                                this@MainActivity,
-                                "${applicationContext.packageName}.fileprovider",
-                                file
-                            )
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, "application/vnd.android.package-archive")
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            }
-                            startActivity(intent)
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.error("INSTALL_ERROR", e.message, null)
+                    "installApk" -> try {
+                        val file = File(requireNotNull(call.argument<String>("filePath")))
+                        if (!file.isFile || !file.canRead() || !file.extension.equals("apk", ignoreCase = true)) {
+                            result.error("APK_UNAVAILABLE", "安装包不存在或无法读取", null)
+                        } else {
+                            result.success(openPackageInstaller(file, newTask = true))
                         }
+                    } catch (_: Exception) {
+                        result.error("INSTALL_ERROR", "无法打开系统安装器", null)
                     }
                     else -> result.notImplemented()
                 }

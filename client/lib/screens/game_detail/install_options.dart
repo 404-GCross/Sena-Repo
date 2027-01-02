@@ -662,7 +662,7 @@ extension _InstallOptions on _GameDetailScreenState {
       showAppDialog(
         context: context,
         barrierDismissible: false,
-        builder: (_) => _DownloadProgressDialog(task: task),
+        builder: (_) => GameDownloadProgressDialog(task: task),
       );
     }
   }
